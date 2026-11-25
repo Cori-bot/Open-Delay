@@ -4,7 +4,7 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use open_delay_core::{Config, Controller, DiskHistory};
-use open_delay_service::{api, start, Service};
+use open_delay_service::{api, start, start_from_disk, EditError, Service};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -185,6 +185,7 @@ async fn failed_persistence_does_not_change_runtime() {
     std::fs::write(&parent_file, b"owned fixture").unwrap();
     s.config_path = Arc::new(parent_file.join("config.json"));
     let before = s.controller.lock().unwrap().config().clone();
+    let status_before = s.snapshot().unwrap();
     let mut route = before
         .routes
         .iter()
@@ -206,6 +207,7 @@ async fn failed_persistence_does_not_change_runtime() {
         .unwrap();
     assert!(!response.status().is_success());
     assert_eq!(s.controller.lock().unwrap().config(), &before);
+    assert_eq!(s.snapshot().unwrap(), status_before);
 }
 
 #[tokio::test]
@@ -251,6 +253,84 @@ async fn ports_are_allocated_without_stealing_occupied_listeners_and_sse_stops()
     assert!(TcpStream::connect(occupied_ingest.local_addr().unwrap())
         .await
         .is_ok());
+}
+
+#[tokio::test]
+async fn invalid_config_is_quarantined_and_warning_is_visible_after_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let invalid = b"{ invalid local fixture";
+    std::fs::write(&config_path, invalid).unwrap();
+    let running = start_from_disk(
+        config_path.clone(),
+        dir.path().into(),
+        dir.path().into(),
+        Some(0),
+        Some(0),
+    )
+    .await
+    .unwrap();
+    let backup = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("config.json.bad-")
+        })
+        .unwrap();
+    assert_eq!(std::fs::read(backup.path()).unwrap(), invalid);
+    assert_eq!(
+        Config::load(config_path).unwrap().preferences.api_port,
+        running.api_addr.port()
+    );
+    let status = running.service.snapshot().unwrap();
+    assert!(status["configuration_warning"]
+        .as_str()
+        .unwrap()
+        .contains("defaults were restored"));
+    assert!(running
+        .service
+        .diagnostics
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.level == "warning" && entry.message.contains("defaults were restored")));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn route_edit_is_revalidated_if_publisher_connects_during_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let config = service.lock_controller().config().clone();
+    config.save(service.config_path.as_ref()).unwrap();
+    let mut route = config
+        .routes
+        .iter()
+        .find(|route| route.id == "twitch")
+        .unwrap()
+        .clone();
+    route.name = "Renamed".into();
+    let live = service.clone();
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let result = service
+        .edit_config(move |draft| {
+            draft
+                .upsert_route(route.clone())
+                .map_err(|error| error.to_string())?;
+            // This callback first edits the draft, before the write and live revalidation.
+            if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                live.lock_controller().connect(&route.id).unwrap();
+            }
+            Ok(())
+        })
+        .await;
+    assert!(matches!(result, Err(EditError::Rejected(_))));
+    assert!(service.lock_controller().snapshot().is_connected);
+    assert!(service.lock_controller().config() == &config);
+    assert!(Config::load(service.config_path.as_ref()).unwrap() == config);
 }
 
 #[tokio::test]
@@ -374,4 +454,281 @@ async fn overlay_controls_are_authenticated_persistent_and_visual_only() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(service.overlay.lock().unwrap().snapshot().test.is_none());
+}
+
+fn set_mode(id: &str, mode: open_delay_core::Mode) -> open_delay_core::Command {
+    open_delay_core::Command {
+        id: id.into(),
+        route_ids: None,
+        action: open_delay_core::Action::SetMode { mode },
+    }
+}
+
+fn poison<T: Send + 'static>(mutex: Arc<Mutex<T>>) {
+    let _ = std::thread::spawn(move || {
+        let _guard = mutex.lock().unwrap();
+        panic!("poison fixture");
+    })
+    .join();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execute_and_persist_writes_outside_the_controller_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let gate = open_delay_service::config_write_gate().lock().await;
+    let worker = service.clone();
+    let task = tokio::spawn(async move {
+        worker
+            .execute_and_persist(set_mode("persist-1", open_delay_core::Mode::Overlay))
+            .await
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut unblocked = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(c) = service.controller.try_lock() {
+            if c.config().preferences.mode == open_delay_core::Mode::Overlay {
+                unblocked = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        unblocked,
+        "command must be applied and the controller lock released while the disk write is pending"
+    );
+    assert!(service.snapshot().is_some());
+    assert!(!task.is_finished(), "write is still blocked by the gate");
+    drop(gate);
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.success);
+    assert_eq!(result.reason, None);
+    let saved = Config::load(dir.path().join("config.json")).unwrap();
+    assert_eq!(saved.preferences.mode, open_delay_core::Mode::Overlay);
+}
+
+#[tokio::test]
+async fn execute_and_persist_reports_save_failure_without_hiding_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = local_service(dir.path());
+    let parent_file = dir.path().join("not-a-directory");
+    std::fs::write(&parent_file, b"owned fixture").unwrap();
+    service.config_path = Arc::new(parent_file.join("config.json"));
+    let result = service
+        .execute_and_persist(set_mode("persist-fail", open_delay_core::Mode::Overlay))
+        .await;
+    assert!(result.success, "the command really executed");
+    assert_eq!(
+        result.reason.as_deref(),
+        Some(open_delay_service::CONFIG_NOT_SAVED)
+    );
+    assert_eq!(
+        service.controller.lock().unwrap().config().preferences.mode,
+        open_delay_core::Mode::Overlay
+    );
+    assert!(service
+        .diagnostics
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.level == "error"));
+
+    let retry = service
+        .execute_and_persist(set_mode("persist-fail", open_delay_core::Mode::Overlay))
+        .await;
+    assert_eq!(
+        retry.reason.as_deref(),
+        Some(open_delay_service::CONFIG_NOT_SAVED)
+    );
+}
+
+#[tokio::test]
+async fn command_api_surfaces_persistence_failure_as_500() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = local_service(dir.path());
+    let parent_file = dir.path().join("not-a-directory");
+    std::fs::write(&parent_file, b"owned fixture").unwrap();
+    service.config_path = Arc::new(parent_file.join("config.json"));
+    let response = api::router(service.clone())
+        .oneshot(
+            request("/api/v1/commands")
+                .method("POST")
+                .header("X-OpenDelay-Token", "test-token")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&set_mode("api-fail", open_delay_core::Mode::Overlay))
+                        .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let value: serde_json::Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value["success"], true);
+    assert_eq!(value["reason"], open_delay_service::CONFIG_NOT_SAVED);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_save_does_not_hold_controller_lock_during_disk_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let mut route = service
+        .controller
+        .lock()
+        .unwrap()
+        .config()
+        .routes
+        .iter()
+        .find(|r| r.id == "custom")
+        .unwrap()
+        .clone();
+    route.name = "Gated".into();
+    let gate = open_delay_service::config_write_gate().lock().await;
+    let router = api::router(service.clone());
+    let task = tokio::spawn(async move {
+        router
+            .oneshot(
+                request("/api/v1/routes")
+                    .method("POST")
+                    .header("X-OpenDelay-Token", "test-token")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&route).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !task.is_finished(),
+        "route writes are serialised with every other config write"
+    );
+    assert!(service.controller.try_lock().is_ok());
+    assert!(service.snapshot().is_some());
+    drop(gate);
+    let response = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = Config::load(dir.path().join("config.json")).unwrap();
+    assert!(saved.routes.iter().any(|r| r.name == "Gated"));
+}
+
+#[tokio::test]
+async fn poisoned_controller_is_reported_as_degraded_not_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let mut events = service.events.subscribe();
+    poison(service.controller.clone());
+    let snapshot = service
+        .snapshot()
+        .expect("a poisoned controller still yields a status");
+    assert_eq!(snapshot["degraded"], "controller_lock_poisoned");
+    service.publish();
+    let published = events.try_recv().expect("publish must not go silent");
+    assert!(published.contains("controller_lock_poisoned"));
+    let response = api::router(service.clone())
+        .oneshot(
+            request("/api/v1/status")
+                .header("X-OpenDelay-Token", "test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    for path in ["/api/v1/routes", "/api/v1/preferences"] {
+        let response = api::router(service.clone())
+            .oneshot(
+                request(path)
+                    .header("X-OpenDelay-Token", "test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    assert!(service
+        .diagnostics
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.level == "error"));
+}
+
+#[tokio::test]
+async fn diagnostics_survive_a_poisoned_log_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    service.record("info", "before poison");
+    poison(service.diagnostics.clone());
+    service.record("info", "after poison");
+    let response = api::router(service.clone())
+        .oneshot(
+            request("/api/v1/diagnostics")
+                .header("X-OpenDelay-Token", "test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: serde_json::Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let logs = value["logs"].as_array().unwrap();
+    assert_eq!(value["diagnostics_degraded"], true);
+    assert!(logs.iter().any(|l| l["message"] == "before poison"));
+    assert!(logs.iter().any(|l| l["message"] == "after poison"));
+}
+
+#[tokio::test]
+async fn overlay_status_reports_unavailable_controls_as_500_with_a_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    poison(service.overlay.clone());
+    let response = api::router(service.clone())
+        .oneshot(
+            request("/api/v1/overlay-status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(service.diagnostics.lock().unwrap().iter().any(
+        |entry| entry.level == "error" && entry.message == "Overlay control lock was poisoned"
+    ));
+}
+
+const SERVED_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'";
+
+#[tokio::test]
+async fn served_pages_carry_a_content_security_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("index.html"),
+        "<!doctype html><title>t</title>",
+    )
+    .unwrap();
+    let service = local_service(dir.path());
+    for path in ["/", "/overlay", "/api/v1/health"] {
+        let response = api::router(service.clone())
+            .oneshot(request(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_ne!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(
+            response.headers()["Content-Security-Policy"],
+            SERVED_CSP,
+            "{path}"
+        );
+    }
 }

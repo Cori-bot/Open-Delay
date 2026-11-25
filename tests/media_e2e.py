@@ -121,8 +121,13 @@ try:
         '-c:a', 'aac', '-b:a', '128k', '-f', 'flv', str(fixture)], capture_output=True, creationflags=flags)
     (run / 'fixture.log').write_bytes(generated.stderr)
     assert generated.returncode == 0, generated.stderr.decode(errors='replace')
-    service = spawn('service', [str(args.service.resolve()), '--data-dir', str(run / 'state'), '--api-port', '0', '--rtmp-port', '0'])
-    runtime_path = run / 'state/runtime.json'
+    state = run / 'state'
+    state.mkdir()
+    (state / 'config.json').write_text(json.dumps({
+        'preferences': {'disk_bytes': 64 * 1024 * 1024, 'cache_bytes': 8 * 1024 * 1024},
+    }), encoding='utf-8')
+    service = spawn('service', [str(args.service.resolve()), '--data-dir', str(state), '--api-port', '0', '--rtmp-port', '0'])
+    runtime_path = state / 'runtime.json'
     deadline = time.monotonic() + 25
     while not runtime_path.exists():
         assert service.poll() is None, 'Service exited during startup'
@@ -132,8 +137,7 @@ try:
     base = runtime['api_base']
     token = api('/session')['token']
     preferences = api('/preferences')
-    preferences.update(mode=args.mode, buffer_ms=3000, disk_bytes=64*1024*1024, cache_bytes=8*1024*1024)
-    # Running ring stays 2GiB for this launch; these settings only affect subsequent launches.
+    preferences.update(mode=args.mode, buffer_ms=3000)
     api('/preferences', preferences)
     with socket.socket() as port_check:
         port_check.bind(('127.0.0.1', 0))

@@ -8,6 +8,7 @@ const prefs = { language:'en',mode:'instant',buffer_ms:60000,disk_bytes:21474836
 const status = { sequence:1,version:'0.1.0',mode:'instant',effective_mode:'live',is_connected:false,desired_delay_ms:0,effective_delay_ms:0,transition_in_progress:false,overlay_hidden:false,routes:[],preferences:prefs };
 const control = { config:null,revision:0,source_recent:false,test:null };
 const commands = [];
+let failOverlayStatus=false;
 let holdNextRead=false; let releaseRead; let heldRead; let failNextSave=false;
 const errors = [];
 try {
@@ -39,6 +40,7 @@ try {
       control.test=body.state==='stop'?null:{id:crypto.randomUUID(),state:body.state,delay_ms:body.delay_ms,expires_at_ms:Date.now()+5000};
       data=control;
     } else if(url.pathname.endsWith('/overlay-status')) {
+      if(failOverlayStatus) return route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({message:'Engine stopped for test'})});
       if(url.searchParams.has('viewer')) control.source_recent=true;
       data={...status,...control};
     } else if(url.pathname.endsWith('/events')) return route.fulfill({status:503,body:'unavailable'});
@@ -78,6 +80,20 @@ try {
   await legacy.goto(`${origin}/overlay?theme=studio`); await legacy.waitForTimeout(700);
   assert.equal(await legacy.locator('.overlay-canvas').count(),0);
   await legacy.close();
+  console.log('Checking disconnected overlay signal (S8)');
+  failOverlayStatus=true;
+  const liveSource=await context.newPage(); const liveWarnings=[]; liveSource.on('console',message=>{ if(message.type()==='warning') liveWarnings.push(message.text()); }); liveSource.on('pageerror',e=>errors.push(e.message));
+  await liveSource.goto(`${origin}/overlay?managed=true`); await liveSource.waitForTimeout(900);
+  assert.equal(await liveSource.locator('.overlay-disconnected').count(),0,'A live OBS source never shows the disconnected indicator');
+  assert.equal(await liveSource.locator('.overlay-canvas').count(),0,'A live OBS source stays hidden while the engine is unreachable');
+  assert.ok(liveWarnings.some(text=>/overlay/i.test(text)),'The fetch failure is logged instead of being swallowed');
+  const previewSource=await context.newPage(); previewSource.on('pageerror',e=>errors.push(e.message));
+  await previewSource.goto(`${origin}/overlay?preview=true&lang=en`);
+  await previewSource.locator('.overlay-disconnected').waitFor();
+  assert.match(await previewSource.locator('.overlay-disconnected').innerText(),/Overlay disconnected/);
+  failOverlayStatus=false;
+  await previewSource.locator('.overlay-disconnected').waitFor({state:'detached'});
+  await liveSource.close(); await previewSource.close();
   console.log('Checking async responses');
   // A read started before a mutation must not undo its Stop-test state.
   holdNextRead=true;

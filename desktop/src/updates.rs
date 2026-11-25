@@ -1,6 +1,5 @@
 //! Signed updates stay native: the webview never supplies a package URL or bytes.
 use crate::{DesktopState, ServiceInfo};
-use open_delay_core::Config;
 use serde::Serialize;
 use std::{
     sync::{
@@ -324,36 +323,21 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<Snapshot, String> {
 
 async fn recover_service(app: &tauri::AppHandle, ports: (u16, u16)) -> Result<(), String> {
     let desktop = app.state::<DesktopState>();
-    let result = async {
-        let path = desktop.data.join("config.json");
-        let mut config = tokio::task::spawn_blocking(move || Config::load(path))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        config.preferences.api_port = ports.0;
-        config.preferences.rtmp_port = ports.1;
-        open_delay_service::start(
-            config,
-            desktop.data.join("config.json"),
-            desktop.data.clone(),
-            desktop.web.clone(),
-        )
-        .await
-        .map_err(|e| e.to_string())
-    }
-    .await;
+    let result = crate::start_engine(&desktop.data, &desktop.web, Some(ports)).await;
     match result {
         Ok(running) => {
+            let prefs = running
+                .service
+                .lock_controller()
+                .config()
+                .preferences
+                .clone();
             let info = ServiceInfo {
                 api_base: format!("http://127.0.0.1:{}", running.api_addr.port()),
                 error: None,
-                native_errors: desktop
-                    .info
-                    .lock()
-                    .map_err(|_| "Desktop state unavailable")?
-                    .native_errors
-                    .clone(),
+                native_errors: crate::apply_engine_preferences(app, &running.service, &prefs),
             };
+            crate::watch_engine(app, &running.service);
             *desktop
                 .running
                 .lock()
@@ -361,18 +345,15 @@ async fn recover_service(app: &tauri::AppHandle, ports: (u16, u16)) -> Result<()
             *desktop
                 .info
                 .lock()
-                .map_err(|_| "Desktop state unavailable")? = info;
+                .map_err(|_| "Desktop state unavailable")? = info.clone();
+            crate::emit_desktop_status(app, &info.native_errors);
             Ok(())
         }
         Err(error) => {
-            let mut info = desktop
-                .info
-                .lock()
-                .map_err(|_| "Desktop state unavailable")?;
-            info.api_base.clear();
-            info.error = Some(format!(
-                "The local engine could not restart after the failed update: {error}"
-            ));
+            crate::mark_engine_down(
+                app,
+                &format!("The local engine could not restart after the failed update: {error}"),
+            );
             Err(error)
         }
     }
@@ -381,6 +362,7 @@ async fn recover_service(app: &tauri::AppHandle, ports: (u16, u16)) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_delay_core::Config;
     #[test]
     fn configuration_requires_secure_endpoints_and_no_bypasses() {
         let value = serde_json::json!({ "pubkey":"public", "endpoints":["https://github.com/Cori-bot/Open-Delay/releases/latest/download/latest.json"] });

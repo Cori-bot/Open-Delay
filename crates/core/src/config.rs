@@ -1,7 +1,15 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, io::Write, path::Path};
+use std::{
+    collections::HashSet,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 pub const MAX_DELAY_MS: u64 = 600_000;
+/// Upper bound on packets retained in the shared history ring (all routes).
+/// `History` uses the same bound; the controller admits delays against it.
+pub const MAX_HISTORY_ENTRIES: usize = crate::DEFAULT_ENTRY_CAPACITY;
 pub const DEFAULT_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -30,7 +38,7 @@ pub enum Mode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Preferences {
     pub language: String,
     pub mode: Mode,
@@ -44,6 +52,27 @@ pub struct Preferences {
     pub quit_on_close: bool,
     pub onboarding_complete: bool,
     pub hotkeys: Hotkeys,
+    /// Shared secret LAN publishers must append to the local app
+    /// (`{local_app}~{lan_secret}`). A payload without this field deserializes
+    /// to an empty string, which `Controller::set_preferences` treats as "keep
+    /// the current secret" and `Config::load_recovering` replaces with a fresh
+    /// one; it is never persisted empty (validation refuses it).
+    #[serde(default)]
+    pub lan_secret: String,
+}
+/// Fresh LAN secret: UUID v4 rendered without dashes (32 alphanumerics).
+pub fn generate_lan_secret() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+pub fn is_valid_lan_secret(secret: &str) -> bool {
+    (16..=64).contains(&secret.len()) && secret.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+impl Preferences {
+    /// Replace the LAN secret and return the new value.
+    pub fn regenerate_lan_secret(&mut self) -> String {
+        self.lan_secret = generate_lan_secret();
+        self.lan_secret.clone()
+    }
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -60,11 +89,12 @@ impl Default for Preferences {
             quit_on_close: false,
             onboarding_complete: false,
             hotkeys: Hotkeys::default(),
+            lan_secret: generate_lan_secret(),
         }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Hotkeys {
     pub start_delay: Option<String>,
     pub go_live: Option<String>,
@@ -85,7 +115,6 @@ impl Default for Hotkeys {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct Route {
     pub id: String,
     pub name: String,
@@ -95,8 +124,25 @@ pub struct Route {
     pub enabled: bool,
     pub include_in_group: bool,
 }
+impl Route {
+    /// True when the configured upstream sends media (and the stream key) in
+    /// clear text. Legacy `rtmp://` routes stay valid; the UI should warn.
+    pub fn is_cleartext(&self) -> bool {
+        self.upstream_url
+            .get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("rtmp://"))
+    }
+}
+/// Result of [`Config::load_recovering`].
+#[derive(Debug, Clone)]
+pub struct LoadOutcome {
+    pub config: Config,
+    /// Recoverable problem worth surfacing to the user (quarantined file,
+    /// regenerated secret that could not be saved, ...).
+    pub warning: Option<String>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default = "Config::deserialization_defaults")]
 pub struct Config {
     pub preferences: Preferences,
     pub routes: Vec<Route>,
@@ -108,16 +154,32 @@ impl Default for Config {
 }
 
 impl Config {
+    fn deserialization_defaults() -> Self {
+        let mut config = Self::initial();
+        config.preferences.lan_secret.clear();
+        config
+    }
+
     pub fn initial() -> Self {
         let mut config = Self {
             preferences: Preferences::default(),
             routes: vec![],
         };
         for (id, name, upstream) in [
-            ("twitch", "Twitch", "rtmp://live.twitch.tv/app"),
+            (
+                "twitch",
+                "Twitch",
+                // Twitch "Default" ingest (url_template_secure published by
+                // https://ingest.twitch.tv/ingests).
+                "rtmps://ingest.global-contribute.live-video.net/app",
+            ),
             ("tiktok", "TikTok", ""),
             ("kick", "Kick", ""),
-            ("youtube", "YouTube", "rtmp://a.rtmp.youtube.com/live2"),
+            (
+                "youtube",
+                "YouTube",
+                "rtmps://a.rtmps.youtube.com:443/live2",
+            ),
             ("restream", "Restream", ""),
             ("custom", "Custom RTMP", ""),
         ] {
@@ -144,6 +206,7 @@ impl Config {
             || p.disk_bytes > 32 * 1024 * 1024 * 1024
             || p.cache_bytes > 256 * 1024 * 1024
             || (p.api_port != 0 && p.api_port == p.rtmp_port)
+            || !is_valid_lan_secret(&p.lan_secret)
         {
             return Err(CoreError::Invalid("Invalid preferences".into()));
         }
@@ -210,12 +273,99 @@ impl Config {
                     .into(),
             ));
         }
+        if url
+            .path_segments()
+            .into_iter()
+            .flatten()
+            .any(looks_like_stream_key)
+        {
+            return Err(CoreError::Invalid(
+                "The server URL path looks like it contains a stream key; enter only the server URL here and the stream key in its own field"
+                    .into(),
+            ));
+        }
         Ok(())
     }
+    /// Load at startup, returning defaults and a warning if recovery is needed.
+    /// Invalid files are moved aside. Read failures leave the path intact.
+    /// A missing or invalid LAN secret is regenerated and persisted.
+    pub fn load_recovering(path: impl AsRef<Path>) -> LoadOutcome {
+        let path = path.as_ref();
+        let parsed = match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<Self>(&bytes).map_err(CoreError::from),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return LoadOutcome {
+                    config: Self::initial(),
+                    warning: None,
+                }
+            }
+            Err(error) => {
+                return LoadOutcome {
+                    config: Self::initial(),
+                    warning: Some(format!(
+                        "Configuration could not be read ({error}); defaults are used for this session"
+                    )),
+                };
+            }
+        };
+        let mut config = match parsed {
+            Ok(config) => config,
+            Err(error) => return Self::quarantine(path, error),
+        };
+        let needs_secret = !is_valid_lan_secret(&config.preferences.lan_secret);
+        if needs_secret {
+            config.preferences.regenerate_lan_secret();
+        }
+        if let Err(error) = config.validate() {
+            return Self::quarantine(path, error);
+        }
+        let mut warning = None;
+        if needs_secret {
+            if let Err(error) = config.save(path) {
+                warning = Some(format!(
+                    "A new LAN secret was generated but could not be saved: {error}"
+                ));
+            }
+        }
+        LoadOutcome { config, warning }
+    }
+    fn quarantine(path: &Path, error: CoreError) -> LoadOutcome {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let mut name = path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| "config.json".into());
+        name.push(format!(".bad-{stamp}-{}", uuid::Uuid::new_v4().simple()));
+        let backup: PathBuf = path.with_file_name(name);
+        let warning = match fs::rename(path, &backup) {
+            Ok(()) => format!(
+                "Configuration was invalid ({error}); it was moved to {} and defaults were restored",
+                backup.display()
+            ),
+            Err(rename) => format!(
+                "Configuration was invalid ({error}) and could not be moved aside ({rename}); defaults are used for this session"
+            ),
+        };
+        LoadOutcome {
+            config: Self::initial(),
+            warning: Some(warning),
+        }
+    }
     pub fn load(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let path = path.as_ref();
         match fs::read(path) {
             Ok(bytes) => {
-                let config: Self = serde_json::from_slice(&bytes)?;
+                let mut config: Self = serde_json::from_slice(&bytes)?;
+                if config.preferences.lan_secret.is_empty() {
+                    // Files written before the LAN secret existed: create it
+                    // once and persist it so LAN publish URLs stay stable.
+                    config.preferences.regenerate_lan_secret();
+                    config.validate()?;
+                    config.save(path)?;
+                }
                 config.validate()?;
                 Ok(config)
             }
@@ -248,5 +398,77 @@ impl Config {
             let _ = fs::remove_file(&temporary);
         }
         result
+    }
+}
+
+/// Heuristic for SEC7: a path segment that is long and random-looking, or uses
+/// a well-known key prefix, is almost certainly a pasted stream key.
+fn looks_like_stream_key(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    let known_prefix = ["live_", "sk_", "fb-", "stream-", "key_", "upload_"]
+        .iter()
+        .any(|p| lower.starts_with(p));
+    if known_prefix && segment.len() >= 12 {
+        return true;
+    }
+    if segment.len() < 20 {
+        return false;
+    }
+    let digits = segment.bytes().any(|b| b.is_ascii_digit());
+    let letters = segment.bytes().any(|b| b.is_ascii_alphabetic());
+    if !digits || !letters {
+        return false;
+    }
+    let mut counts = std::collections::HashMap::new();
+    for c in segment.chars() {
+        *counts.entry(c).or_insert(0u32) += 1;
+    }
+    let len = segment.chars().count() as f64;
+    let entropy: f64 = counts
+        .values()
+        .map(|&n| {
+            let p = f64::from(n) / len;
+            -p * p.log2()
+        })
+        .sum();
+    entropy >= STREAM_KEY_ENTROPY_BITS
+}
+const STREAM_KEY_ENTROPY_BITS: f64 = 3.6;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_key_heuristic() {
+        assert!(looks_like_stream_key(
+            "live_123456789_AbCdEfGhIjKlMnOpQrStUv"
+        ));
+        assert!(looks_like_stream_key("x7k2-9mfp-3d1q-ab4c-8hz0"));
+        assert!(looks_like_stream_key("Q2xhdWRlS2V5U2VjcmV0MTIzNDU2"));
+        assert!(!looks_like_stream_key("live2"));
+        assert!(!looks_like_stream_key("app"));
+        assert!(!looks_like_stream_key("my-company-streaming-server"));
+        assert!(!looks_like_stream_key("2024-conference-live"));
+    }
+
+    #[test]
+    fn lan_secret_validation() {
+        assert!(is_valid_lan_secret(&generate_lan_secret()));
+        assert!(!is_valid_lan_secret(""));
+        assert!(!is_valid_lan_secret("0123456789abcde"));
+        assert!(!is_valid_lan_secret("0123456789abcdef-"));
+        assert!(is_valid_lan_secret(&"a".repeat(64)));
+        assert!(!is_valid_lan_secret(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn cleartext_detection() {
+        let mut route = Config::initial().routes[0].clone();
+        assert!(!route.is_cleartext());
+        route.upstream_url = "RTMP://host/app".into();
+        assert!(route.is_cleartext());
+        route.upstream_url.clear();
+        assert!(!route.is_cleartext());
     }
 }

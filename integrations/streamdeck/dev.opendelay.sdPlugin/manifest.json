@@ -117,6 +117,30 @@
         }
       ],
       "DisableAutomaticStates": true
+    },
+    {
+      "UUID": "dev.opendelay.dump",
+      "Name": "Dump",
+      "Tooltip": "Skip ahead in the delayed output (N/A until the engine supports it).",
+      "Icon": "imgs/dump",
+      "Controllers": [
+        "Keypad"
+      ],
+      "SupportedInMultiActions": true,
+      "PropertyInspectorPath": "ui/settings.html",
+      "States": [
+        {
+          "Image": "imgs/dump",
+          "TitleAlignment": "bottom",
+          "FontSize": 14
+        },
+        {
+          "Image": "imgs/dump",
+          "TitleAlignment": "bottom",
+          "FontSize": 14
+        }
+      ],
+      "DisableAutomaticStates": true
     }
   ]
 }

@@ -229,7 +229,9 @@ try:
     record('injected_failure', target='publisher-a', exit=publisher_a.returncode)
     wait_for('route A disconnected while route B remains connected', lambda _, r: not r['custom']['is_connected'] and r['kick']['is_connected'])
     response = command('survivor-live', 'go_live')
-    assert [item['route_id'] for item in response['results']] == ['kick'], response
+    # Go Live also cancels the pending delayed recovery for the disconnected route.
+    assert sorted(item['route_id'] for item in response['results']) == ['custom', 'kick'], response
+    assert all(item['success'] for item in response['results']), response
     wait_for('inactive grouped routes do not block survivor return live', lambda s, r: not s['transition_in_progress'] and r['kick']['effective_delay_ms'] == 0)
     observe(2)
     publisher_b.wait(timeout=30)

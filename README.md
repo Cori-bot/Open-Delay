@@ -20,6 +20,8 @@ La signature des paquets updater est distincte du certificat d’éditeur Window
 4. Démarrer la sortie, préparer l'historique, puis choisir un délai. Le preset **0 s** revient au direct et annule une préparation.
 5. Facultatif : ajouter l'URL d'overlay dans une source Navigateur 1920×1080, ou l'URL du dock dans les docks navigateur personnalisés.
 
+Guides pas à pas : [OBS Studio](docs/guides/obs-studio.md), [Streamlabs Desktop](docs/guides/streamlabs.md), [Aitum Vertical](docs/guides/aitum-vertical.md) (non qualifié), [Stream Deck](docs/guides/stream-deck.md) et [dépannage](docs/guides/depannage.md). Index : [docs/guides](docs/guides/README.md).
+
 Chaque route nécessite sa propre sortie OBS ; Open-Delay ne duplique pas une entrée vers plusieurs destinations. Le mode Instant utilise l'historique préparé. En mode Overlay, le direct continue pendant la construction, puis le contenu antérieur est rejoué. L'overlay est une source visuelle facultative ; il n'est pas ajouté automatiquement à OBS.
 
 ## Ports et données

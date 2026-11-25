@@ -3,5 +3,15 @@
   "identifier":"main",
   "description":"Bundled desktop window; commands remain local.",
   "windows":["main"],
-  "permissions":["core:default"]
+  "permissions":[
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-service-info",
+    "allow-desktop-status",
+    "allow-retry-service",
+    "allow-apply-desktop-preferences",
+    "allow-update-status",
+    "allow-check-update",
+    "allow-install-update"
+  ]
 }

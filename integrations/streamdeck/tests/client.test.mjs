@@ -39,7 +39,7 @@ test('obsolete session completion cannot replace a newer discovery epoch at the 
   assert.equal(await fresh,'current-token');assert.equal(client.token,'current-token');
 });
 test('button titles reflect actual selected output state', () => {
-  assert.equal(buttonState(null).title,'OFF');
+  assert.equal(buttonState(null).title,'ERR');
   assert.equal(buttonState(status).title,'LIVE');
   assert.equal(buttonState({...status,routes:[{...route,effective_mode:'building_delay'}]}).title,'BUILD');
   assert.equal(buttonState({...status,routes:[{...route,transport_state:'recovering'}]}).title,'REC');
@@ -68,4 +68,53 @@ test('dynamic discovery resets sessions, uses header tokens, does not retry comm
   assert.equal(calls[1].options.headers['X-OpenDelay-Token'],'session-secret');
   let attempts=0;client.fetchImpl=async()=>{attempts++;throw new Error('transport lost');};
   await assert.rejects(client.command({id:'one',action:'toggle_delay',delay_ms:15000}));assert.equal(attempts,1);
+});
+
+test('C-5: building shows fill %, transitioning shows WAIT, other titles kept', () => {
+  const building={...route,effective_mode:'building_delay',buffer:{degraded:false,fill_ms:4500,target_ms:15000}};
+  assert.equal(buttonState({...status,routes:[building]}).title,'30%');
+  assert.equal(buttonState({...status,routes:[{...building,buffer:{degraded:false,fill_ms:20000,target_ms:15000}}]}).title,'99%');
+  assert.equal(buttonState({...status,routes:[{...building,buffer:{degraded:false}}]}).title,'BUILD');
+  assert.equal(buttonState({...status,routes:[{...route,effective_mode:'transitioning'}]}).title,'WAIT');
+  assert.equal(buttonState({...status,routes:[{...route,effective_mode:'preparing'}]}).title,'WAIT');
+});
+test('K6: dump command and settings', () => {
+  assert.deepEqual(commandFor('dev.opendelay.dump',{},'d'),{id:'d',action:'dump',seconds:5});
+  assert.deepEqual(commandFor('dev.opendelay.dump',{dump_seconds:'12',route_id:'custom'},'d'),{id:'d',action:'dump',seconds:12,route_ids:['custom']});
+  for (const value of [0,-1,601,1.5,'',null,'1e2']) assert.throws(() => normalizeSettings({ dump_seconds:value }));
+  assert.equal(parseStreamDeckEvent('{"event":"keyDown","context":"k","action":"dev.opendelay.dump"}').action,'dev.opendelay.dump');
+});
+function sseClient(chunks, { contentType='text/event-stream', ok=true, code=200 }={}) {
+  const calls=[];
+  const client=new OpenDelayClient({readFileImpl:async()=>JSON.stringify({name:'Open-Delay',api_base:'http://127.0.0.1:54123',pid:1}),fetchImpl:async(url,options)=>{
+    calls.push({url,options});
+    if(url.endsWith('/session')) return {ok:true,json:async()=>({token:'session-secret'})};
+    const body=new ReadableStream({start(c){for(const chunk of chunks)c.enqueue(new TextEncoder().encode(chunk));c.close();}});
+    return new Response(body,{status:code,headers:{'content-type':contentType}});
+  }});
+  return {client,calls};
+}
+test('C-5: events() authenticates and parses SSE status events across chunks', async () => {
+  const json=JSON.stringify({...status,sequence:7});
+  const {client,calls}=sseClient([': keepalive\n\n','event: status\ndata: '+json.slice(0,20),json.slice(20)+'\n\n','event: other\ndata: {}\n\n']);
+  const received=[];
+  for await (const value of client.events({signal:new AbortController().signal})) received.push(value.sequence);
+  assert.deepEqual(received,[7]);
+  const sse=calls.find(call=>call.url.endsWith('/api/v1/events'));
+  assert.equal(sse.options.headers['X-OpenDelay-Token'],'session-secret');
+  assert(!sse.url.includes('secret'));
+});
+test('C-5: events() rejects unavailable streams and invalid payloads', async () => {
+  const drain=async client=>{for await (const _ of client.events({signal:new AbortController().signal}));};
+  await assert.rejects(drain(sseClient([],{ok:false,code:404}).client),/404/);
+  await assert.rejects(drain(sseClient(['{}'],{contentType:'application/json'}).client),/Event stream unavailable/);
+  await assert.rejects(drain(sseClient(['event: status\ndata: {"bad":1}\n\n']).client),/Invalid local status/);
+});
+test('K6: capabilities() reads the diagnostics capability map', async () => {
+  const client=new OpenDelayClient({readFileImpl:async()=>JSON.stringify({name:'Open-Delay',api_base:'http://127.0.0.1:54123',pid:1}),fetchImpl:async url=>{
+    if(url.endsWith('/session')) return {ok:true,json:async()=>({token:'session-secret'})};
+    assert(url.endsWith('/api/v1/diagnostics'));
+    return {ok:true,status:200,json:async()=>({capabilities:{h264_aac:true,dump:true}})};
+  }});
+  assert.equal((await client.capabilities()).dump,true);
 });

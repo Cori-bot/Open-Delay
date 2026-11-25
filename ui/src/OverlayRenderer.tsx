@@ -21,6 +21,9 @@ export function OverlayPage() {
   const [urlConfig] = useState(() => parseOverlay(new URLSearchParams(location.search)));
   const [managed] = useState(() => new URLSearchParams(location.search).get('managed') === 'true');
   const [viewer] = useState(() => crypto.randomUUID());
+  // Preview pages (never the live OBS source) may show that the engine is unreachable.
+  const [preview] = useState(() => new URLSearchParams(location.search).get('preview') === 'true');
+  const [disconnected, setDisconnected] = useState(false);
   const [control, setControl] = useState<OverlayControl | null>(null);
   const config = managed && control?.config ? control.config : urlConfig;
   const [status, setStatus] = useState<OverlayStatus | null>(null);
@@ -34,28 +37,37 @@ export function OverlayPage() {
   }, [control?.test]);
   useEffect(() => {
     document.documentElement.lang = config.lang; document.body.classList.add('transparent');
-    let cancelled = false; let timer: ReturnType<typeof setTimeout>; let fade: ReturnType<typeof setTimeout>;
+    let cancelled = false; let timer: ReturnType<typeof setTimeout>; let fade: ReturnType<typeof setTimeout>; let failing = false;
     const controller = new AbortController();
     async function tick() {
       try {
         const response = await fetch(`/api/v1/overlay-status${managed ? `?viewer=${viewer}` : ''}`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(1500)]), cache: 'no-store' });
-        if (!response.ok) throw new Error('Overlay unavailable');
+        if (!response.ok) throw new Error(`Overlay status unavailable (HTTP ${response.status})`);
         const payload: unknown = await response.json();
         const next = parseOverlayStatus(payload);
         const nextControl = managed ? parseOverlayControl(payload) : null;
         if (!cancelled) {
+          failing = false; setDisconnected(false);
           setStatus(next);
           setControl(nextControl);
           if (next.overlay_hidden) { previous.current = null; setPopup(false); }
           else if (next.mode !== 'instant' && previous.current !== null && previous.current !== next.effective_mode) { setPopup(true); clearTimeout(fade); fade = setTimeout(() => setPopup(false), 3500); }
           previous.current = next.overlay_hidden ? null : next.effective_mode;
         }
-      } catch { if (!cancelled) { setStatus(null); setControl(null); previous.current = null; setPopup(false); } }
+      } catch (cause) {
+        if (!cancelled) {
+          // Hidden on air on purpose, but never silent: log once per outage with its cause.
+          if (!failing) console.warn('Open-Delay overlay: engine status unavailable, overlay hidden', cause);
+          failing = true; setDisconnected(true);
+          setStatus(null); setControl(null); previous.current = null; setPopup(false);
+        }
+      }
       if (!cancelled) timer = setTimeout(tick, 500);
     }
     void tick();
     return () => { cancelled = true; controller.abort(); clearTimeout(timer); clearTimeout(fade); document.body.classList.remove('transparent'); };
   }, [config.lang, managed, viewer]);
+  if (preview && disconnected) return <div className="overlay-disconnected" role="status">{config.lang === 'fr' ? 'Overlay déconnecté du moteur' : 'Overlay disconnected from the engine'}</div>;
   if (managed && control?.config && control.test) return <OverlayVisual key={control.test.id} config={config} state={control.test.state} delay={control.test.delay_ms} popup={true}/>;
   const presentation = overlayPresentation(status, config);
   if (!presentation.visible) return null;

@@ -56,7 +56,7 @@ try {
   await page.getByText('Shortcut already registered',{exact:true}).waitFor();
   await page.evaluate(()=>window.emitNative('desktop-status',{errors:[]}));
   await page.evaluate(()=>window.emitNative('command-result',{success:false,reason:'buffer_not_ready',status:window.nativeStatusFixture,results:[]}));
-  await page.getByText('buffer_not_ready',{exact:true}).waitFor();
+  await page.getByText('Command refused: not enough history',{exact:true}).waitFor();
   runtime.is_connected=false;status.is_connected=false;
   await page.goto(`${origin}/?page=settings`);
   await install.waitFor();await install.click();

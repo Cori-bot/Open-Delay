@@ -1,0 +1,88 @@
+# Dépannage
+
+Symptôme → cause probable → action. Les messages techniques du moteur sont en anglais ; ils apparaissent dans l'état de la route et dans **Aide → Journaux récents** (*Help → Recent logs*, bouton **Charger les journaux**). Les journaux ne contiennent jamais de clé de stream : vous pouvez les partager pour obtenir de l'aide.
+
+## Sommaire
+
+- [Sortie refusée (codec)](#sortie-refusée-codec)
+- [Le délai n'est pas encore prêt](#le-délai-nest-pas-encore-prêt)
+- [Délai dégradé](#délai-dégradé)
+- [Reconnexion](#reconnexion)
+- [Ports](#ports)
+- [Pare-feu](#pare-feu)
+- [SmartScreen à l'installation](#smartscreen-à-linstallation)
+
+## Sortie refusée (codec)
+
+| Symptôme | Cause | Action |
+|---|---|---|
+| La route passe en **ERREUR** dès le démarrage d'OBS ; message `Only H.264 AVC video is supported by this build` | Encodeur HEVC (H.265), AV1 ou Enhanced RTMP | Dans OBS, **Paramètres → Sortie → Encodeur vidéo** : choisissez un encodeur **H.264** (voir [OBS Studio § 3](obs-studio.md#3-réglages-dencodage-recommandés)) |
+| Message `Only AAC audio is supported by this build` | Encodeur audio autre qu'AAC | Revenez à l'encodeur audio AAC |
+| Message `Unsupported AVC packet type`, `Unsupported media message type` ou `Aggregate RTMP media is not supported by this build` | Vidéo multipiste, Enhanced Broadcasting ou format RTMP non pris en charge | Désactivez **Vidéo multipiste** (*Multitrack Video*) dans **Paramètres → Stream (flux)** |
+| Message `Multiple message streams per route are unsupported` | Plusieurs flux envoyés vers la même route | Une sortie OBS par route |
+
+Open-Delay 0.2 accepte uniquement H.264/AAC. Enhanced RTMP (HEVC, AV1, multipiste) est prévu, pas disponible.
+
+## Le délai n'est pas encore prêt
+
+| Symptôme | Cause | Action |
+|---|---|---|
+| **PRÉPARATION** (*PREPARING*) persiste ; la consigne est affichée mais le **DÉLAI EFFECTIF** reste inférieur | Le moteur n'a pas encore reçu assez de média pour la durée demandée | Attendez la fin de la barre **Progression de la préparation**. Pour rester en direct : **Annuler et rester en direct** |
+| Rien ne se passe | Aucune route connectée ou route exclue du groupe | Vérifiez que la sortie OBS est démarrée et que la route est incluse dans les commandes du groupe (**Inclure dans les commandes du groupe**) |
+
+## Délai dégradé
+
+| Symptôme | Cause | Action |
+|---|---|---|
+| Statut **DÉGRADÉ** (*DEGRADED*) ; message `Requested delay cannot be sustained within the shared byte budget` | Le délai demandé dépasse ce que le budget disque partagé peut conserver au débit actuel. Le délai précédent est conservé, jamais remplacé en silence par le direct | Demandez un délai plus court, baissez le débit OBS, ou augmentez **Paramètres → Préparation et stockage → Budget disque global** (modifiable hors streaming, redémarrage du moteur requis) |
+| Message `Insufficient retained history to sustain the active delay` ; la sortie s'arrête | L'historique conservé ne couvre plus le délai actif | Même action. La sortie s'arrête volontairement avec une erreur : aucun retour silencieux au direct |
+| Message `History storage failed or capacity is insufficient` | Écriture impossible dans `%LOCALAPPDATA%/Open-Delay/` ou espace disque insuffisant | Libérez de l'espace disque ; vérifiez que le dossier est accessible en écriture |
+
+Budget disque par défaut : 2 Gio, partagé entre toutes les routes. Délai maximal : 600 s.
+
+## Reconnexion
+
+| Symptôme | Cause | Action |
+|---|---|---|
+| Statut **RECONNEXION** (*RECOVERING*) ; journal `...; reconnecting with delay protection retained` | La connexion vers la plateforme a échoué. Le moteur réessaie après 1, 2, 4, 8, 15 puis 30 s, en conservant le délai | Vérifiez votre connexion internet. Aucun geste requis si la reconnexion aboutit |
+| Erreur `Retained history cannot protect the requested delay after reconnect` ou `No fresh keyframe after upstream reconnect` | Après la coupure, l'historique ne permet plus de reprendre au délai demandé | Redémarrez la sortie OBS, puis préparez à nouveau le délai |
+| `Upstream connection failed`, `Upstream publication was rejected or stopped`, `TLS certificate validation or handshake failed` | Serveur de destination incorrect, clé refusée par la plateforme, ou problème `rtmps://` | Vérifiez le **Serveur de destination** dans Open-Delay et la **Clé de stream** dans OBS |
+| `Publisher has been idle for 30 seconds` | OBS n'envoie plus de données | Vérifiez OBS (sortie arrêtée, plantage, réseau local) |
+| OBS se reconnecte seul après une coupure | La session de la route se termine à la déconnexion d'OBS ; son historique est effacé | Après la reconnexion, vérifiez le délai effectif et préparez à nouveau le délai si besoin. La reconstruction automatique du délai est prévue, pas encore disponible |
+| `A different publisher already owns this route` | Une autre sortie (autre clé) envoie déjà vers cette route | Une seule sortie par route ; arrêtez l'autre sortie ou utilisez une autre route |
+| `No fresh keyframe for live return within 15 seconds` | Retour au direct sans nouvelle image clé reçue | Réglez l'**intervalle d'images clés** d'OBS sur **2** |
+
+## Ports
+
+| Symptôme | Cause | Action |
+|---|---|---|
+| Écran **Le moteur est injoignable.** (*The engine is unavailable.*) | Le moteur n'est pas démarré ou ses ports sont pris | **Réessayer** (*Retry*) ; sinon **Relancer avec des ports libres** (*Retry with free ports*) : deux ports libres sont attribués sans toucher aux autres applications |
+| OBS n'arrive plus à se connecter après un redémarrage | Le port RTMP a changé (collision avec une autre application) | Recopiez l'adresse locale affichée par Open-Delay dans OBS (et l'adresse du dock, et l'URL d'overlay) |
+| Vous avez fixé un port qui est déjà utilisé | **Port d'entrée RTMP** ou **Port API / dock / overlay** occupé | Choisissez un autre port, ou **0** pour l'attribution automatique, puis mettez à jour les URLs dans OBS. Open-Delay ne remplace jamais silencieusement un service existant |
+| Le plugin Stream Deck affiche `OFF` alors que le moteur tourne | Moteur lancé avec un `--data-dir` personnalisé | Le plugin ne lit que `%LOCALAPPDATA%/Open-Delay/runtime.json` |
+
+Open-Delay n'utilise pas de port fixe : les adresses affichées correspondent toujours aux ports réellement ouverts.
+
+## Pare-feu
+
+| Symptôme | Cause | Action |
+|---|---|---|
+| Fonctionnement sur un seul PC | L'API, le dock, l'overlay et l'entrée RTMP écoutent uniquement sur `127.0.0.1` | Aucune règle de pare-feu nécessaire |
+| Un second PC (PC de stream séparé) ne parvient pas à envoyer vers Open-Delay | L'entrée réseau local est désactivée par défaut, ou le pare-feu Windows bloque le port RTMP | Activez **Paramètres → Réseau local → Autoriser l'entrée RTMP depuis le réseau local**, redémarrez le moteur, autorisez Open-Delay sur les **réseaux privés** si Windows le demande. Seule l'entrée média est exposée ; le contrôle reste limité à ce PC |
+
+L'adresse LAN à saisir sur l'autre PC n'est pas encore affichée dans l'application (prévu) : utilisez l'adresse IP locale de ce PC avec le port RTMP affiché.
+
+## SmartScreen à l'installation
+
+| Symptôme | Cause | Action |
+|---|---|---|
+| Windows affiche « Windows a protégé votre ordinateur » au lancement de l'installateur | L'installateur n'a pas encore de signature Authenticode (certificat d'éditeur) | Vérifiez d'abord le fichier : comparez `Get-FileHash .\<installateur>.exe -Algorithm SHA256` avec `SHA256SUMS.txt` de la même release GitHub. Si l'empreinte correspond, cliquez sur **Informations complémentaires**, puis **Exécuter quand même** |
+| Doute sur l'origine du fichier | Téléchargé ailleurs que sur les releases officielles | Ne l'exécutez pas ; téléchargez-le depuis https://github.com/Cori-bot/Open-Delay/releases/latest |
+
+Les mises à jour installées depuis l'application (**Paramètres → Mises à jour**) sont vérifiées avec une clé publique embarquée, indépendamment de SmartScreen.
+
+## Sources
+
+- Messages d'erreur : `crates/service/src/engine.rs`, `crates/core/src/controller.rs` (version 0.2.x).
+- Interface : `ui/src/App.tsx`.
+- Installation et ports : `README.md`.

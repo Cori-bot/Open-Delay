@@ -19,7 +19,15 @@ try {
     status.routes = [runtime];
     const page=await browser.newPage({viewport:{width,height:820},reducedMotion:'reduce'}); const errors=[]; const commands=[];
     let overlayConfig = null;
+    let releaseDelay;
+    let holdDelay = false;
+    let eventStatus = null;
+    let statusAfterTimeout = null;
+    let routeReads = 0;
+    let failLanguageSave = false;
+    const warnings = [];
     page.on('pageerror', e=>errors.push(e.message));
+    page.on('console', message=>{ if (message.type() === 'warning') warnings.push(message.text()); });
     await page.addInitScript((value)=>{ localStorage.setItem('open-delay.language',value); localStorage.setItem('open-delay.intro-v1','seen'); },lang);
     await page.route('**/api/v1/**',async routeRequest=>{
       const url=new URL(routeRequest.request().url()); let data;
@@ -28,16 +36,25 @@ try {
         if (routeRequest.request().method() === 'POST') overlayConfig = routeRequest.request().postDataJSON();
         data={config:overlayConfig,revision:0,source_recent:false,test:null};
       }
-      else if(url.pathname.endsWith('/events')) return routeRequest.fulfill({status:503,body:'unavailable'});
-      else if(url.pathname.endsWith('/status')) data={...status,preferences:{...preferences,language:lang},endpoints:{...status.endpoints,api_base:origin}};
-      else if(url.pathname.endsWith('/routes')) data={routes:configuredRoutes};
+      else if(url.pathname.endsWith('/events')) {
+        if (eventStatus) return routeRequest.fulfill({ contentType:'text/event-stream', body:`event: status\ndata: ${JSON.stringify(eventStatus)}\n\n` });
+        return routeRequest.fulfill({status:503,body:'unavailable'});
+      }
+      else if(url.pathname.endsWith('/status')) data={...status,...statusAfterTimeout,preferences:{...preferences,language:lang},endpoints:{...status.endpoints,api_base:origin}};
+      else if(url.pathname.endsWith('/routes')) { routeReads++; data={routes:configuredRoutes}; }
       else if(url.pathname.endsWith('/preferences')) {
         if (routeRequest.request().method() === 'POST') {
+          if (failLanguageSave) return routeRequest.fulfill({status:409,contentType:'application/json',body:JSON.stringify({reason:'invalid_delay'})});
           Object.assign(preferences, routeRequest.request().postDataJSON());
           data={success:true,restart_required:false,preferences:{...preferences,language:lang}};
         } else data={...preferences,language:lang};
       }
-      else if(url.pathname.endsWith('/commands')) { const command=routeRequest.request().postDataJSON(); commands.push(command.action); if(command.action==='set_delay') await new Promise(resolve=>setTimeout(resolve,1200)); data={success:true,status:{...status,sequence:2,version:undefined,preferences:{...preferences,language:lang}},results:[]}; }
+      else if(url.pathname.endsWith('/commands')) {
+        const { action }=routeRequest.request().postDataJSON();
+        commands.push(action);
+        if(action==='set_delay' && holdDelay) await new Promise(resolve=>{ releaseDelay=resolve; });
+        data={success:action!=='set_delay',status:{...status,sequence:2,version:undefined,preferences:{...preferences,language:lang}},results:[]};
+      }
       else data={entries:[]};
       await routeRequest.fulfill({status:200,contentType:'application/json',body:JSON.stringify(data)});
     });
@@ -113,7 +130,36 @@ try {
         await page.keyboard.press('Escape');
         await page.setViewportSize({width,height:820});
       }
-      if(lang==='fr' && width===1100 && current==='dashboard') { await page.locator('.presets button').nth(1).click(); await page.getByRole('button',{name:'Revenir au direct',exact:true}).click(); await page.waitForTimeout(100); assert.deepEqual(commands,['set_delay']); await page.waitForTimeout(1300); assert.deepEqual(commands.slice(0,2),['set_delay','go_live']); assert.equal(await page.locator('.version').innerText(), 'Open-Delay 0.1.0'); }
+      if(lang==='fr' && width===1100 && current==='dashboard') {
+        holdDelay = true;
+        await page.locator('.presets button').nth(1).click();
+        const liveResponse = page.waitForResponse(response => response.url().endsWith('/commands') && response.request().postDataJSON().action === 'go_live', {timeout:4000});
+        try {
+          await page.getByRole('button',{name:'Revenir au direct',exact:true}).click();
+          await liveResponse;
+          assert.deepEqual(commands,['set_delay','go_live']);
+        } finally { holdDelay = false; releaseDelay?.(); }
+        await page.getByText('Commande refusée par le moteur', {exact:true}).waitFor();
+        assert.equal(await page.locator('.version').innerText(), 'Open-Delay 0.1.0');
+        await page.getByRole('button',{name:'Réessayer',exact:true}).click();
+        await page.getByRole('alert').waitFor({state:'hidden'});
+        assert.ok(warnings.some(message => message.includes('status event stream') && message.includes('503')));
+        // Shorten the network deadline for the held command while using the real timeout path.
+        await page.evaluate(() => {
+          const timeout = AbortSignal.timeout.bind(AbortSignal);
+          const fetchRequest = window.fetch.bind(window);
+          window.fetch = (input, init) => String(input).endsWith('/commands')
+            ? fetchRequest(input, {...init,signal:timeout(400)})
+            : fetchRequest(input, init);
+        });
+        holdDelay = true;
+        statusAfterTimeout = {sequence:3,desired_delay_ms:15000,effective_delay_ms:15000,routes:[{...runtime,desired_delay_ms:15000,effective_delay_ms:15000}]};
+        try {
+          await page.locator('.presets button').nth(1).click();
+          await page.getByText(/Résultat incertain.*Vérifiez le délai effectif/).waitFor();
+          await page.waitForFunction(()=>document.querySelector('.delay-number span')?.textContent==='15');
+        } finally { holdDelay = false; releaseDelay?.(); statusAfterTimeout = null; }
+      }
       console.log(`OK ${lang} ${width} ${current}`);
     }
     if (lang === 'fr' && width === 1100) {
@@ -129,8 +175,18 @@ try {
       await page.getByRole('navigation').getByRole('button', {name:'Paramètres',exact:true}).click();
       assert.equal(await delayField.inputValue(), '60');
       await delayField.fill('70');
+      // Simulate another client editing a field immediately before this save.
+      preferences.buffer_ms = 75000;
       await page.getByRole('button', {name:'Enregistrer les réglages',exact:true}).click();
       await page.getByText('Réglages enregistrés.', {exact:true}).waitFor();
+      assert.equal(preferences.buffer_ms, 75000);
+      assert.equal(preferences.hotkeys.custom_delay_ms, 70000);
+      preferences.buffer_ms = 60000;
+      failLanguageSave = true;
+      await page.getByRole('button', {name:'EN',exact:true}).click();
+      await page.getByText('Requête refusée : délai invalide (0 à 600 s).', {exact:true}).waitFor();
+      assert.equal(await page.getByRole('button', {name:'FR',exact:true}).getAttribute('aria-pressed'), 'true');
+      failLanguageSave = false;
       await page.getByRole('navigation').getByRole('button', {name:'Aide',exact:true}).click();
       assert.equal(await page.getByRole('dialog').count(), 0);
       preferences.hotkeys.custom_delay_ms = 60000;
@@ -152,6 +208,37 @@ try {
       assert.ok(saveBox.y >= 0 && saveBox.y + saveBox.height <= 400, 'Dialog save reachable in short window');
       await page.keyboard.press('Escape');
       assert.equal(await page.getByRole('dialog').count(), 0);
+      // SSE knows about the group change before the route list fetch completes.
+      const second = {...route,id:'youtube-2',local_app:'youtube-2',name:'YouTube secondaire'};
+      configuredRoutes = [{...route,include_in_group:false}];
+      preferences.hotkeys.go_live = 'Ctrl+Shift+L';
+      await page.goto(`${origin}/?page=dashboard`);
+      const goLive = page.getByRole('button',{name:'Revenir au direct',exact:true});
+      await page.getByText('Commandes du groupe · 0 sortie(s) activée(s), 0 connectée(s)', {exact:true}).waitFor();
+      assert.equal(await goLive.isDisabled(),true);
+      const reads = routeReads;
+      configuredRoutes = [route,second];
+      eventStatus = {...status,sequence:10,routes:[{...runtime,enabled:true,include_in_group:true,name:route.name,platform:route.platform},{...runtime,id:second.id,enabled:true,include_in_group:true,name:second.name,platform:second.platform}],preferences,endpoints:{...status.endpoints,api_base:origin}};
+      await page.getByRole('button',{name:/YouTube secondaire/}).waitFor();
+      assert.ok(routeReads > reads, 'SSE triggered a route list refresh');
+      assert.equal(await goLive.isEnabled(),true);
+      await goLive.focus();
+      const shortcutResponse = page.waitForResponse(response => response.url().endsWith('/commands') && response.request().postDataJSON().action === 'go_live');
+      await page.keyboard.press('Control+Shift+l');
+      await shortcutResponse;
+      eventStatus = {...eventStatus,sequence:11,routes:eventStatus.routes.map(value=>({...value,is_connected:false,transport_state:'disconnected'}))};
+      await page.getByRole('navigation').getByRole('button', {name:'Multi-stream',exact:true}).click();
+      const secondCard = page.locator('.route-card').filter({hasText:second.name});
+      await secondCard.getByRole('button',{name:'Modifier la destination',exact:true}).click();
+      const secondDialog = page.getByRole('dialog');
+      assert.equal(await secondDialog.getByLabel('Nom',{exact:true}).inputValue(),second.name);
+      await secondDialog.getByRole('button',{name:'Retirer cette destination',exact:true}).click();
+      assert.match(await secondDialog.getByRole('alert').innerText(),/YouTube secondaire/);
+      await secondDialog.getByRole('button',{name:'Annuler',exact:true}).click();
+      assert.equal(await secondDialog.getByRole('button',{name:'Confirmer la suppression',exact:true}).count(),0);
+      await page.keyboard.press('Escape');
+      configuredRoutes = [route];
+      preferences.hotkeys.go_live = null;
     }
     if (lang==='en' && width===1100) {
       status.is_connected=false; status.routes=[{...runtime,is_connected:false,transport_state:'error',error:'Output unavailable'}];

@@ -5,6 +5,7 @@
 **Date :** 11 Novembre 2026  
 **Auteurs :** Équipe d'Ingénierie & d'Audit Open-Delay  
 **Statut :** Document de Référence et de Spécification Stratégique  
+**Révision :** 25 novembre 2026 — faits concurrentiels revérifiés sur le web public (voir [§ 3.6 Sources](#36-sources-et-vérifications-au-25-novembre-2026)) ; affirmations non prouvées requalifiées (audit C-11).\
 **Format :** Markdown Exhaustif Français (Normes Broadcast & Architecture Logicielle)
 
 ---
@@ -42,6 +43,7 @@
     - [3.1.3 InstantClone (Soulhackzlol / s1moscs)](#313-instantclone-soulhackzlol--s1moscs)
     - [3.1.4 Streamdelay (Streamwall)](#314-streamdelay-streamwall)
     - [3.1.5 Plugins Internes OBS (`obs-broadcast-delay` / `obs-broadcast-censure`)](#315-plugins-internes-obs-obs-broadcast-delay--obs-broadcast-censure)
+    - [3.1.6 Elsrdorito/instantdelay (proxy Node.js, MIT)](#316-elsrdoritoinstantdelay-proxy-nodejs-mit)
   - [3.2 Suites Logicielles de Production Broadcast](#32-suites-logicielles-de-production-broadcast)
     - [3.2.1 Fonctionnalité Native "Délai du flux" dans OBS Studio](#321-fonctionnalité-native-délai-du-flux-dans-obs-studio)
     - [3.2.2 vMix (Studio, 4K, Pro, MAX)](#322-vmix-studio-4k-pro-max)
@@ -56,6 +58,7 @@
     - [3.4.2 Sécurité Physique, Vie Privée et Anti-Doxxing / Anti-Swatting (IRL)](#342-sécurité-physique-vie-privée-et-anti-doxxing--anti-swatting-irl)
     - [3.4.3 Modération et Conformité TOS/DMCA (Trolls Vocaux et Musique)](#343-modération-et-conformité-tosdmca-trolls-vocaux-et-musique)
   - [3.5 Grille d'Évaluation Multicritères Exhaustive (10 Solutions x 10 Critères)](#35-grille-dévaluation-multicritères-exhaustive-10-solutions-x-10-critères)
+  - [3.6 Sources et vérifications au 25 novembre 2026](#36-sources-et-vérifications-au-25-novembre-2026)
 - [4. Diagnostic Critique des Faiblesses, Manques et Anomalies d'Open-Delay (R3)](#4-diagnostic-critique-des-faiblesses-manques-et-anomalies-dopen-delay-r3)
   - [4.1 Rejet Formel d'Enhanced RTMP (AV1, HEVC/H.265 et HDR)](#41-rejet-formel-denhanced-rtmp-av1-hevch265-et-hdr)
   - [4.2 Rejet de l'Audio Multi-Piste (Twitch VOD Track & Protection DMCA)](#42-rejet-de-laudio-multi-piste-twitch-vod-track--protection-dmca)
@@ -144,7 +147,7 @@ La problématique du streamer ne consiste pas à choisir unilatéralement entre 
 
 ### 1.4 Genèse et Mission d'Open-Delay
 
-Face à ce constat, les streamers étaient historiquement contraints de choisir entre des solutions payantes par abonnement mensuel onéreux et instables (comme *InstantDelay*), des plugins expérimentaux nécessitant des compétences poussées d'administration système, ou les réglages rigides natifs d'OBS Studio obligeant à couper entièrement la diffusion pour modifier le délai.
+Face à ce constat, les streamers étaient historiquement contraints de choisir entre des solutions commerciales payantes (comme *InstantDelay* : abonnement mensuel ou annuel, ou licence à vie par PC), des plugins expérimentaux nécessitant des compétences poussées d'administration système, ou les réglages rigides natifs d'OBS Studio obligeant à couper entièrement la diffusion pour modifier le délai.
 
 **Open-Delay** est né avec l'ambition de fournir une solution logicielle universelle, 100 % locale, gratuite (*source-available*), ultra-sécurisée et sans dépendance au cloud. En s'insérant comme un **proxy de streaming local intermédiaire** entre l'encodeur (OBS Studio) et les plateformes de diffusion (Twitch, YouTube, Kick), Open-Delay redonne au streamer le contrôle total sur l'axe du temps de son flux.
 
@@ -359,17 +362,20 @@ Le marché des outils de gestion de délai et de sécurisation de diffusion pour
 ### 3.1 Solutions Logicielles Dédiées Spécialisées
 
 #### 3.1.1 InstantDelay v3.0 (Lypningeuh)
-InstantDelay est la solution commerciale la plus visible auprès des créateurs de contenu sous OBS et Streamlabs Desktop :
-- **Architecture & Modèle Économique** : Application Windows propriétaire à code fermé (*closed-source*). Elle fonctionne selon un modèle freemium comprenant un essai gratuit de 30 jours, puis exige un abonnement récurrent de **5,99 € par mois** ou **49,99 € par an**. Ce modèle d'abonnement pour une simple fonction de temporisation locale suscite de vives critiques au sein de la communauté.
+InstantDelay est la solution commerciale la plus visible auprès des créateurs de contenu sous OBS et Streamlabs Desktop. Faits vérifiés le 25 novembre 2026 sur le site public de l'éditeur (sources en § 3.6) :
+- **Architecture & Modèle Économique** : Application Windows propriétaire à code fermé (*closed-source*). Essai gratuit de 30 jours (sans carte bancaire), puis au choix : **5,99 € par mois**, **49,99 € par an** ou **129 € en paiement unique (licence à vie)**. Chaque licence couvre **un PC**. L'existence d'une offre à vie nuance l'argument « abonnement obligatoire » : la différence avec Open-Delay porte sur le prix et le code fermé, pas sur l'absence d'achat définitif.
+- **Version** : la dernière version publiée est la **v3.0.0 du 11 juin 2026** (journal des modifications public). Aucune version ultérieure n'est publiée au 25 novembre 2026.
+- **Feuille de route publique** (révision « Q4 · 2026 », inchangée) : la quasi-totalité des éléments est marquée « livrée en v3.0 » (plateformes supplémentaires, multistream, page Stream Deck dédiée, vérifications plus fines des réglages OBS, prise en charge de « Bind to IP » d'OBS, essai de 30 jours, overlays et traductions françaises). Restent « prévu » : un support plus rapide ; « exploration » : un référencement sur le site du projet OBS.
+- **Compatibilité annoncée** : OBS 27.0 et plus, Aitum, SE.Live, Streamlabs, Restream ; destinations Twitch, YouTube, Kick, TikTok, Restream.io et serveur personnalisé.
 - **Modes de Fonctionnement** :
   - *Mode Instant* : Maintient en permanence un buffer glissant (15s à 600s) et permet de basculer instantanément dans le différé sans interruption de flux.
   - *Mode Overlay* : Le direct continue d'être émis pendant que le buffer se remplit, avec affichage d'un décompte sur un overlay web, puis le flux bascule dans le passé une fois la durée atteinte.
-- **Intégrations** : Plugin Stream Deck officiel (v3.2.0 via WebSocket local), docks OBS personnalisés et vérification de la configuration d'encodage (GOP, keyframes, B-frames).
-- **Faiblesses et Vulnérabilités Identifiées** :
-  - *Instabilités historiques* : Fréquente apparition de l'erreur `Error 1000` au démarrage (conflits de ports et d'écoute réseau).
-  - *Conditions de concurrence (Race Conditions)* : Des bascules rapides entre direct et délai provoquent des désynchronisations audio/vidéo ou des plantages du relais.
-  - *Dépendance au Cloud* : Les interfaces de dock et d'overlay s'appuient sur des serveurs distants (`app.instant-delay.com`), rendant l'outil vulnérable aux pannes internet ou d'infrastructure de l'éditeur.
-  - *Absence de vrai bouton "Dump"* : L'outil sait revenir au direct (*Skip to live*), mais ne propose pas d'effacer sélectivement les 15 dernières secondes du buffer tout en maintenant la diffusion différée active.
+- **Intégrations** : Plugin Stream Deck, docks OBS personnalisés et vérification de la configuration d'encodage OBS (annoncée par l'éditeur). *Le numéro de version et le transport du plugin Stream Deck (« v3.2.0 via WebSocket local ») n'ont pas été revérifiés.*
+- **Stockage du buffer** : **non documenté publiquement.** Le site indique seulement une consommation mémoire « 0-15 mb » et le journal v3.0.0 une « empreinte CPU et RAM réduite » pour la gestion du buffer du mode Instant. Aucune source publique ne permet d'affirmer que le buffer est conservé exclusivement en RAM ou sur disque.
+- **Points de vigilance (à requalifier)** :
+  - *Instabilités historiques* (erreur `Error 1000` au démarrage, désynchronisations lors de bascules rapides) : **non sourcé dans ce document** ; à confirmer par des rapports publics datés avant toute utilisation comparative.
+  - *Adresse `app.instant-delay.com`* : le journal v2.2.0 (7 janvier 2025) indique que les URLs utilisent `app.instant-delay.com` au lieu de `127.0.0.1`. Ce nom de domaine **résout vers `127.0.0.1`** (résolution DNS publique constatée le 25 novembre 2026) : il s'agit d'un alias de bouclage local, **pas d'une preuve de dépendance cloud**. La seule dépendance plausible est la résolution DNS de ce nom ; elle n'a pas été testée hors ligne. Le site affirme que « le contrôle du délai reste local ».
+  - *Absence de vrai bouton « Dump »* : aucune fonction de suppression sélective des dernières secondes du buffer n'est mentionnée sur le site public ; l'absence n'est pas prouvée par un test du produit.
 
 #### 3.1.2 LiveDelay (skullboypl)
 Développé en Pologne par *Skullboy*, LiveDelay est une alternative open-source gratuite hébergée sur GitHub (`skullboypl/livedelay-obs`) :
@@ -400,6 +406,13 @@ Développée par le contributeur *H0K0H*, cette suite de plugins implémente la 
 - **Défaut Majeur (Consommation GPU/VRAM)** : Ce plugin intercepte les trames vidéo **non compressées** dans la boucle de rendu d'OBS avant encodage matériel NVENC. En 1080p60 non compressé, une seconde de vidéo pèse entre 150 et 400 Mo en VRAM. Cela provoque une surcharge GPU colossale et des pertes massives de trames en jeu (*rendering lag*).
 
 ---
+
+#### 3.1.6 Elsrdorito/instantdelay (proxy Node.js, MIT)
+Dépôt public apparu le 26 octobre 2026 (`github.com/Elsrdorito/instantdelay`), sous licence **MIT**, homonyme du produit commercial. **Aucun lien avec l'éditeur d'instant-delay.com n'est établi.** Les fonctions ci-dessous sont **déclarées par son README et non vérifiées** par un test :
+- **Architecture** : un seul processus Node.js (18+, sans paquet npm) qui implémente RTMP lui-même et conserve le flux encodé **en mémoire** (le README l'indique explicitement : mémoire ≈ débit × (délai + fenêtre de replay)). Pas de réencodage, sauf pour l'écran d'attente.
+- **Fonctions déclarées** : retour au direct, montée du délai par « rewind » ou écran d'attente, **Cut** (suppression des N dernières secondes non encore vues, équivalent d'un dump), **clips** `.flv` des 30 s / 60 s / 2 min, enregistrement optionnel de la diffusion, **délai par scène OBS** via obs-websocket, **ingest de secours** (`outputUrlBackup`), **alertes** webhook (Discord, Slack), mode test de bande passante Twitch, dock OBS, overlay et API HTTP utilisable depuis Stream Deck.
+- **Maturité** : 4 versions publiées entre le 26 et le 31 octobre 2026 (v2.0.0 à v2.2.0), dernier commit le 31 octobre 2026, aucune étoile GitHub au 25 novembre 2026. Ports fixes par défaut (`1935` pour RTMP, `8787` pour le dock).
+- **Lecture pour Open-Delay** : concurrent gratuit et permissif qui couvre déjà dump, clips, délai par scène et ingest de secours ; Open-Delay se distingue par son historique borné sur disque, son application native et ses ports dynamiques, mais doit qualifier ses propres fonctions équivalentes avant toute comparaison publique.
 
 ### 3.2 Suites Logicielles de Production Broadcast
 
@@ -461,7 +474,7 @@ Le boîtier physique **Elgato Stream Deck** constitue la transposition moderne p
 | # | Solution Analysée | Type Architectural | Protocoles Supportés | Fonction Dump / Panic | Gestion Mémoire / Disque | Intégration OBS | Support Stream Deck | Modèle Économique & Prix | Atout Majeur | Limite Critique |
 |---|---|---|---|---|---|---|---|---|---|---|
 | **1** | **Open-Delay** *(v0.2.2)* | Application autonome (Tauri / Rust) + Proxy RTMP | RTMP/RTMPS (H.264 / AAC) | Mode Instant (0s) + Replay (Dump partiel en roadmap) | Disque circulaire borné (2 Gio) + Cache RAM (64 Mo) | Dock personnalisé responsive + Overlay navigateur | Plugin officiel SDK v3 (HTTP local) | Gratuit (*Source-Available*) | Stockage hybride ultra-robuste, gratuit, ports dynamiques | Pas d'Enhanced RTMP ni d'audio multi-pistes dans la v0.2 |
-| **2** | **InstantDelay** *(v3.0.0)* | Application Windows fermée + Proxy RTMP | RTMP multi-destinations | Retour direct (0s), pas de vrai Dump partiel | Tampon mémoire vive (RAM) principal | Dock OBS web + Overlay navigateur | Plugin officiel (WebSocket local) | Freemium payant (Essai 30j puis ~5,99 €/m) | Finition graphique soignée, détection de mauvaise config OBS | Abonnement mensuel impopulaire, code fermé, dépendance cloud |
+| **2** | **InstantDelay** *(v3.0.0, 11/06/2026)* | Application Windows fermée + Proxy RTMP | RTMP multi-destinations | Retour direct (0s) ; dump non annoncé | Non documenté publiquement | Dock OBS web + Overlay navigateur | Plugin officiel | Essai 30 j, puis 5,99 €/mois, 49,99 €/an ou 129 € à vie (1 licence par PC) | Finition graphique soignée, vérification des réglages OBS | Payant, code fermé |
 | **3** | **LiveDelay** *(skullboypl)* | Plugin OBS natif (C++/Qt) + Cœur Rust | RTMP multi-destinations | Séquence *Arm / Activate / Cut* | Tampon RAM par destination | Panneau Qt natif dans OBS | Raccourcis et profils Stream Deck | Open-source gratuit (GitHub) | Dock Qt ultra-léger (0,1% CPU), démultiplexage local | Incompatible Twitch Enhanced Broadcasting, perte buffer si OBS plante |
 | **4** | **InstantClone** *(Soulhackzlol)* | Proxy autonome en Rust | RTMP | *Arm / Activate / Cut* | Tampon 100% mémoire vive (RAM) | Dock et overlay web très sommaires | Raccourcis clavier et MIDI | Open-source gratuit (GPL-3.0) | Multi-destination local, réemballage audio | Interface austère, pas de pagination disque, pas d'installateur signé |
 | **5** | **Streamdelay** *(Streamwall)* | Serveur proxy autonome | SRT en entrée, SRT / RTMP en sortie | Vrai bouton Dump via API (`isCensored: true`) | Tampon mémoire configurable | Aucune intégration graphique | Via requêtes HTTP ou WebHooks | Open-source gratuit (GitHub) | Censure chirurgicale (floutage vidéo + bip audio), résilience SRT | Absence totale d'interface graphique (CLI pur), réservé aux techniciens |
@@ -470,6 +483,21 @@ Le boîtier physique **Elgato Stream Deck** constitue la transposition moderne p
 | **8** | **vMix** *(Studio, 4K, Pro)* | Suite de production broadcast PC | NDI, RTMP, SRT, SDI | Contournement par Macro + Carton d'attente | Buffer RAM et disque vidéo dédié | Rebouclage NDI / Entrée externe | Plugin officiel et raccourcis Stream Deck | Commercial propriétaire (700 $ à 1 200 $ ou 50 $/m) | Écosystème broadcast ultra-complet, ralenti multi-caméras | Pas de dump natif en sortie de stream, coût prohibitif |
 | **9** | **Wirecast** *(Telestream)* | Suite de production logicielle | RTMP, SRT, NDI | Aucun sur le master de diffusion | Tampon de synchronisation des entrées | Aucune | Raccourcis matériels | Commercial propriétaire (599 $ à 799 $) | Interface de production multi-caméras propre | Aucun délai global de sécurité avec purge, très cher |
 | **10**| **Eventide BD600 / BD600W+** | Processeur matériel broadcast 1U | Signaux physiques (AES/EBU, XLR, SDI) | Vrai Dump (1/2s à 10s), Sneeze, Panic, Squeeze | Mémoire flash / DSP temps réel dédié | Aucune (Matériel physique indépendant) | Pupitre broadcast physique ou GPIO | Matériel propriétaire (3 999 $ à 5 400 $ USD) | Fiabilité absolue à 100 %, algorithme Squeeze/Catch-up | Coût astronomique, incompatible avec les flux réseau RTMP des PC |
+
+
+*Ligne hors grille :* **Elsrdorito/instantdelay** (Node.js, MIT, octobre 2026) — buffer en mémoire, Cut/dump, clips, délai par scène, ingest de secours et alertes **déclarés, non vérifiés** (voir § 3.1.6).
+
+### 3.6 Sources et vérifications au 25 novembre 2026
+
+| Fait | Source | Constat |
+|---|---|---|
+| Prix InstantDelay (essai 30 j, 5,99 €/mois, 49,99 €/an, 129 € à vie, 1 licence par PC), compatibilité annoncée, « Delay control stays local », mémoire « 0-15 mb » | https://instant-delay.com/ | Consulté le 25/11/2026 |
+| Dernière version v3.0.0 du 2026-06-11 ; v2.2.0 (2025-01-07) : URLs `app.instant-delay.com` au lieu de `127.0.0.1` | https://instant-delay.com/changelog | Consulté le 25/11/2026 |
+| Feuille de route « REV Q4 · 2026 » | https://instant-delay.com/roadmap | Consulté le 25/11/2026 ; contenu inchangé par rapport à la version précédente de cette étude |
+| `app.instant-delay.com` → `127.0.0.1` | Résolution DNS publique (`nslookup app.instant-delay.com`) | Constaté le 25/11/2026 |
+| Fonctions, licence MIT, dates de versions de Elsrdorito/instantdelay | https://github.com/Elsrdorito/instantdelay et https://api.github.com/repos/Elsrdorito/instantdelay/releases | Consulté le 25/11/2026 ; fonctions non testées |
+
+Les autres affirmations de la section 3 sur des produits tiers n'ont pas été revérifiées lors de cette révision et doivent être traitées comme des hypothèses tant qu'une source datée n'y est pas associée.
 
 ---
 
@@ -757,4 +785,4 @@ Pour s'imposer définitivement comme la référence mondiale du délai de stream
 4. **Sublimer le pilotage physique Stream Deck (Priorité P1)** :
    - Remplacer le polling HTTP par les événements temps réel SSE et exploiter les encodeurs rotatifs du Stream Deck + pour un contrôle analogique du délai.
 
-Grâce à cette feuille de route stratégique, Open-Delay ne sera plus seulement une alternative gratuite à InstantDelay : il deviendra **le standard absolu et incontournable de la sécurisation de diffusion en direct pour l'ensemble des créateurs de contenu et des structures esportives**.
+Grâce à cette feuille de route stratégique, Open-Delay ne sera plus seulement une alternative gratuite aux solutions commerciales comme InstantDelay : il deviendra **le standard absolu et incontournable de la sécurisation de diffusion en direct pour l'ensemble des créateurs de contenu et des structures esportives**.

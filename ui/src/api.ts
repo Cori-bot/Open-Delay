@@ -40,9 +40,14 @@ async function token(): Promise<string> {
 }
 async function request<T>(path: string, parse: (value: unknown) => T, body?: unknown, signal?: AbortSignal, method?: string): Promise<T> {
   const response = await fetch(`${await getApiBase()}${base}${path}`, { method: method ?? (body === undefined ? 'GET' : 'POST'), cache: 'no-store', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000), headers: { 'Content-Type': 'application/json', 'X-OpenDelay-Token': await token() }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-  let value: unknown;
-  try { value = await response.json(); } catch { throw new ApiError('Invalid JSON response from the local engine', 502); }
   if (response.status === 401) session = undefined;
+  let value: unknown;
+  try {
+    value = await response.json();
+  } catch (cause) {
+    if (!(cause instanceof SyntaxError)) throw cause;
+    throw new ApiError('Invalid JSON response from the local engine', response.ok ? 502 : response.status);
+  }
   if (!response.ok) {
     const error = value && typeof value === 'object' ? value as Record<string, unknown> : {};
     throw new ApiError(typeof error.message === 'string' ? error.message : `HTTP ${response.status}`, response.status, typeof error.reason === 'string' ? error.reason : undefined);
@@ -64,7 +69,8 @@ export const api = {
 };
 export async function statusEvents(signal: AbortSignal, receive: (status: Status) => void): Promise<void> {
   const response = await fetch(`${await getApiBase()}${base}/events`, { signal, cache: 'no-store', headers: { 'X-OpenDelay-Token': await token(), Accept: 'text/event-stream' } });
-  if (!response.ok || !response.body) throw new ApiError('Status event stream unavailable', response.status);
+  if (response.status === 401) session = undefined;
+  if (!response.ok || !response.body) throw new ApiError(`Status event stream unavailable (HTTP ${response.status})`, response.status);
   const reader = response.body.getReader(); const decoder = new TextDecoder(); let pending = '';
   try {
     while (!signal.aborted) {
@@ -87,4 +93,11 @@ export async function statusEvents(signal: AbortSignal, receive: (status: Status
     }
   } finally { await reader.cancel().catch(() => undefined); reader.releaseLock(); }
   if (!signal.aborted) throw new ApiError('Status event stream closed', 503);
+}
+
+let preferencesQueue: Promise<unknown> = Promise.resolve();
+export function editPreferences(edit: (current: Preferences) => Preferences) {
+  const save = preferencesQueue.then(async () => api.savePreferences(edit(await api.preferences())));
+  preferencesQueue = save.catch(() => undefined);
+  return save;
 }

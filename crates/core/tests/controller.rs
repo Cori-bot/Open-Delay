@@ -242,16 +242,21 @@ fn stale_capacity_does_not_silently_resume_live() {
 }
 
 #[test]
-fn config_roundtrip_does_not_accept_unknown_secret_fields() {
+fn config_roundtrip_drops_unknown_secret_fields() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     let config = Config::initial();
     config.save(&path).unwrap();
     config.save(&path).unwrap();
     assert_eq!(Config::load(&path).unwrap(), config);
+    // R6: unknown fields are tolerated (forward compatibility) but never kept,
+    // so a stray secret can not be persisted by a round-trip.
     let mut value = serde_json::to_value(&config).unwrap();
     value["routes"][0]["stream_key"] = serde_json::json!("not-allowed");
-    assert!(serde_json::from_value::<Config>(value).is_err());
+    let parsed = serde_json::from_value::<Config>(value).unwrap();
+    assert!(!serde_json::to_string(&parsed)
+        .unwrap()
+        .contains("not-allowed"));
 }
 
 #[test]
@@ -362,4 +367,508 @@ fn failed_larger_preparation_keeps_the_already_applied_delay() {
     assert!(c.drain_actions().is_empty());
     c.observed_output("twitch", g, 16_000).unwrap();
     assert_eq!(c.snapshot().effective_delay_ms, 15_000);
+}
+
+// ---------------------------------------------------------------------------
+// Audit 2026-11 (agent A2)
+// ---------------------------------------------------------------------------
+
+fn enable_custom(c: &mut Controller) {
+    let mut custom = c
+        .config()
+        .routes
+        .iter()
+        .find(|r| r.id == "custom")
+        .unwrap()
+        .clone();
+    custom.enabled = true;
+    custom.upstream_url = "rtmp://127.0.0.1/test".into();
+    c.save_route(custom).unwrap();
+}
+fn route<'a>(status: &'a Status, id: &str) -> &'a RouteStatus {
+    status.routes.iter().find(|r| r.id == id).unwrap()
+}
+fn degrade_by_budget(c: &mut Controller, g: u64) {
+    c.execute(command("early", Action::PrepareDelay { delay_ms: 60_000 }));
+    c.progress(
+        "twitch",
+        g,
+        MediaProgress {
+            latest_source_ms: 2000,
+            oldest_source_ms: 0,
+            stored_bytes: 200_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(route(&c.snapshot(), "twitch").buffer.degraded);
+}
+fn small_disk() -> Controller {
+    let mut config = Config::initial();
+    config.preferences.disk_bytes = 1024 * 1024;
+    Controller::new(config).unwrap()
+}
+
+#[test]
+fn r9_go_live_clears_stale_degradation_error() {
+    let mut c = small_disk();
+    let g = c.connect("twitch").unwrap();
+    degrade_by_budget(&mut c, g);
+    assert!(c.execute(command("live", Action::GoLive)).success);
+    let live = c.drain_actions().pop().unwrap();
+    let status = c.snapshot();
+    assert!(!route(&status, "twitch").buffer.degraded);
+    assert_eq!(route(&status, "twitch").error, None);
+    c.applied("twitch", g, live.revision, 2000).unwrap();
+    let status = c.snapshot();
+    assert_eq!(route(&status, "twitch").error, None);
+    assert_eq!(status.effective_mode, "live");
+}
+
+#[test]
+fn s6_clearing_transport_error_keeps_degradation_message() {
+    let mut c = small_disk();
+    let g = c.connect("twitch").unwrap();
+    degrade_by_budget(&mut c, g);
+    c.set_error("twitch", g, Some("Upstream unavailable".into()), true)
+        .unwrap();
+    c.set_error("twitch", g, None, false).unwrap();
+    let status = c.snapshot();
+    let r = route(&status, "twitch");
+    assert!(r.buffer.degraded);
+    assert!(r.error.as_deref().unwrap().contains("shared byte budget"));
+}
+
+#[test]
+fn s5_command_reports_failure_when_activation_degrades_route() {
+    let mut c = controller(Mode::Instant);
+    let g = c.connect("twitch").unwrap();
+    progress(&mut c, g, 30_000, 0);
+    c.execute(command("d", Action::SetDelay { delay_ms: 15_000 }));
+    let seek = c.drain_actions().pop().unwrap();
+    c.applied("twitch", g, seek.revision, 15_000).unwrap();
+    progress(&mut c, g, 30_000, 15_000);
+    // Output stalls: the observed lag (25 s) now exceeds retained history (15 s)
+    // and no progress report has re-evaluated capacity yet.
+    c.observed_output("twitch", g, 5_000).unwrap();
+    let result = c.execute(command("again", Action::SetDelay { delay_ms: 10_000 }));
+    assert!(!result.success, "activation degraded the route: {result:?}");
+    assert_eq!(result.results[0].reason.as_deref(), Some("buffer_degraded"));
+}
+
+#[test]
+fn r12_delay_command_does_not_overwrite_buffer_preference() {
+    let mut c = controller(Mode::Instant);
+    assert_eq!(c.config().preferences.buffer_ms, 60_000);
+    let g = c.connect("twitch").unwrap();
+    progress(&mut c, g, 10_000, 0);
+    assert!(
+        c.execute(command("max", Action::SetDelay { delay_ms: 600_000 }))
+            .success
+    );
+    assert_eq!(c.config().preferences.buffer_ms, 60_000);
+    assert_eq!(c.snapshot().preferences.buffer_ms, 60_000);
+    assert_eq!(c.retention_ms(), 600_000);
+    assert_eq!(c.route_retention_ms("twitch"), 600_000);
+    c.execute(command("live", Action::GoLive));
+    assert_eq!(c.retention_ms(), 60_000);
+}
+
+#[test]
+fn r22_one_recovering_route_does_not_mask_other_routes() {
+    let mut c = controller(Mode::Instant);
+    enable_custom(&mut c);
+    let g = c.connect("twitch").unwrap();
+    let gc = c.connect("custom").unwrap();
+    progress(&mut c, g, 30_000, 0);
+    c.execute(Command {
+        id: "d".into(),
+        route_ids: Some(vec!["twitch".into()]),
+        action: Action::SetDelay { delay_ms: 15_000 },
+    });
+    let seek = c.drain_actions().pop().unwrap();
+    c.applied("twitch", g, seek.revision, 15_000).unwrap();
+    c.set_error("custom", gc, Some("Upstream unavailable".into()), true)
+        .unwrap();
+    let status = c.snapshot();
+    assert_eq!(status.effective_mode, "instant_delayed");
+    assert_eq!(status.worst_route_state, "recovering");
+    assert_eq!(status.route_state_counts.get("recovering"), Some(&1));
+    assert_eq!(status.route_state_counts.get("instant_delayed"), Some(&1));
+    // Every selected route recovering: the aggregate says so explicitly.
+    c.set_error("twitch", g, Some("Upstream unavailable".into()), true)
+        .unwrap();
+    assert_eq!(c.snapshot().effective_mode, "recovering");
+}
+
+#[test]
+fn k1_publisher_reconnect_rebuilds_the_protected_delay() {
+    let mut c = controller(Mode::Instant);
+    let g = c.connect("twitch").unwrap();
+    progress(&mut c, g, 30_000, 0);
+    c.execute(command("d", Action::SetDelay { delay_ms: 15_000 }));
+    let seek = c.drain_actions().pop().unwrap();
+    c.applied("twitch", g, seek.revision, 15_000).unwrap();
+    // OBS drops the connection.
+    c.disconnect("twitch", g).unwrap();
+    assert_eq!(
+        c.resume_intent("twitch"),
+        Some(ResumeIntent {
+            target_ms: 15_000,
+            mode: Mode::Instant
+        })
+    );
+    let g2 = c.connect("twitch").unwrap();
+    let status = c.snapshot();
+    let r = route(&status, "twitch");
+    assert_eq!(r.desired_delay_ms, 15_000);
+    assert_eq!(r.effective_delay_ms, 0);
+    assert_eq!(r.effective_mode, "building_delay");
+    assert_eq!(r.recovery_reason.as_deref(), Some("publisher_reconnect"));
+    assert!(r.resume_build);
+    assert!(!r.buffer.ready);
+    assert_ne!(status.effective_mode, "live");
+    assert!(c.resume_intent("twitch").is_some());
+    // History rebuilds; once the target is reachable a seek is emitted.
+    progress(&mut c, g2, 5_000, 0);
+    c.observed_output("twitch", g2, 0).unwrap();
+    assert_eq!(route(&c.snapshot(), "twitch").effective_delay_ms, 0);
+    assert!(c.drain_actions().is_empty());
+    progress(&mut c, g2, 16_000, 0);
+    let seek = c.drain_actions().pop().unwrap();
+    assert!(matches!(
+        seek.kind,
+        TimelineActionKind::Seek {
+            requested_delay_ms: 15_000,
+            ..
+        }
+    ));
+    c.applied("twitch", g2, seek.revision, 1_000).unwrap();
+    let status = c.snapshot();
+    let r = route(&status, "twitch");
+    assert_eq!(r.recovery_reason, None);
+    assert!(!r.resume_build);
+    assert_eq!(r.effective_delay_ms, 15_000);
+    assert_eq!(c.resume_intent("twitch"), None);
+}
+
+#[test]
+fn k1_reconnect_while_building_keeps_intent_and_go_live_abandons_it() {
+    let mut c = controller(Mode::Overlay);
+    let g = c.connect("twitch").unwrap();
+    progress(&mut c, g, 1_000, 0);
+    c.execute(command("p", Action::PrepareDelay { delay_ms: 20_000 }));
+    c.disconnect_with_error("twitch", g, "publisher lost".into())
+        .unwrap();
+    assert_eq!(
+        c.resume_intent("twitch"),
+        Some(ResumeIntent {
+            target_ms: 20_000,
+            mode: Mode::Overlay
+        })
+    );
+    let g2 = c.connect("twitch").unwrap();
+    let status = c.snapshot();
+    assert_eq!(route(&status, "twitch").effective_mode, "building_delay");
+    // An explicit go-live abandons the intent.
+    c.execute(command("live", Action::GoLive));
+    assert_eq!(c.resume_intent("twitch"), None);
+    c.disconnect("twitch", g2).unwrap();
+    c.connect("twitch").unwrap();
+    let status = c.snapshot();
+    assert_eq!(route(&status, "twitch").desired_delay_ms, 0);
+    assert_eq!(route(&status, "twitch").recovery_reason, None);
+    assert_eq!(c.resume_intent("twitch"), None);
+}
+
+#[test]
+fn k1_go_live_while_disconnected_abandons_group_intent() {
+    let mut c = controller(Mode::Instant);
+    let g = c.connect("twitch").unwrap();
+    assert!(
+        c.execute(command(
+            "prepare",
+            Action::PrepareDelay { delay_ms: 15_000 }
+        ))
+        .success
+    );
+    c.disconnect("twitch", g).unwrap();
+    assert!(c.resume_intent("twitch").is_some());
+    assert!(c.execute(command("live", Action::GoLive)).success);
+    assert!(c.drain_actions().is_empty());
+    c.connect("twitch").unwrap();
+    assert_eq!(route(&c.snapshot(), "twitch").desired_delay_ms, 0);
+}
+
+#[test]
+fn k1_mode_change_discards_disconnected_intent() {
+    let mut c = controller(Mode::Instant);
+    let g = c.connect("twitch").unwrap();
+    c.execute(command(
+        "prepare",
+        Action::PrepareDelay { delay_ms: 15_000 },
+    ));
+    c.disconnect("twitch", g).unwrap();
+    let mut preferences = c.config().preferences.clone();
+    preferences.mode = Mode::Overlay;
+    c.set_preferences(preferences).unwrap();
+    c.connect("twitch").unwrap();
+    assert_eq!(c.resume_intent("twitch"), None);
+}
+
+#[test]
+fn k1_resume_that_no_longer_fits_degrades_instead_of_claiming_protection() {
+    let mut c = small_disk();
+    let g = c.connect("twitch").unwrap();
+    progress(&mut c, g, 30_000, 0);
+    c.execute(command("d", Action::SetDelay { delay_ms: 15_000 }));
+    let seek = c.drain_actions().pop().unwrap();
+    c.applied("twitch", g, seek.revision, 15_000).unwrap();
+    c.disconnect("twitch", g).unwrap();
+    let g2 = c.connect("twitch").unwrap();
+    c.progress(
+        "twitch",
+        g2,
+        MediaProgress {
+            latest_source_ms: 2_000,
+            oldest_source_ms: 0,
+            stored_bytes: 600_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let status = c.snapshot();
+    let r = route(&status, "twitch");
+    assert!(r.buffer.degraded);
+    assert_eq!(r.effective_delay_ms, 0);
+    assert_eq!(r.effective_mode, "degraded");
+    assert!(!r.resume_build);
+    let stop = c.drain_actions().pop().unwrap();
+    assert_eq!(stop.generation, g2);
+    assert!(matches!(stop.kind, TimelineActionKind::Stop));
+    c.disconnect("twitch", g2).unwrap();
+    c.connect("twitch").unwrap();
+    assert_eq!(c.resume_intent("twitch").unwrap().target_ms, 15_000);
+    assert!(route(&c.snapshot(), "twitch").resume_build);
+}
+
+#[test]
+fn r5_entry_budget_refuses_preparation() {
+    let mut c = controller(Mode::Instant);
+    let g = c.connect("twitch").unwrap();
+    // 1 000 packets per second of tiny payloads: bytes fit, entries do not.
+    c.progress_with_entries(
+        "twitch",
+        g,
+        MediaProgress {
+            latest_source_ms: 10_000,
+            oldest_source_ms: 0,
+            stored_bytes: 10_000,
+            ..Default::default()
+        },
+        10_000,
+    )
+    .unwrap();
+    assert_eq!(c.entry_capacity(), MAX_HISTORY_ENTRIES);
+    let result = c.execute(command("big", Action::SetDelay { delay_ms: 600_000 }));
+    assert!(!result.success);
+    assert_eq!(result.results[0].reason.as_deref(), Some("entry_budget"));
+    let ok = c.execute(command("small", Action::SetDelay { delay_ms: 60_000 }));
+    assert!(ok.success);
+}
+
+#[test]
+fn r5_invalid_progress_preserves_last_entry_count() {
+    let mut c = controller(Mode::Instant);
+    let g = c.connect("twitch").unwrap();
+    progress(&mut c, g, 10_000, 0);
+    assert!(c
+        .progress_with_entries(
+            "twitch",
+            g,
+            MediaProgress {
+                latest_source_ms: 0,
+                oldest_source_ms: 1,
+                ..Default::default()
+            },
+            50_000
+        )
+        .is_err());
+    assert!(
+        c.execute(command("delay", Action::SetDelay { delay_ms: 60_000 }))
+            .success
+    );
+}
+
+#[test]
+fn k3_lan_secret_is_generated_valid_and_regenerable() {
+    let config = Config::initial();
+    let secret = config.preferences.lan_secret.clone();
+    assert_eq!(secret.len(), 32);
+    assert!(secret.bytes().all(|b| b.is_ascii_alphanumeric()));
+    assert_ne!(Config::initial().preferences.lan_secret, secret);
+    let mut c = Controller::new(config).unwrap();
+    let fresh = c.regenerate_lan_secret();
+    assert_ne!(fresh, secret);
+    assert_eq!(c.config().preferences.lan_secret, fresh);
+    // A preferences payload without the field keeps the existing secret.
+    let mut value = serde_json::to_value(&c.config().preferences).unwrap();
+    value.as_object_mut().unwrap().remove("lan_secret");
+    let prefs: Preferences = serde_json::from_value(value).unwrap();
+    c.set_preferences(prefs).unwrap();
+    assert_eq!(c.config().preferences.lan_secret, fresh);
+    // Invalid secrets are refused.
+    let long = "a".repeat(65);
+    for bad in ["short", "has-dash-0123456789", long.as_str()] {
+        let mut p = c.config().preferences.clone();
+        p.lan_secret = bad.to_string();
+        assert!(c.set_preferences(p).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn k3_config_without_lan_secret_gets_one_persisted_on_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut value = serde_json::to_value(Config::initial()).unwrap();
+    value["preferences"]
+        .as_object_mut()
+        .unwrap()
+        .remove("lan_secret");
+    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let first = Config::load_recovering(&path);
+    assert!(first.config.validate().is_ok());
+    let second = Config::load_recovering(&path);
+    assert_eq!(
+        first.config.preferences.lan_secret,
+        second.config.preferences.lan_secret
+    );
+}
+
+#[test]
+fn r6_unknown_fields_are_tolerated_and_not_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let config = Config::initial();
+    let mut value = serde_json::to_value(&config).unwrap();
+    value["routes"][0]["stream_key"] = serde_json::json!("never-persisted");
+    value["preferences"]["future_option"] = serde_json::json!(true);
+    value["future_section"] = serde_json::json!({"a": 1});
+    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let outcome = Config::load_recovering(&path);
+    assert_eq!(outcome.warning, None);
+    assert_eq!(outcome.config, config);
+    outcome.config.save(&path).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("never-persisted"));
+}
+
+#[test]
+fn r6_invalid_config_is_quarantined_and_initial_config_returned() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, b"{ not json").unwrap();
+    let outcome = Config::load_recovering(&path);
+    let warning = outcome.warning.expect("recoverable warning");
+    assert!(warning.contains("config.json.bad-"), "{warning}");
+    assert_eq!(outcome.config.routes, Config::initial().routes);
+    assert!(!path.exists());
+    let quarantined: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("config.json.bad-"))
+        .collect();
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(
+        std::fs::read(dir.path().join(&quarantined[0])).unwrap(),
+        b"{ not json"
+    );
+    // Semantically invalid (fails validation) is quarantined too.
+    let mut bad = serde_json::to_value(Config::initial()).unwrap();
+    bad["preferences"]["buffer_ms"] = serde_json::json!(1);
+    std::fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    assert!(Config::load_recovering(&path).warning.is_some());
+    // The strict loader keeps its previous contract.
+    std::fs::write(&path, b"{ not json").unwrap();
+    assert!(Config::load(&path).is_err());
+    // Missing file: initial config, no warning.
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(Config::load_recovering(&path).warning, None);
+}
+
+#[test]
+fn r6_unreadable_config_path_is_left_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::create_dir(&path).unwrap();
+    assert!(Config::load_recovering(&path).warning.is_some());
+    assert!(path.is_dir());
+}
+
+#[test]
+fn k3_config_without_preferences_gets_one_persisted_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, b"{}").unwrap();
+    let first = Config::load_recovering(&path);
+    let second = Config::load_recovering(&path);
+    assert_eq!(first.warning, None);
+    assert_eq!(second.warning, None);
+    assert_eq!(
+        first.config.preferences.lan_secret,
+        second.config.preferences.lan_secret
+    );
+}
+
+#[test]
+fn sec1_default_platforms_use_rtmps_and_cleartext_is_flagged() {
+    let config = Config::initial();
+    let url = |id: &str| {
+        config
+            .routes
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap()
+            .upstream_url
+            .clone()
+    };
+    assert_eq!(
+        url("twitch"),
+        "rtmps://ingest.global-contribute.live-video.net/app"
+    );
+    assert_eq!(url("youtube"), "rtmps://a.rtmps.youtube.com:443/live2");
+    assert!(config.routes.iter().all(|r| !r.is_cleartext()));
+    let mut legacy = config.routes[0].clone();
+    legacy.upstream_url = "rtmp://live.twitch.tv/app".into();
+    assert!(Config::validate_route(&legacy).is_ok());
+    assert!(legacy.is_cleartext());
+    let mut c = Controller::new(Config::initial()).unwrap();
+    c.save_route(legacy).unwrap();
+    assert!(route(&c.snapshot(), "twitch").cleartext_transport);
+}
+
+#[test]
+fn sec7_stream_key_in_server_path_is_refused() {
+    let mut r = Config::initial().routes[0].clone();
+    for bad in [
+        "rtmp://live.twitch.tv/app/live_123456789_AbCdEfGhIjKlMnOpQrStUv",
+        "rtmps://a.rtmps.youtube.com/live2/x7k2-9mfp-3d1q-ab4c-8hz0",
+        "rtmp://example.com/live/sk_us-west-2_aB3dE5fG7hI9",
+        "rtmp://example.com/app/Q2xhdWRlS2V5U2VjcmV0MTIzNDU2",
+    ] {
+        r.upstream_url = bad.into();
+        let error = Config::validate_route(&r).unwrap_err().to_string();
+        assert!(error.contains("stream key"), "{bad}: {error}");
+    }
+    for good in [
+        "rtmps://ingest.global-contribute.live-video.net/app",
+        "rtmps://a.rtmps.youtube.com:443/live2",
+        "rtmp://127.0.0.1/test",
+        "rtmps://live.restream.io/live",
+        "rtmp://example.com/my-company-streaming-server/live",
+        "rtmp://example.com/2024-conference-live",
+    ] {
+        r.upstream_url = good.into();
+        assert!(Config::validate_route(&r).is_ok(), "{good}");
+    }
 }

@@ -5,6 +5,7 @@ const object = (value: unknown): value is RecordValue => value !== null && typeo
 const number = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const text = (value: unknown): value is string => typeof value === 'string';
 const optionalText = (value: unknown) => value === undefined || value === null || text(value);
+const optionalBoolean = (value: unknown) => value === undefined || typeof value === 'boolean';
 const mode = (value: unknown) => value === 'instant' || value === 'overlay';
 const port = (value: unknown) => number(value) && value <= 65535;
 
@@ -36,7 +37,10 @@ function isRouteStatus(value: unknown): value is RouteStatus {
     && text(value.transport_state) && text(value.effective_mode) && number(value.desired_delay_ms)
     && number(value.effective_delay_ms) && number(value.bytes_received) && number(value.bytes_sent)
     && number(value.buffer.fill_ms) && number(value.buffer.target_ms) && number(value.buffer.size_bytes)
-    && typeof value.buffer.ready === 'boolean' && typeof value.buffer.degraded === 'boolean' && optionalText(value.error);
+    && typeof value.buffer.ready === 'boolean' && typeof value.buffer.degraded === 'boolean' && optionalText(value.error)
+    // K4 fields are optional so an older engine stays readable, but must be well-typed when present.
+    && optionalBoolean(value.enabled) && optionalBoolean(value.include_in_group) && optionalText(value.name)
+    && optionalText(value.platform) && optionalText(value.recovery) && (value.revision === undefined || number(value.revision));
 }
 function isEndpoints(value: unknown): boolean {
   if (!object(value) || !text(value.api_base) || !port(value.rtmp_port) || value.rtmp_port === 0) return false;

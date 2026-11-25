@@ -1,6 +1,5 @@
 use clap::Parser;
-use open_delay_core::Config;
-use open_delay_service::{default_data_dir, start, Error};
+use open_delay_service::{default_data_dir, start_from_disk, Error};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -23,15 +22,8 @@ async fn main() -> Result<(), Error> {
     let args = Args::parse();
     let data = args.data_dir.unwrap_or_else(default_data_dir);
     let config_path = args.config.unwrap_or_else(|| data.join("config.json"));
-    let mut config = Config::load(&config_path)?;
-    if let Some(port) = args.api_port {
-        config.preferences.api_port = port;
-    }
-    if let Some(port) = args.rtmp_port {
-        config.preferences.rtmp_port = port;
-    }
     let ui = args.ui_dir.unwrap_or_else(|| PathBuf::from("ui/dist"));
-    let running = start(config, config_path, data, ui).await?;
+    let running = start_from_disk(config_path, data, ui, args.api_port, args.rtmp_port).await?;
     println!(
         "Open-Delay API http://{} / RTMP {}",
         running.api_addr, running.rtmp_addr

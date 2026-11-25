@@ -12,15 +12,21 @@ export function localBase(value) {
   return url.origin;
 }
 
+function secondsSetting(value, fallback, min, label) {
+  if (value !== undefined && typeof value !== 'number'
+    && (typeof value !== 'string' || !/^\d+$/.test(value))) throw new Error(`Invalid ${label} value`);
+  const seconds = value === undefined ? fallback : Number(value);
+  if (!Number.isInteger(seconds) || seconds < min || seconds > 600) throw new Error(`${label} must be an integer from ${min} to 600`);
+  return seconds;
+}
+
 export function normalizeSettings(settings = {}) {
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('Invalid action settings');
-  if (settings.delay_seconds !== undefined && typeof settings.delay_seconds !== 'number'
-    && (typeof settings.delay_seconds !== 'string' || !/^\d+$/.test(settings.delay_seconds))) throw new Error('Invalid delay value');
-  const seconds = settings.delay_seconds === undefined ? 15 : Number(settings.delay_seconds);
-  if (!Number.isInteger(seconds) || seconds < 0 || seconds > 600) throw new Error('Delay must be an integer from 0 to 600');
+  const seconds = secondsSetting(settings.delay_seconds, 15, 0, 'delay');
+  const dump = secondsSetting(settings.dump_seconds, 5, 1, 'dump');
   const route = typeof settings.route_id === 'string' ? settings.route_id.trim() : '';
   if (route && !/^[a-zA-Z0-9_-]{1,64}$/.test(route)) throw new Error('Invalid route identity');
-  return { delay_seconds: seconds, route_id: route };
+  return { delay_seconds: seconds, dump_seconds: dump, route_id: route };
 }
 
 export function commandFor(action, settings, id) {
@@ -31,10 +37,12 @@ export function commandFor(action, settings, id) {
   }
   if (action === 'dev.opendelay.setdelay') return { id, action: 'prepare_delay', delay_ms: normalized.delay_seconds * 1000, ...selected };
   if (action === 'dev.opendelay.toggle') return { id, action: 'toggle_delay', delay_ms: normalized.delay_seconds * 1000, ...selected };
+  // K6: skip N seconds of the delayed output, then rebuild towards the target.
+  if (action === 'dev.opendelay.dump') return { id, action: 'dump', seconds: normalized.dump_seconds, ...selected };
   return null;
 }
 
-const actionIds = new Set(['dev.opendelay.setdelay', 'dev.opendelay.golive', 'dev.opendelay.toggle', 'dev.opendelay.status']);
+const actionIds = new Set(['dev.opendelay.setdelay', 'dev.opendelay.golive', 'dev.opendelay.toggle', 'dev.opendelay.status', 'dev.opendelay.dump']);
 const eventIds = new Set(['willAppear', 'willDisappear', 'didReceiveSettings', 'keyDown']);
 export function parseStreamDeckEvent(raw) {
   if (typeof raw !== 'string' || raw.length > 1024 * 1024) return null;
@@ -76,15 +84,29 @@ export class StatusCursor {
   }
 }
 
+// Lowest fill percentage among building routes, capped at 99 while building; null when unknown.
+function buildProgress(routes) {
+  const values = routes.map(route => route.buffer).filter(buffer => Number.isSafeInteger(buffer.fill_ms)
+    && Number.isSafeInteger(buffer.target_ms) && buffer.fill_ms >= 0 && buffer.target_ms > 0)
+    .map(buffer => Math.min(99, Math.floor(buffer.fill_ms * 100 / buffer.target_ms)));
+  return values.length ? Math.min(...values) : null;
+}
+
 export function buttonState(status, settings = {}) {
-  if (!validStatus(status)) return { title: 'OFF', active: false };
+  // An unreadable status is an engine failure, never "delay off".
+  if (!validStatus(status)) return { title: 'ERR', active: false };
   const { route_id: routeId } = normalizeSettings(settings);
   const selected = routeId ? status.routes.filter(route => route.id === routeId)
     : status.routes.filter(route => route.is_connected && route.include_in_group !== false);
   if (!selected.length || !selected.some(route => route.is_connected)) return { title: 'OFF', active: false };
   if (selected.some(route => route.transport_state === 'recovering' || route.recovery === 'retrying')) return { title: 'REC', active: false };
   if (selected.some(route => route.buffer.degraded || route.effective_mode === 'degraded')) return { title: 'DEG', active: false };
-  if (selected.some(route => ['building_delay', 'transitioning', 'preparing'].includes(route.effective_mode))) return { title: 'BUILD', active: false };
+  const building = selected.filter(route => route.effective_mode === 'building_delay');
+  if (building.length) {
+    const percent = buildProgress(building);
+    return { title: percent === null ? 'BUILD' : `${percent}%`, active: false };
+  }
+  if (selected.some(route => ['transitioning', 'preparing'].includes(route.effective_mode))) return { title: 'WAIT', active: false };
   const delay = Math.min(...selected.filter(route => route.is_connected).map(route => route.effective_delay_ms));
   return delay > 0 ? { title: `${Math.floor(delay / 1000)}s`, active: true } : { title: 'LIVE', active: false };
 }
@@ -142,6 +164,72 @@ export class OpenDelayClient {
     const value = await response.json();
     if (this.epoch !== epoch || this.base !== base) throw new EngineChangedError();
     return value;
+  }
+  async capabilities() {
+    const value = await this.request('diagnostics');
+    const capabilities = value?.capabilities;
+    return capabilities && typeof capabilities === 'object' && !Array.isArray(capabilities) ? capabilities : {};
+  }
+  // Authenticated SSE subscription (`event: status`). Yields validated statuses, returns when the
+  // engine closes the stream, throws on refusal, malformed data or idle timeout (missed keepalives).
+  async *events({ signal, idleMs = 40000 } = {}) {
+    const base = await this.discover();
+    const epoch = this.epoch;
+    const token = await this.session(base);
+    if (this.epoch !== epoch || this.base !== base) throw new EngineChangedError();
+    const controller = new AbortController();
+    const abort = () => controller.abort(signal.reason);
+    if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true });
+    let timer;
+    const arm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(new Error('Event stream idle timeout')), idleMs);
+      timer.unref?.();
+    };
+    try {
+      arm();
+      const response = await this.fetchImpl(`${base}/api/v1/events`, {
+        method: 'GET', redirect: 'error', signal: controller.signal,
+        headers: { Origin: base, 'X-OpenDelay-Token': token, Accept: 'text/event-stream' },
+      });
+      if (response.status === 401 && this.epoch === epoch && this.base === base) this.token = null;
+      if (!response.ok) throw new Error(`Local engine refused event stream (${response.status})`);
+      if (!String(response.headers?.get?.('content-type') ?? '').includes('text/event-stream') || !response.body) {
+        throw new Error('Event stream unavailable');
+      }
+      const decoder = new TextDecoder();
+      let buffer = ''; let event = ''; let data = [];
+      for await (const chunk of response.body) {
+        arm();
+        buffer += decoder.decode(chunk, { stream: true });
+        if (buffer.length > 1024 * 1024) throw new Error('Event stream line too long');
+        let newline;
+        while ((newline = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, newline).replace(/\r$/, '');
+          buffer = buffer.slice(newline + 1);
+          if (line === '') {
+            if (data.length && (event || 'message') === 'status') {
+              let value;
+              try { value = JSON.parse(data.join('\n')); } catch { throw new Error('Invalid event payload'); }
+              if (!validStatus(value)) throw new Error('Invalid local status');
+              if (this.epoch !== epoch || this.base !== base) throw new EngineChangedError();
+              yield value;
+            }
+            event = ''; data = [];
+          } else if (!line.startsWith(':')) {
+            const colon = line.indexOf(':');
+            const field = colon < 0 ? line : line.slice(0, colon);
+            const content = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
+            if (field === 'event') event = content;
+            else if (field === 'data') data.push(content);
+          }
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      controller.abort();
+    }
   }
   async status() {
     const value = await this.request('status');

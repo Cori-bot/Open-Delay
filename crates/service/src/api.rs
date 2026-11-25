@@ -10,7 +10,7 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use futures_util::{Stream, StreamExt};
+use futures_util::StreamExt;
 use open_delay_core::{Command, Preferences, Route};
 use serde_json::{json, Value};
 use std::{
@@ -147,8 +147,16 @@ async fn guard(
     response
         .headers_mut()
         .insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(SERVED_CSP),
+    );
     response
 }
+
+/// Applied to every engine response (dock UI, OBS overlay, API). Same-origin only:
+/// the UI bundle ships its fonts and scripts locally and SSE uses `/api/v1/events`.
+const SERVED_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'";
 
 fn cors(response: &mut Response, origin: Option<&str>) {
     if let Some(origin) = origin.and_then(|o| HeaderValue::from_str(o).ok()) {
@@ -238,9 +246,10 @@ where
         + Send
         + 'static,
 {
-    let overlay = service.overlay.clone();
+    let context = service.clone();
     match tokio::task::spawn_blocking(move || {
-        let mut control = overlay.lock().map_err(|_| {
+        let mut control = context.overlay.lock().map_err(|_| {
+            context.record("error", "Overlay control lock was poisoned");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Overlay controls unavailable",
@@ -252,10 +261,13 @@ where
     {
         Ok(Ok(snapshot)) => Ok(snapshot),
         Ok(Err(error)) => Err(error),
-        Err(_) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Overlay operation interrupted",
-        )),
+        Err(error) => {
+            service.record("error", &format!("Overlay operation interrupted: {error}"));
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Overlay operation interrupted",
+            ))
+        }
     }
 }
 fn overlay_response(
@@ -325,60 +337,56 @@ async fn overlay_status(
         Ok(control) => control,
         Err((status, message)) => return failure(status, message),
     };
-    match service.controller.lock() {
-        Ok(c) => {
-            let snapshot = c.snapshot();
-            let selected: Vec<_> = snapshot
-                .routes
-                .iter()
-                .filter(|route| route.is_connected && route.include_in_group)
-                .collect();
-            let buffer = json!({"fill_ms":selected.iter().map(|route|route.buffer.fill_ms).min().unwrap_or(0),"target_ms":selected.iter().map(|route|route.buffer.target_ms).max().unwrap_or(0)});
-            let value = serde_json::to_value(snapshot).unwrap_or(Value::Null);
-            let keys = [
-                "sequence",
-                "mode",
-                "effective_mode",
-                "is_connected",
-                "desired_delay_ms",
-                "effective_delay_ms",
-                "transition_in_progress",
-                "buffer",
-                "overlay_hidden",
-                "routes",
-            ];
-            let mut result = serde_json::Map::new();
-            for key in keys {
-                if key != "routes" {
-                    if let Some(v) = value.get(key) {
-                        result.insert(key.into(), v.clone());
-                    }
-                }
-            }
-            result.insert("buffer".into(), buffer);
-            if let Ok(Value::Object(fields)) = serde_json::to_value(control) {
-                result.extend(fields);
-            }
-            Json(Value::Object(result)).into_response()
+    let snapshot = service.lock_controller().snapshot();
+    let selected: Vec<_> = snapshot
+        .routes
+        .iter()
+        .filter(|route| route.is_connected && route.include_in_group)
+        .collect();
+    let buffer = json!({"fill_ms":selected.iter().map(|route|route.buffer.fill_ms).min().unwrap_or(0),"target_ms":selected.iter().map(|route|route.buffer.target_ms).max().unwrap_or(0)});
+    let (value, control) = match (
+        serde_json::to_value(&snapshot),
+        serde_json::to_value(control),
+    ) {
+        (Ok(value), Ok(Value::Object(control))) => (value, control),
+        (value, control) => {
+            service.record(
+                "error",
+                &format!(
+                    "Cannot encode overlay status: {:?} / {:?}",
+                    value.err(),
+                    control.map(|_| "control is not an object")
+                ),
+            );
+            return failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Overlay status unavailable",
+            );
         }
-        Err(_) => failure(StatusCode::INTERNAL_SERVER_ERROR, "Controller unavailable"),
+    };
+    let keys = [
+        "sequence",
+        "mode",
+        "effective_mode",
+        "is_connected",
+        "desired_delay_ms",
+        "effective_delay_ms",
+        "transition_in_progress",
+        "buffer",
+        "overlay_hidden",
+    ];
+    let mut result = serde_json::Map::new();
+    for key in keys {
+        if let Some(v) = value.get(key) {
+            result.insert(key.into(), v.clone());
+        }
     }
+    result.insert("buffer".into(), buffer);
+    result.extend(control);
+    Json(Value::Object(result)).into_response()
 }
 async fn command(State(service): State<Service>, Json(command): Json<Command>) -> Response {
-    let result = match service.controller.lock() {
-        Ok(mut c) => {
-            let mut next = c.clone();
-            let result = next.execute(command);
-            if next.config() != c.config() {
-                if let Err(error) = next.config().save(service.config_path.as_ref()) {
-                    return failure(StatusCode::INTERNAL_SERVER_ERROR, error);
-                }
-            }
-            *c = next;
-            result
-        }
-        Err(_) => return failure(StatusCode::INTERNAL_SERVER_ERROR, "Controller unavailable"),
-    };
+    let result = service.execute_and_persist(command).await;
     service.record(
         if result.success { "info" } else { "warning" },
         if result.success {
@@ -387,114 +395,92 @@ async fn command(State(service): State<Service>, Json(command): Json<Command>) -
             "Control command refused; inspect the route status"
         },
     );
-    service.publish();
-    Json(result).into_response()
+    // The command ran (see `success`) but its configuration is not on disk: say so.
+    let code = if result.reason.as_deref() == Some(crate::CONFIG_NOT_SAVED) {
+        StatusCode::INTERNAL_SERVER_ERROR
+    } else {
+        StatusCode::OK
+    };
+    (code, Json(result)).into_response()
+}
+fn edit_response(result: Result<Value, crate::EditError>) -> Response {
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(crate::EditError::Rejected(e)) => failure(StatusCode::CONFLICT, e),
+        Err(crate::EditError::NotSaved(e)) => failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Cannot save the configuration: {e}"),
+        ),
+    }
 }
 async fn routes(State(service): State<Service>) -> Response {
-    match service.controller.lock() {
-        Ok(c) => Json(json!({"routes": c.config().routes})).into_response(),
-        Err(_) => failure(StatusCode::INTERNAL_SERVER_ERROR, "Controller unavailable"),
-    }
+    let routes = service.lock_controller().config().routes.clone();
+    Json(json!({"routes": routes})).into_response()
 }
 async fn upsert_route(State(service): State<Service>, Json(route): Json<Route>) -> Response {
-    let result = (|| {
-        let mut c = service
-            .controller
-            .lock()
-            .map_err(|_| "Controller unavailable".to_owned())?;
-        let mut next = c.clone();
-        next.upsert_route(route).map_err(|e| e.to_string())?;
-        next.config()
-            .save(service.config_path.as_ref())
-            .map_err(|e| e.to_string())?;
-        *c = next;
-        Ok::<_, String>(json!({"success":true,"routes":c.config().routes}))
-    })();
-    match result {
-        Ok(value) => {
-            service.publish();
-            Json(value).into_response()
-        }
-        Err(e) => failure(StatusCode::CONFLICT, e),
-    }
+    let result = service
+        .edit_config(move |c| c.upsert_route(route.clone()).map_err(|e| e.to_string()))
+        .await
+        .map(|(_, after)| json!({"success":true,"routes":after.routes}));
+    edit_response(result)
 }
 async fn remove_route(State(service): State<Service>, Path(id): Path<String>) -> Response {
-    let result = (|| {
-        let mut c = service
-            .controller
-            .lock()
-            .map_err(|_| "Controller unavailable".to_owned())?;
-        let mut next = c.clone();
-        next.remove_route(&id).map_err(|e| e.to_string())?;
-        next.config()
-            .save(service.config_path.as_ref())
-            .map_err(|e| e.to_string())?;
-        *c = next;
-        Ok::<_, String>(json!({"success":true,"routes":c.config().routes}))
-    })();
-    match result {
-        Ok(value) => {
-            service.publish();
-            Json(value).into_response()
-        }
-        Err(e) => failure(StatusCode::CONFLICT, e),
-    }
+    let result = service
+        .edit_config(move |c| c.remove_route(&id).map_err(|e| e.to_string()))
+        .await
+        .map(|(_, after)| json!({"success":true,"routes":after.routes}));
+    edit_response(result)
 }
 async fn preferences(State(service): State<Service>) -> Response {
-    match service.controller.lock() {
-        Ok(c) => Json(c.config().preferences.clone()).into_response(),
-        Err(_) => failure(StatusCode::INTERNAL_SERVER_ERROR, "Controller unavailable"),
-    }
+    let preferences = service.lock_controller().config().preferences.clone();
+    Json(preferences).into_response()
 }
 async fn save_preferences(
     State(service): State<Service>,
     Json(preferences): Json<Preferences>,
 ) -> Response {
-    let result = (|| {
-        let mut c = service
-            .controller
-            .lock()
-            .map_err(|_| "Controller unavailable".to_owned())?;
-        let old = c.config().preferences.clone();
-        let restart = old.api_port != preferences.api_port
-            || old.rtmp_port != preferences.rtmp_port
-            || old.lan_ingest != preferences.lan_ingest
-            || old.disk_bytes != preferences.disk_bytes
-            || old.cache_bytes != preferences.cache_bytes;
-        let mut next = c.clone();
-        next.update_preferences(preferences)
-            .map_err(|e| e.to_string())?;
-        next.config()
-            .save(service.config_path.as_ref())
-            .map_err(|e| e.to_string())?;
-        *c = next;
-        Ok::<_, String>(
-            json!({"success":true,"restart_required":restart,"preferences":c.config().preferences}),
-        )
-    })();
-    match result {
-        Ok(value) => {
-            service.publish();
-            Json(value).into_response()
-        }
-        Err(e) => failure(StatusCode::CONFLICT, e),
-    }
+    let result = service
+        .edit_config(move |c| {
+            c.update_preferences(preferences.clone())
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map(|(before, after)| {
+            let (old, new) = (&before.preferences, &after.preferences);
+            let restart = old.api_port != new.api_port
+                || old.rtmp_port != new.rtmp_port
+                || old.lan_ingest != new.lan_ingest
+                || old.disk_bytes != new.disk_bytes
+                || old.cache_bytes != new.cache_bytes;
+            json!({"success":true,"restart_required":restart,"preferences":after.preferences})
+        });
+    edit_response(result)
 }
 async fn diagnostics(State(service): State<Service>) -> Response {
-    match service.controller.lock() { Ok(c) => Json(json!({"version":env!("CARGO_PKG_VERSION"),"status":c.snapshot(),"capabilities":{"h264_aac":true,"enhanced_rtmp":false,"updates":"desktop_only"},"logs":service.diagnostics.lock().ok().map(|logs|logs.clone()).unwrap_or_default()})).into_response(),Err(_) => failure(StatusCode::INTERNAL_SERVER_ERROR,"Controller unavailable") }
-}
-async fn events(
-    State(service): State<Service>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let subscription = service.events.subscribe();
-    let initial = service
-        .snapshot()
-        .and_then(|s| serde_json::to_string(&s).ok())
-        .unwrap_or_else(|| "{}".into());
-    let first =
-        futures_util::stream::once(
-            async move { Ok(Event::default().event("status").data(initial)) },
+    let Some(status) = service.snapshot() else {
+        return failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Diagnostic status unavailable",
         );
+    };
+    let logs = service
+        .diagnostics
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    Json(json!({"version":env!("CARGO_PKG_VERSION"),"status":status,"degraded":service.degraded_reason(),"diagnostics_degraded":service.diagnostics.is_poisoned(),"capabilities":{"h264_aac":true,"enhanced_rtmp":false,"updates":"desktop_only"},"logs":logs})).into_response()
+}
+async fn events(State(service): State<Service>) -> Response {
+    let subscription = service.events.subscribe();
+    let Some(snapshot) = service.snapshot() else {
+        return failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Initial status unavailable",
+        );
+    };
+    let first = futures_util::stream::once(async move {
+        Ok::<_, Infallible>(Event::default().event("status").data(snapshot.to_string()))
+    });
     let rest = BroadcastStream::new(subscription).filter_map(|event| async move {
         event
             .ok()
@@ -506,4 +492,5 @@ async fn events(
             .take_until(service.shutdown.cancelled_owned()),
     )
     .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+    .into_response()
 }

@@ -1,4 +1,4 @@
-use crate::{Config, CoreError, Mode, Preferences, Route, MAX_DELAY_MS};
+use crate::{Config, CoreError, Mode, Preferences, Route, MAX_DELAY_MS, MAX_HISTORY_ENTRIES};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -77,6 +77,20 @@ pub struct RouteStatus {
     pub bytes_sent: u64,
     pub recovery: String,
     pub error: Option<String>,
+    /// `"transport"` or `"capacity"` when `error` is set.
+    pub error_kind: Option<String>,
+    /// Why the route is recovering: `"publisher_reconnect"` while a delay is
+    /// rebuilt after the source reconnected, `"upstream_retry"` while the
+    /// destination is being retried.
+    pub recovery_reason: Option<String>,
+    /// True while a delay intent kept across a publisher reconnect is being
+    /// rebuilt (the route is never reported live/protected meanwhile).
+    pub resume_build: bool,
+    /// The upstream URL is plain `rtmp://` (stream key sent in clear text).
+    pub cleartext_transport: bool,
+    /// Aggregated per-route state: `"recovering"` when retrying, otherwise
+    /// `effective_mode`.
+    pub state: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
@@ -91,6 +105,19 @@ pub struct Status {
     pub transition_in_progress: bool,
     pub routes: Vec<RouteStatus>,
     pub preferences: Preferences,
+    /// Most severe `RouteStatus::state` among selected routes (`"idle"` if none).
+    pub worst_route_state: String,
+    /// Number of selected routes per `RouteStatus::state`.
+    pub route_state_counts: BTreeMap<String, usize>,
+    /// History duration the engine must retain (see `Controller::retention_ms`).
+    pub retention_ms: u64,
+}
+
+/// Delay kept across a publisher reconnect (contract K1).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumeIntent {
+    pub target_ms: u64,
+    pub mode: Mode,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -131,8 +158,14 @@ struct Runtime {
     actual_latency: u64,
     pending: Option<Pending>,
     seeking: bool,
-    error: Option<String>,
+    /// Upstream/transport failure, cleared by `set_error(None, ..)`.
+    transport_error: Option<String>,
+    /// Delay capacity failure, cleared only when the delay state is reset.
+    delay_error: Option<String>,
     degraded: bool,
+    capacity_reason: Option<&'static str>,
+    stored_entries: u64,
+    resume: Option<ResumeIntent>,
 }
 #[derive(Debug, Clone)]
 struct Pending {
@@ -149,6 +182,18 @@ pub struct Controller {
     overlay_hidden: bool,
     actions: Vec<TimelineAction>,
     dedup: VecDeque<(Command, CommandResult)>,
+    entry_capacity: usize,
+}
+fn severity(state: &str) -> u8 {
+    match state {
+        "recovering" => 6,
+        "degraded" => 5,
+        "building_delay" => 4,
+        "transitioning" => 3,
+        "delayed" | "instant_delayed" => 2,
+        "live" => 1,
+        _ => 0,
+    }
 }
 impl Controller {
     pub fn new(config: Config) -> Result<Self, CoreError> {
@@ -165,6 +210,7 @@ impl Controller {
             overlay_hidden: false,
             actions: vec![],
             dedup: VecDeque::new(),
+            entry_capacity: MAX_HISTORY_ENTRIES,
         })
     }
     pub fn config(&self) -> &Config {
@@ -195,6 +241,22 @@ impl Controller {
                             .min(pending.delay)
                     })
                     .unwrap_or(available);
+                let effective_mode = if s.degraded {
+                    "degraded"
+                } else if s.pending.is_some() {
+                    "building_delay"
+                } else if s.seeking {
+                    "transitioning"
+                } else if s.effective > 0 {
+                    if self.config.preferences.mode == Mode::Instant {
+                        "instant_delayed"
+                    } else {
+                        "delayed"
+                    }
+                } else {
+                    "live"
+                };
+                let resume_build = s.connected && s.resume.is_some() && !s.degraded;
                 RouteStatus {
                     id: r.id.clone(),
                     name: r.name.clone(),
@@ -208,28 +270,13 @@ impl Controller {
                         "recovering"
                     } else if s.connected {
                         "connected"
-                    } else if s.error.is_some() {
+                    } else if s.transport_error.is_some() {
                         "error"
                     } else {
                         "disconnected"
                     }
                     .into(),
-                    effective_mode: if s.degraded {
-                        "degraded"
-                    } else if s.pending.is_some() {
-                        "building_delay"
-                    } else if s.seeking {
-                        "transitioning"
-                    } else if s.effective > 0 {
-                        if self.config.preferences.mode == Mode::Instant {
-                            "instant_delayed"
-                        } else {
-                            "delayed"
-                        }
-                    } else {
-                        "live"
-                    }
-                    .into(),
+                    effective_mode: effective_mode.into(),
                     desired_delay_ms: s.desired,
                     effective_delay_ms: s.effective,
                     actual_latency_ms: s.actual_latency,
@@ -238,19 +285,62 @@ impl Controller {
                         target_ms: target,
                         ready: s.has_media && displayed_fill >= target,
                         degraded: s.degraded,
-                        capacity_reason: s.degraded.then(|| "byte_budget".into()),
+                        capacity_reason: s
+                            .degraded
+                            .then(|| s.capacity_reason.unwrap_or("byte_budget").into()),
                         size_bytes: s.progress.stored_bytes,
                     },
                     bytes_received: s.progress.bytes_received,
                     bytes_sent: s.progress.bytes_sent,
                     recovery: if s.recovering { "retrying" } else { "idle" }.into(),
-                    error: s.error.clone(),
+                    error: s.transport_error.clone().or_else(|| s.delay_error.clone()),
+                    error_kind: if s.transport_error.is_some() {
+                        Some("transport".into())
+                    } else if s.delay_error.is_some() {
+                        Some("capacity".into())
+                    } else {
+                        None
+                    },
+                    recovery_reason: if resume_build {
+                        Some("publisher_reconnect".into())
+                    } else if s.recovering {
+                        Some("upstream_retry".into())
+                    } else {
+                        None
+                    },
+                    resume_build,
+                    cleartext_transport: r.is_cleartext(),
+                    state: if s.recovering {
+                        "recovering"
+                    } else {
+                        effective_mode
+                    }
+                    .into(),
                 }
             })
             .collect();
         let selected: Vec<_> = routes
             .iter()
             .filter(|r| r.is_connected && r.include_in_group)
+            .collect();
+        let mut route_state_counts = BTreeMap::new();
+        for r in &selected {
+            *route_state_counts.entry(r.state.clone()).or_insert(0) += 1;
+        }
+        let worst_route_state = selected
+            .iter()
+            .map(|r| r.state.as_str())
+            .max_by_key(|state| severity(state))
+            .unwrap_or("idle")
+            .to_string();
+        // A route retrying its destination outputs nothing: aggregate the
+        // healthy routes so one retry does not mask their real state. Only
+        // when every selected route is retrying is the group "recovering".
+        let all_recovering =
+            !selected.is_empty() && selected.iter().all(|r| r.recovery == "retrying");
+        let selected: Vec<_> = selected
+            .into_iter()
+            .filter(|r| all_recovering || r.recovery != "retrying")
             .collect();
         let transition = selected.iter().any(|r| {
             matches!(
@@ -268,7 +358,7 @@ impl Controller {
             .map(|r| r.desired_delay_ms)
             .max()
             .unwrap_or(0);
-        let mode = if selected.iter().any(|r| r.recovery == "retrying") {
+        let mode = if all_recovering {
             "recovering"
         } else if selected.iter().any(|r| r.buffer.degraded) {
             "degraded"
@@ -295,7 +385,68 @@ impl Controller {
             transition_in_progress: transition,
             routes,
             preferences: self.config.preferences.clone(),
+            worst_route_state,
+            route_state_counts,
+            retention_ms: self.retention_ms(),
         }
+    }
+    /// Delay to rebuild for `id` after a publisher reconnect (contract K1).
+    /// `Some` from the disconnect of a route that had a delay selected until
+    /// the rebuilt delay is applied or abandoned (go-live, mode change,
+    /// route disabled). A failed rebuild keeps the intent for the next session.
+    pub fn resume_intent(&self, id: &str) -> Option<ResumeIntent> {
+        self.runtime.get(id).and_then(|s| s.resume)
+    }
+    /// Drop a kept delay intent (e.g. the user explicitly wants live output).
+    pub fn clear_resume_intent(&mut self, id: &str) {
+        if let Some(s) = self.runtime.get_mut(id) {
+            if s.resume.take().is_some() {
+                self.sequence += 1;
+            }
+        }
+    }
+    /// History the engine must keep for `id`: the user preference or any
+    /// larger delay currently selected, applied, being built or resumed. The
+    /// preference itself is never changed by delay commands.
+    pub fn route_retention_ms(&self, id: &str) -> u64 {
+        let base = self.config.preferences.buffer_ms;
+        self.runtime.get(id).map_or(base, |s| {
+            base.max(s.desired)
+                .max(s.effective)
+                .max(s.pending.as_ref().map_or(0, |p| p.delay))
+                .max(s.resume.map_or(0, |r| r.target_ms))
+        })
+    }
+    /// Largest `route_retention_ms` over all routes.
+    pub fn retention_ms(&self) -> u64 {
+        self.runtime
+            .keys()
+            .map(|id| self.route_retention_ms(id))
+            .max()
+            .unwrap_or(self.config.preferences.buffer_ms)
+    }
+    /// Packet capacity of the shared history used to admit delays.
+    pub fn entry_capacity(&self) -> usize {
+        self.entry_capacity
+    }
+    /// Align admission with the real history bound (`History::entry_capacity`).
+    pub fn set_entry_capacity(&mut self, capacity: usize) {
+        self.entry_capacity = capacity.max(1);
+    }
+    /// Generate, store and return a new LAN secret (contract K3).
+    pub fn regenerate_lan_secret(&mut self) -> String {
+        let secret = self.config.preferences.regenerate_lan_secret();
+        self.sequence += 1;
+        secret
+    }
+    fn intent_of(s: &Runtime, mode: Mode) -> Option<ResumeIntent> {
+        if let Some(intent) = s.resume {
+            return Some(intent);
+        }
+        (s.connected && s.desired > 0).then_some(ResumeIntent {
+            target_ms: s.desired,
+            mode,
+        })
     }
     pub fn connect(&mut self, id: &str) -> Result<u64, CoreError> {
         let route = self
@@ -307,26 +458,44 @@ impl Controller {
         if !route.enabled {
             return Err(CoreError::Invalid("Route is disabled".into()));
         }
+        let mode = self.config.preferences.mode;
         let s = self.runtime.get_mut(id).ok_or(CoreError::UnknownRoute)?;
         let generation = s
             .generation
             .checked_add(1)
             .ok_or_else(|| CoreError::Invalid("Session counter exhausted".into()))?;
+        let resume = Self::intent_of(s, mode);
         *s = Runtime {
             generation,
             connected: true,
             ..Default::default()
         };
+        if let Some(intent) = resume {
+            // K1: rebuild the delay the previous session had selected. The new
+            // session starts in building_delay (never live/protected) and the
+            // usual admission/activation path emits the Seek once history for
+            // the target exists.
+            s.resume = Some(intent);
+            s.desired = intent.target_ms;
+            s.pending = Some(Pending {
+                delay: intent.target_ms,
+                started_source: None,
+                overlay_wait: intent.mode == Mode::Overlay,
+            });
+        }
         self.actions.retain(|a| a.route_id != id);
         self.sequence += 1;
         Ok(generation)
     }
     pub fn disconnect(&mut self, id: &str, generation: u64) -> Result<(), CoreError> {
+        let mode = self.config.preferences.mode;
         let s = self.session(id, generation)?;
         let revision = s.revision.saturating_add(1);
+        let resume = Self::intent_of(s, mode);
         *s = Runtime {
             generation,
             revision,
+            resume,
             ..Default::default()
         };
         self.actions.retain(|a| a.route_id != id);
@@ -343,7 +512,7 @@ impl Controller {
         self.runtime
             .get_mut(id)
             .ok_or(CoreError::UnknownRoute)?
-            .error = Some(message);
+            .transport_error = Some(message);
         Ok(())
     }
     pub fn set_error(
@@ -353,8 +522,10 @@ impl Controller {
         message: Option<String>,
         recovering: bool,
     ) -> Result<(), CoreError> {
+        // Only transport errors are owned by the caller; a capacity
+        // degradation message stays until the delay state is reset.
         let s = self.session(id, generation)?;
-        s.error = message;
+        s.transport_error = message;
         s.recovering = recovering;
         self.sequence += 1;
         Ok(())
@@ -365,9 +536,31 @@ impl Controller {
         generation: u64,
         progress: MediaProgress,
     ) -> Result<(), CoreError> {
+        self.record_progress(id, generation, progress, None)
+    }
+    /// Report both media progress and history occupancy for delay admission.
+    pub fn progress_with_entries(
+        &mut self,
+        id: &str,
+        generation: u64,
+        progress: MediaProgress,
+        stored_entries: u64,
+    ) -> Result<(), CoreError> {
+        self.record_progress(id, generation, progress, Some(stored_entries))
+    }
+    fn record_progress(
+        &mut self,
+        id: &str,
+        generation: u64,
+        progress: MediaProgress,
+        stored_entries: Option<u64>,
+    ) -> Result<(), CoreError> {
         let s = self.session(id, generation)?;
         if progress.oldest_source_ms > progress.latest_source_ms {
             return Err(CoreError::Invalid("Invalid media bounds".into()));
+        }
+        if let Some(stored_entries) = stored_entries {
+            s.stored_entries = stored_entries;
         }
         s.progress = progress;
         s.has_media = true;
@@ -388,7 +581,7 @@ impl Controller {
         actual_source_ms: u64,
     ) -> Result<(), CoreError> {
         let s = self.session(id, generation)?;
-        if s.revision != revision {
+        if s.revision != revision || (s.resume.is_some() && !s.seeking) {
             return Err(CoreError::StaleSession);
         }
         s.actual_latency = s.progress.latest_source_ms.saturating_sub(actual_source_ms);
@@ -398,6 +591,12 @@ impl Controller {
         }
         s.seeking = false;
         s.pending = None;
+        // The latest requested timeline is now in effect: any earlier
+        // capacity degradation no longer describes the output.
+        s.degraded = false;
+        s.delay_error = None;
+        s.capacity_reason = None;
+        s.resume = None;
         self.sequence += 1;
         Ok(())
     }
@@ -409,7 +608,7 @@ impl Controller {
     ) -> Result<(), CoreError> {
         let s = self.session(id, generation)?;
         s.actual_latency = s.progress.latest_source_ms.saturating_sub(actual_source_ms);
-        s.effective = if s.desired == 0 && !s.seeking {
+        s.effective = if s.resume.is_some() || (s.desired == 0 && !s.seeking) {
             0
         } else {
             s.actual_latency
@@ -466,7 +665,7 @@ impl Controller {
             let ids: Vec<_> = self
                 .runtime
                 .iter()
-                .filter(|(_, s)| s.connected)
+                .filter(|(_, s)| s.connected || s.resume.is_some())
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in ids {
@@ -476,11 +675,15 @@ impl Controller {
             self.sequence += 1;
             return self.ok(vec![]);
         }
+        let return_live = delay == Some(0) || matches!(command.action, Action::GoLive);
         let ids = command.route_ids.clone().unwrap_or_else(|| {
             self.config
                 .routes
                 .iter()
-                .filter(|r| r.include_in_group && self.runtime[&r.id].connected)
+                .filter(|r| {
+                    let s = &self.runtime[&r.id];
+                    r.include_in_group && (s.connected || (return_live && s.resume.is_some()))
+                })
                 .map(|r| r.id.clone())
                 .collect()
         });
@@ -504,7 +707,7 @@ impl Controller {
                 });
                 continue;
             };
-            if !s.connected {
+            if !(s.connected || return_live && s.resume.is_some()) {
                 results.push(RouteResult {
                     route_id: id,
                     success: false,
@@ -547,11 +750,11 @@ impl Controller {
                 });
                 continue;
             }
-            if !self.can_prepare(&id, target) {
+            if let Err(reason) = self.can_prepare(&id, target) {
                 results.push(RouteResult {
                     route_id: id,
                     success: false,
-                    reason: Some("byte_budget".into()),
+                    reason: Some(reason.into()),
                 });
                 continue;
             }
@@ -560,6 +763,12 @@ impl Controller {
             s.revision += 1;
             s.desired = target;
             s.seeking = false;
+            if let Some(intent) = s.resume.as_mut() {
+                *intent = ResumeIntent {
+                    target_ms: target,
+                    mode,
+                };
+            }
             let overlay_wait = mode == Mode::Overlay && s.effective == 0;
             s.pending = Some(Pending {
                 delay: target,
@@ -567,37 +776,58 @@ impl Controller {
                 overlay_wait,
             });
             self.actions.retain(|a| a.route_id != id);
-            if target > self.config.preferences.buffer_ms {
-                self.config.preferences.buffer_ms = target;
-            }
-            let _ = self.maybe_activate(&id);
+            // R12: retention for a larger delay is runtime state
+            // (`route_retention_ms`); the user's buffer preference is kept.
+            let reason = match self.maybe_activate(&id) {
+                Err(error) => Some(match error {
+                    CoreError::UnknownRoute => "unknown_route".to_string(),
+                    _ => "activation_failed".to_string(),
+                }),
+                Ok(()) if self.runtime.get(&id).is_some_and(|s| s.degraded) => {
+                    Some("buffer_degraded".into())
+                }
+                Ok(()) => None,
+            };
             results.push(RouteResult {
                 route_id: id,
-                success: true,
-                reason: None,
+                success: reason.is_none(),
+                reason,
             });
         }
         self.sequence += 1;
         self.ok(results)
     }
-    fn can_prepare(&self, id: &str, delay: u64) -> bool {
+    /// Admission of `delay` for `id` against the shared byte budget and the
+    /// shared history entry capacity, projected from the observed rates.
+    fn can_prepare(&self, id: &str, delay: u64) -> Result<(), &'static str> {
         let requested = &self.runtime[id];
         let span = Self::available(requested);
-        if span < 1000 || requested.progress.stored_bytes == 0 {
-            return true;
+        if span < 1000 {
+            return Ok(());
         }
-        let projected = requested
-            .progress
-            .stored_bytes
-            .saturating_mul(delay.saturating_add(10_000))
-            / span;
-        let others: u64 = self
-            .runtime
-            .iter()
-            .filter(|(route, _)| route.as_str() != id)
-            .map(|(_, s)| s.progress.stored_bytes)
-            .sum();
-        projected.saturating_add(others) <= self.config.preferences.disk_bytes
+        let window = delay.saturating_add(10_000);
+        let others = |f: fn(&Runtime) -> u64| -> u64 {
+            self.runtime
+                .iter()
+                .filter(|(route, _)| route.as_str() != id)
+                .map(|(_, s)| f(s))
+                .sum()
+        };
+        if requested.progress.stored_bytes > 0 {
+            let projected = requested.progress.stored_bytes.saturating_mul(window) / span;
+            if projected.saturating_add(others(|s| s.progress.stored_bytes))
+                > self.config.preferences.disk_bytes
+            {
+                return Err("byte_budget");
+            }
+        }
+        if requested.stored_entries > 0 {
+            let projected = requested.stored_entries.saturating_mul(window) / span;
+            if projected.saturating_add(others(|s| s.stored_entries)) > self.entry_capacity as u64 {
+                return Err("entry_budget");
+            }
+        }
+        Ok(())
     }
     fn maybe_activate(&mut self, id: &str) -> Result<(), CoreError> {
         // The first command may arrive before any bitrate is observable. Recheck
@@ -610,12 +840,15 @@ impl Controller {
             .pending
             .as_ref()
             .map(|pending| self.can_prepare(id, pending.delay))
-            .unwrap_or(true);
+            .unwrap_or(Ok(()));
         let s = self.runtime.get_mut(id).ok_or(CoreError::UnknownRoute)?;
         let available = Self::available(s);
         if s.effective > 0 && available.saturating_add(2000) < s.effective {
             s.degraded = true;
-            s.error = Some("Insufficient retained history to sustain the active delay".into());
+            s.capacity_reason = Some("byte_budget");
+            s.delay_error =
+                Some("Insufficient retained history to sustain the active delay".into());
+            s.resume = None;
             s.pending = None;
             s.seeking = false;
             s.revision += 1;
@@ -627,17 +860,34 @@ impl Controller {
             });
             return Ok(());
         }
-        if !pending_fits {
+        if let Err(reason) = pending_fits {
             // Keep any previously applied delay selected. A failed larger
             // preparation must never silently switch the output to live.
-            s.desired = s.effective;
+            if s.resume.is_none() {
+                s.desired = s.effective;
+            }
             s.pending = None;
             s.seeking = false;
             s.degraded = true;
-            s.error =
-                Some("Requested delay cannot be sustained within the shared byte budget".into());
+            s.capacity_reason = Some(reason);
+            s.delay_error = Some(
+                if reason == "entry_budget" {
+                    "Requested delay cannot be sustained within the shared history packet capacity"
+                } else {
+                    "Requested delay cannot be sustained within the shared byte budget"
+                }
+                .into(),
+            );
             s.revision += 1;
             self.actions.retain(|action| action.route_id != id);
+            if s.resume.is_some() {
+                self.actions.push(TimelineAction {
+                    route_id: id.into(),
+                    generation: s.generation,
+                    revision: s.revision,
+                    kind: TimelineActionKind::Stop,
+                });
+            }
             return Ok(());
         }
         if s.recovering {
@@ -667,11 +917,17 @@ impl Controller {
     }
     fn live(&mut self, id: &str) {
         if let Some(s) = self.runtime.get_mut(id) {
+            s.resume = None;
+            if !s.connected {
+                return;
+            }
             s.revision += 1;
             s.desired = 0;
             s.pending = None;
             s.seeking = true;
             s.degraded = false;
+            s.delay_error = None;
+            s.capacity_reason = None;
             self.actions.retain(|a| a.route_id != id);
             self.actions.push(TimelineAction {
                 route_id: id.into(),
@@ -734,7 +990,10 @@ impl Controller {
         }
         next.validate()?;
         self.config = next;
-        self.runtime.entry(route.id).or_default();
+        let runtime = self.runtime.entry(route.id).or_default();
+        if !route.enabled {
+            runtime.resume = None;
+        }
         self.sequence += 1;
         Ok(())
     }
@@ -754,7 +1013,13 @@ impl Controller {
         self.sequence += 1;
         Ok(())
     }
-    pub fn set_preferences(&mut self, preferences: Preferences) -> Result<(), CoreError> {
+    pub fn set_preferences(&mut self, mut preferences: Preferences) -> Result<(), CoreError> {
+        if preferences.lan_secret.is_empty() {
+            // Payloads from clients unaware of the LAN secret keep it.
+            preferences
+                .lan_secret
+                .clone_from(&self.config.preferences.lan_secret);
+        }
         let mut next = self.config.clone();
         next.preferences = preferences;
         next.validate()?;
@@ -767,6 +1032,11 @@ impl Controller {
                 || next.preferences.lan_ingest != self.config.preferences.lan_ingest)
         {
             return Err(CoreError::Connected);
+        }
+        if next.preferences.mode != self.config.preferences.mode {
+            for runtime in self.runtime.values_mut() {
+                runtime.resume = None;
+            }
         }
         self.config = next;
         self.sequence += 1;

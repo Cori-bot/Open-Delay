@@ -20,7 +20,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
     net::{TcpListener, TcpStream},
-    sync::{mpsc, Notify, Semaphore},
+    sync::{watch, Notify, Semaphore},
     task::JoinSet,
     time::{timeout, Instant},
 };
@@ -33,6 +33,8 @@ const MAX_CONTEXT_BYTES: usize = 1024 * 1024;
 const MAX_PACKET_BYTES: usize = 8 * 1024 * 1024;
 const ACK_WINDOW: u32 = 5_000_000;
 const RETRY_SECONDS: [u64; 6] = [1, 2, 4, 8, 15, 30];
+const UPSTREAM_TRANSPORT_FAILED: &str = "Upstream transport failed";
+const UPSTREAM_REJECTED: &str = "Upstream publication was rejected or stopped";
 
 #[derive(Debug, Clone, Copy)]
 struct Fault(&'static str);
@@ -55,7 +57,7 @@ pub fn open_history(directory: &Path, config: &Config) -> Result<DiskHistory, Er
 
 struct SessionHandle {
     generation: u64,
-    commands: mpsc::Sender<TimelineAction>,
+    commands: CommandSender,
     cancel: CancellationToken,
     publish_digest: [u8; 32],
 }
@@ -79,33 +81,109 @@ fn admit_route(
         .map_err(|_| Fault("Route admission failed"))
 }
 
+/// Minimal accept seam: transient accept failures must be testable without
+/// exhausting real operating-system resources.
+pub(crate) trait Ingest {
+    fn accept_socket(&self)
+        -> impl std::future::Future<Output = std::io::Result<TcpStream>> + Send;
+}
+impl Ingest for TcpListener {
+    async fn accept_socket(&self) -> std::io::Result<TcpStream> {
+        self.accept().await.map(|(socket, _)| socket)
+    }
+}
+
+// Playback only ever acts on the newest controller revision, so the per-route
+// command slot keeps the latest action: bounded, and never a reason to drop OBS.
+type CommandSender = watch::Sender<Option<TimelineAction>>;
+type CommandReceiver = watch::Receiver<Option<TimelineAction>>;
+fn command_channel() -> (CommandSender, CommandReceiver) {
+    watch::channel(None)
+}
+fn next_command(receiver: &mut CommandReceiver) -> Option<TimelineAction> {
+    if receiver.has_changed().unwrap_or(false) {
+        receiver.borrow_and_update().clone()
+    } else {
+        None
+    }
+}
+
+fn dispatch_actions(sessions: &Sessions, actions: Vec<TimelineAction>) -> EngineResult<()> {
+    let registry = sessions
+        .lock()
+        .map_err(|_| Fault("Session registry unavailable"))?;
+    for action in actions {
+        if let Some(session) = registry.get(&action.route_id) {
+            if session.generation == action.generation {
+                session.commands.send_modify(|slot| {
+                    // A pending terminal stop is never coalesced away.
+                    let stopping = slot.as_ref().is_some_and(|pending| {
+                        matches!(pending.kind, TimelineActionKind::Stop)
+                            && pending.generation == action.generation
+                    });
+                    if !stopping {
+                        *slot = Some(action);
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// All connection work is owned by this server and joined during shutdown.
 pub async fn serve(listener: TcpListener, service: Service) {
+    serve_ingest(listener, service).await
+}
+
+pub(crate) async fn serve_ingest<L: Ingest>(listener: L, service: Service) {
     let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
     let permits = Arc::new(Semaphore::new(32));
     let mut tasks = JoinSet::new();
     let mut dispatcher = tokio::time::interval(Duration::from_millis(20));
     dispatcher.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_accept_warning: Option<Instant> = None;
+    let mut dispatch_failure_reported = false;
     loop {
         tokio::select! {
             _=service.shutdown.cancelled()=>break,
-            accepted=listener.accept()=>{
-                let Ok((socket,_))=accepted else {break;};
+            accepted=listener.accept_socket()=>{
+                let socket=match accepted {
+                    Ok(socket)=>socket,
+                    Err(error)=>{
+                        // Transient accept failures (resets, descriptor pressure) must
+                        // never stop the ingest; only cancellation leaves this loop.
+                        if last_accept_warning.is_none_or(|at| at.elapsed()>=Duration::from_secs(5)) {
+                            service.record("warning",&format!("RTMP ingest accept failed ({:?}); still listening",error.kind()));
+                            last_accept_warning=Some(Instant::now());
+                        }
+                        tokio::select! {
+                            _=service.shutdown.cancelled()=>break,
+                            _=tokio::time::sleep(Duration::from_millis(50))=>{}
+                        }
+                        continue;
+                    }
+                };
                 let Ok(permit)=permits.clone().try_acquire_owned() else {drop(socket);continue;};
                 let child=service.clone();let registry=sessions.clone();
                 tasks.spawn(async move {let _permit=permit;let _=publisher(socket,child,registry).await;});
             }
             _=dispatcher.tick()=>{
-                let actions=match service.controller.lock(){Ok(mut c)=>c.drain_actions(),Err(_)=>break};
-                for action in actions {
-                    if let Ok(registry)=sessions.lock() {
-                        if let Some(session)=registry.get(&action.route_id) {
-                            if session.generation==action.generation && session.commands.try_send(action).is_err() {
-                                // A bounded command queue must never grow without limit.
-                                session.cancel.cancel();
-                            }
-                        }
+                // Keep accepting and joining sessions even if the controller is
+                // unusable; report the failure once instead of silently stopping.
+                // Admission locks the registry before the controller. Release
+                // the controller guard before dispatch takes the registry.
+                let actions=service.controller.lock()
+                    .map(|mut controller|controller.drain_actions())
+                    .map_err(|_|Fault("Controller unavailable"));
+                let dispatched=actions.and_then(|actions|dispatch_actions(&sessions,actions));
+                match dispatched {
+                    Err(fault) if !dispatch_failure_reported=>{
+                        service.record("error",&format!("Timeline command dispatch stopped: {fault}; delay commands cannot reach active routes"));
+                        dispatch_failure_reported=true;
                     }
+                    Ok(())=>dispatch_failure_reported=false,
+                    Err(_)=>{}
                 }
             }
             _=tasks.join_next(), if !tasks.is_empty()=>{}
@@ -312,7 +390,7 @@ async fn publisher(
     let (key, stream_id) = published.ok_or(Fault("Publisher name missing"))?;
     let cancel = service.shutdown.child_token();
     let _cancel_guard = cancel.clone().drop_guard();
-    let (commands_tx, commands_rx) = mpsc::channel(32);
+    let (commands_tx, commands_rx) = command_channel();
     let publish_digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
     let admission = {
         let mut registry = sessions
@@ -369,10 +447,12 @@ async fn publisher(
         cancel.clone(),
     ));
     service.publish();
+    let mut output_joined = false;
     let result=async {
         write(&mut writer,&rtmp::user_control(0,stream_id)).await?;
         write(&mut writer,&rtmp::on_status(stream_id,"NetStream.Publish.Start","Publishing to local delay route").map_err(|_|Fault("Command encoding failed"))?).await?;
-        let mut clock=SourceClock::default();let mut last_ack=0u64;
+        let mut clock=SourceClock::default();
+        let mut ack=rtmp::AckTracker::new(ACK_WINDOW);
         let mut last_input=Instant::now();
         let mut progress_tick=tokio::time::interval(Duration::from_millis(100));
         progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -380,15 +460,24 @@ async fn publisher(
             tokio::select! {
                 biased;
                 _=cancel.cancelled()=>return Ok(()),
-                result=&mut output=>return match result {Ok(result)=>result,Err(_)=>Err(Fault("Playback task stopped unexpectedly"))},
+                result=&mut output=>{
+                    output_joined=true;
+                    return match result {
+                        Ok(result)=>result,
+                        Err(error)=>{
+                            record_output_join_error(&service,&route.id,error);
+                            Err(Fault("Playback task stopped unexpectedly"))
+                        }
+                    };
+                }
                 _=tokio::time::sleep_until(last_input+PUBLISHER_IDLE_TIMEOUT)=>return Err(Fault("Publisher has been idle for 30 seconds")),
                 _=progress_tick.tick()=>{report_progress(&service,&route.id,generation,&media)?;}
                 result=reader.read_message()=>{
                     let message=match result {Ok(message)=>message,Err(rtmp::Error::Io(e)) if e.kind()==std::io::ErrorKind::UnexpectedEof=>return Ok(()),Err(_)=>return Err(Fault("Publisher RTMP framing failed"))};
                     last_input=Instant::now();
                     let received=reader.total_bytes_read();
-                    if received.saturating_sub(last_ack)>=u64::from(ACK_WINDOW/2) {
-                        write(&mut writer,&rtmp::control(rtmp::ACKNOWLEDGEMENT,(received as u32).to_be_bytes().to_vec())).await?;last_ack=received;
+                    if let Some(sequence)=ack.poll(received) {
+                        write(&mut writer,&rtmp::AckTracker::acknowledgement(sequence)).await?;
                     }
                     match message.type_id {
                         rtmp::USER_CONTROL=>reply_ping(&mut writer,&message).await?,
@@ -415,23 +504,24 @@ async fn publisher(
     // termination intentionally does not drain an obsolete delayed session.
     notify.notify_waiters();
     cancel.cancel();
-    if !output.is_finished() {
-        let _ = timeout(Duration::from_secs(11), &mut output).await;
-        if !output.is_finished() {
-            output.abort();
-            let _ = output.await;
-        }
+    if !output_joined {
+        stop_output(&service, &route.id, output).await;
     }
-    {
-        let mut registry = sessions
-            .lock()
-            .map_err(|_| Fault("Session registry unavailable"))?;
+    if let Ok(mut registry) = sessions.lock() {
         if registry
             .get(&route.id)
             .is_some_and(|s| s.generation == generation)
         {
             registry.remove(&route.id);
         }
+    } else {
+        service.record(
+            "error",
+            &format!(
+                "Route {}: session registry unavailable during publisher cleanup",
+                route.id
+            ),
+        );
     }
     if let Ok(mut controller) = service.controller.lock() {
         match result {
@@ -442,9 +532,25 @@ async fn publisher(
                 let _ = controller.disconnect(&route.id, generation);
             }
         }
+    } else {
+        service.record(
+            "error",
+            &format!(
+                "Route {}: controller unavailable during publisher cleanup",
+                route.id
+            ),
+        );
     }
     if let Ok(mut history) = service.history.lock() {
         history.remove_route(&route.id, generation);
+    } else {
+        service.record(
+            "error",
+            &format!(
+                "Route {}: history unavailable during publisher cleanup",
+                route.id
+            ),
+        );
     }
     service.record(
         if result.is_err() { "error" } else { "info" },
@@ -459,6 +565,40 @@ async fn publisher(
     );
     service.publish();
     result
+}
+
+async fn stop_output(
+    service: &Service,
+    id: &str,
+    mut output: tokio::task::JoinHandle<EngineResult<()>>,
+) {
+    let result = match timeout(Duration::from_secs(11), &mut output).await {
+        Ok(result) => result,
+        Err(_) => {
+            service.record(
+                "error",
+                &format!("Route {id}: playback task did not stop within 11 seconds"),
+            );
+            output.abort();
+            let result = output.await;
+            if result.as_ref().is_err_and(|error| error.is_cancelled()) {
+                return;
+            }
+            result
+        }
+    };
+    if let Err(error) = result {
+        record_output_join_error(service, id, error);
+    }
+}
+
+fn record_output_join_error(service: &Service, id: &str, error: tokio::task::JoinError) {
+    let outcome = if error.is_panic() {
+        "panicked"
+    } else {
+        "was cancelled"
+    };
+    service.record("error", &format!("Route {id}: playback task {outcome}"));
 }
 
 fn same_publish_name(left: &[u8; 32], right: &[u8; 32]) -> bool {
@@ -489,7 +629,7 @@ impl SourceClock {
                     .checked_add(1u64 << 32)
                     .ok_or(Fault("Source timeline exhausted"))?;
             } else if raw > last && raw.wrapping_sub(last) > 0x8000_0000 {
-                return Ok(self.epoch.saturating_sub(1u64 << 32) + u64::from(raw));
+                return Ok((self.epoch + u64::from(raw)).saturating_sub(1u64 << 32));
             } else if raw < last && last - raw > 10_000 {
                 return Err(Fault("Encoder timestamp reset requires a new session"));
             }
@@ -736,8 +876,7 @@ struct Upstream {
     reader: UpReader,
     writer: UpWriter,
     stream_id: u32,
-    ack_window: u32,
-    last_ack: u64,
+    ack: rtmp::AckTracker,
 }
 
 fn upstream_command(message: &Message) -> EngineResult<Option<amf0::Command>> {
@@ -762,6 +901,15 @@ fn upstream_command(message: &Message) -> EngineResult<Option<amf0::Command>> {
         .map_err(|_| Fault("Unsupported upstream command encoding"))
 }
 
+fn upstream_status_fault(level: &str, code: &str) -> Option<Fault> {
+    (level == "error"
+        || code.ends_with("Failed")
+        || code.ends_with("BadName")
+        || code.ends_with("Rejected")
+        || code.ends_with("Stop"))
+    .then_some(Fault(UPSTREAM_REJECTED))
+}
+
 impl Upstream {
     async fn controls(&mut self, message: &Message) -> EngineResult<()> {
         match message.type_id {
@@ -769,50 +917,35 @@ impl Upstream {
                 if message.payload.len() != 4 {
                     return Err(Fault("Invalid upstream acknowledgement window"));
                 }
-                self.ack_window = u32::from_be_bytes(
+                self.ack.set_window(u32::from_be_bytes(
                     message.payload[..]
                         .try_into()
                         .map_err(|_| Fault("Invalid acknowledgement window"))?,
-                );
+                ));
             }
             rtmp::USER_CONTROL => reply_ping(&mut self.writer, message).await?,
             rtmp::COMMAND_AMF0 | rtmp::COMMAND_AMF3 => {
                 let Some(command) = upstream_command(message)? else {
                     return Ok(());
                 };
-                if command.name == "_error" {
-                    return Err(Fault("Upstream rejected an RTMP command"));
-                }
                 if command.name == "onStatus" {
                     if let Some(object) = command.arguments.get(1) {
                         let level = object.get("level").and_then(Value::as_str).unwrap_or("");
                         let code = object.get("code").and_then(Value::as_str).unwrap_or("");
-                        if level == "error"
-                            || code.ends_with("Failed")
-                            || code.ends_with("BadName")
-                            || code.ends_with("Rejected")
-                            || code.ends_with("Stop")
-                        {
-                            return Err(Fault("Upstream publication was rejected or stopped"));
+                        if let Some(fault) = upstream_status_fault(level, code) {
+                            return Err(fault);
                         }
                     }
                 }
             }
             _ => {}
         }
-        let received = self.reader.total_bytes_read();
-        if self.ack_window != 0
-            && received.saturating_sub(self.last_ack) >= u64::from((self.ack_window / 2).max(1))
-        {
+        if let Some(sequence) = self.ack.poll(self.reader.total_bytes_read()) {
             write(
                 &mut self.writer,
-                &rtmp::control(
-                    rtmp::ACKNOWLEDGEMENT,
-                    (received as u32).to_be_bytes().to_vec(),
-                ),
+                &rtmp::AckTracker::acknowledgement(sequence),
             )
             .await?;
-            self.last_ack = received;
         }
         Ok(())
     }
@@ -828,21 +961,32 @@ impl Upstream {
                 let Some(command) = upstream_command(&message)? else {
                     continue;
                 };
-                if command.name == "_result" && command.transaction_id == transaction {
-                    return Ok(command);
+                // Only connect and createStream wait for an RPC result.
+                // releaseStream and FCPublish are advisory.
+                if command.transaction_id == transaction {
+                    match command.name.as_str() {
+                        "_result" => return Ok(command),
+                        "_error" => return Err(Fault("Upstream rejected an RTMP command")),
+                        _ => {}
+                    }
                 }
             }
         }
     }
 }
 
+fn upstream_host(url: &url::Url) -> EngineResult<String> {
+    match url.host().ok_or(Fault("Missing upstream hostname"))? {
+        url::Host::Domain(domain) => Ok(domain.to_owned()),
+        url::Host::Ipv4(address) => Ok(address.to_string()),
+        url::Host::Ipv6(address) => Ok(address.to_string()),
+    }
+}
+
 async fn connect_upstream(route: &Route, key: &str) -> EngineResult<Upstream> {
     let url =
         url::Url::parse(&route.upstream_url).map_err(|_| Fault("Invalid upstream server URL"))?;
-    let host = url
-        .host_str()
-        .ok_or(Fault("Missing upstream hostname"))?
-        .to_owned();
+    let host = upstream_host(&url)?;
     let tls = match url.scheme() {
         "rtmp" => false,
         "rtmps" => true,
@@ -886,8 +1030,7 @@ async fn connect_upstream(route: &Route, key: &str) -> EngineResult<Upstream> {
         reader: ChunkReader::new(read),
         writer: ChunkWriter::new(write_half),
         stream_id: 1,
-        ack_window: ACK_WINDOW,
-        last_ack: 0,
+        ack: rtmp::AckTracker::new(ACK_WINDOW),
     };
     let app = url.path().trim_matches('/');
     let connect = rtmp::command_message(
@@ -1011,6 +1154,7 @@ enum Pending {
 struct Playback {
     cursor: Option<u64>,
     pending: Option<Pending>,
+    needs_anchor: bool,
     anchor_source: u64,
     anchor_output: u64,
     anchor_wall: Instant,
@@ -1025,6 +1169,7 @@ impl Playback {
         Self {
             cursor: None,
             pending: Some(Pending::Initial),
+            needs_anchor: true,
             anchor_source: 0,
             anchor_output: 0,
             anchor_wall: Instant::now(),
@@ -1042,7 +1187,11 @@ impl Playback {
                 requested_delay_ms,
             } => {
                 self.pending = Some(Pending::Seek {
-                    target: target_source_ms,
+                    target: if self.needs_anchor {
+                        latest.saturating_sub(requested_delay_ms)
+                    } else {
+                        target_source_ms
+                    },
                     revision: action.revision,
                     requested_delay: requested_delay_ms,
                 });
@@ -1053,7 +1202,6 @@ impl Playback {
                     revision: action.revision,
                     started: Instant::now(),
                 });
-                self.requested_delay = 0;
             }
             TimelineActionKind::Stop => {
                 return Err(Fault(
@@ -1086,7 +1234,7 @@ async fn playback(
     key: String,
     media: Arc<Mutex<SessionMedia>>,
     notify: Arc<Notify>,
-    mut commands: mpsc::Receiver<TimelineAction>,
+    mut commands: CommandReceiver,
     cancel: CancellationToken,
 ) -> EngineResult<()> {
     let mut state = Playback::new();
@@ -1097,58 +1245,18 @@ async fn playback(
         }
         let connection = tokio::select! {_ = cancel.cancelled()=>return Ok(()),result=connect_upstream(&route,&key)=>result};
         let mut upstream = match connection {
-            Ok(upstream) => {
-                if let Ok(mut controller) = service.controller.lock() {
-                    let _ = controller.set_error(&route.id, generation, None, false);
-                }
-                service.publish();
-                upstream
-            }
+            Ok(upstream) => upstream,
             Err(fault) => {
                 recovering(&service, &route.id, generation, fault.0);
                 wait_retry(&cancel, &mut retry).await?;
                 continue;
             }
         };
-        if state.cursor.is_some() {
-            let latest = media
-                .lock()
-                .map_err(|_| Fault("Media state unavailable"))?
-                .latest_source;
-            state.pending = Some(match state.pending.take() {
-                Some(Pending::Seek {
-                    revision,
-                    requested_delay,
-                    ..
-                }) => Pending::Seek {
-                    target: latest.saturating_sub(requested_delay),
-                    revision,
-                    requested_delay,
-                },
-                Some(Pending::Live { revision, .. }) => Pending::Live {
-                    after: latest,
-                    revision,
-                    started: Instant::now(),
-                },
-                _ => match state.unapplied_revision {
-                    Some(revision) if state.requested_delay > 0 => Pending::Seek {
-                        target: latest.saturating_sub(state.requested_delay),
-                        revision,
-                        requested_delay: state.requested_delay,
-                    },
-                    Some(revision) => Pending::Live {
-                        after: latest,
-                        revision,
-                        started: Instant::now(),
-                    },
-                    None => Pending::Reconnect {
-                        requested_delay: state.requested_delay,
-                        after: latest,
-                        started: Instant::now(),
-                    },
-                },
-            });
-        }
+        let latest = media
+            .lock()
+            .map_err(|_| Fault("Media state unavailable"))?
+            .latest_source;
+        state.resume_after_connect(latest);
         let connected_at = Instant::now();
         // If a transport write is stalled, cancellation drops the whole
         // connection rather than resuming a partially written RTMP message.
@@ -1157,22 +1265,64 @@ async fn playback(
             _=cancel.cancelled()=>return Ok(()),
             result=play_connected(&service,&route,generation,&media,&notify,&mut commands,&cancel,&mut upstream,&mut state)=>result,
         };
+        drop(upstream);
         if cancel.is_cancelled() {
             return Ok(());
         }
         match result {
             Ok(()) => return Ok(()),
             Err(PlaybackFailure::Terminal(fault)) => return Err(fault),
-            Err(PlaybackFailure::Transport) => {
+            Err(PlaybackFailure::Upstream(fault)) => {
                 if connected_at.elapsed() >= Duration::from_secs(30) {
                     retry = 0;
                 }
-                recovering(&service, &route.id, generation, "Upstream transport failed");
+                recovering(&service, &route.id, generation, fault.0);
                 // Previously sent source stays selected across retries. A fresh
                 // keyframe is selected only at the explicitly requested delay.
                 wait_retry(&cancel, &mut retry).await?;
             }
         }
+    }
+}
+
+impl Playback {
+    /// Rebuild the pending transition for a fresh upstream connection.
+    fn resume_after_connect(&mut self, latest: u64) {
+        self.needs_anchor = true;
+        self.pending = Some(match self.pending.take() {
+            Some(Pending::Seek {
+                revision,
+                requested_delay,
+                ..
+            }) => Pending::Seek {
+                target: latest.saturating_sub(requested_delay),
+                revision,
+                requested_delay,
+            },
+            Some(Pending::Live { revision, .. }) => Pending::Live {
+                after: latest,
+                revision,
+                started: Instant::now(),
+            },
+            _ if self.cursor.is_none() => Pending::Initial,
+            _ => match self.unapplied_revision {
+                Some(revision) if self.requested_delay > 0 => Pending::Seek {
+                    target: latest.saturating_sub(self.requested_delay),
+                    revision,
+                    requested_delay: self.requested_delay,
+                },
+                Some(revision) => Pending::Live {
+                    after: latest,
+                    revision,
+                    started: Instant::now(),
+                },
+                None => Pending::Reconnect {
+                    requested_delay: self.requested_delay,
+                    after: latest,
+                    started: Instant::now(),
+                },
+            },
+        });
     }
 }
 
@@ -1187,6 +1337,11 @@ fn recovering(service: &Service, id: &str, generation: u64, detail: &'static str
             )),
             true,
         );
+    } else {
+        service.record(
+            "error",
+            &format!("Route {id}: controller unavailable while reporting upstream recovery"),
+        );
     }
     service.publish();
 }
@@ -1198,7 +1353,7 @@ async fn wait_retry(cancel: &CancellationToken, retry: &mut usize) -> EngineResu
 
 enum PlaybackFailure {
     Terminal(Fault),
-    Transport,
+    Upstream(Fault),
 }
 impl From<Fault> for PlaybackFailure {
     fn from(fault: Fault) -> Self {
@@ -1213,153 +1368,163 @@ async fn play_connected(
     generation: u64,
     media: &Arc<Mutex<SessionMedia>>,
     notify: &Arc<Notify>,
-    commands: &mut mpsc::Receiver<TimelineAction>,
+    commands: &mut CommandReceiver,
     cancel: &CancellationToken,
     upstream: &mut Upstream,
     state: &mut Playback,
 ) -> std::result::Result<(), PlaybackFailure> {
     let mut tick = tokio::time::interval(Duration::from_millis(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    const PACKETS_PER_BATCH: usize = 32;
+    let mut batch_full = false;
     loop {
-        tokio::select! {
+        let mut action = tokio::select! {
             biased;
             _=cancel.cancelled()=>return Ok(()),
-            action=commands.recv()=>{
-                if let Some(action)=action {if action.generation==generation {
-                    let latest=media.lock().map_err(|_|Fault("Media state unavailable"))?.latest_source;
-                    state.command(action,latest)?;
-                }} else{return Ok(());}
+            changed=commands.changed()=>{
+                if changed.is_err() { return Ok(()); }
+                commands.borrow_and_update().clone()
             }
             message=upstream.reader.read_message()=>{
-                let message=message.map_err(|_|PlaybackFailure::Transport)?;
-                upstream.controls(&message).await.map_err(|_|PlaybackFailure::Transport)?;
+                let message=message.map_err(|_|PlaybackFailure::Upstream(Fault(UPSTREAM_TRANSPORT_FAILED)))?;
+                upstream.controls(&message).await.map_err(PlaybackFailure::Upstream)?;
+                None
             }
-            _=notify.notified()=>{},
-            _=tick.tick()=>{},
-        }
-        // Coalesce pending commands to the latest controller revision before
-        // choosing a frame; obsolete seeks never overwrite a newer live command.
-        while let Ok(action) = commands.try_recv() {
-            if action.generation == generation {
-                let latest = media
-                    .lock()
-                    .map_err(|_| Fault("Media state unavailable"))?
-                    .latest_source;
+            _=notify.notified()=>None,
+            _=tick.tick()=>None,
+            _=tokio::task::yield_now(), if batch_full=>None,
+        };
+        batch_full = false;
+        for index in 1..=PACKETS_PER_BATCH {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let latest = media
+                .lock()
+                .map_err(|_| Fault("Media state unavailable"))?
+                .latest_source;
+            if let Some(action) = next_command(commands)
+                .or(action.take())
+                .filter(|action| action.generation == generation)
+            {
                 state.command(action, latest)?;
             }
-        }
-        let latest = media
-            .lock()
-            .map_err(|_| Fault("Media state unavailable"))?
-            .latest_source;
-        let (selected, reanchor) = select_packet(service, &route.id, generation, state, latest)?;
-        let Some(packet) = selected else {
-            continue;
-        };
-        let apply = if reanchor {
-            let pending = state
-                .pending
-                .take()
-                .ok_or(Fault("Missing playback transition"))?;
-            let revision = match pending {
-                Pending::Seek {
-                    revision,
-                    requested_delay,
-                    ..
-                } => {
-                    state.requested_delay = requested_delay;
-                    Some(revision)
-                }
-                Pending::Live { revision, .. } => {
-                    state.requested_delay = 0;
-                    Some(revision)
-                }
-                Pending::Reconnect {
-                    requested_delay, ..
-                } => {
-                    state.requested_delay = requested_delay;
-                    None
-                }
-                Pending::Initial => None,
+            let (selected, reanchor) =
+                select_packet(service, &route.id, generation, state, latest)?;
+            let Some(packet) = selected else {
+                break;
             };
-            state.unapplied_revision = revision;
-            state.anchor_source = packet.timestamp_ms;
-            state.anchor_output = state.next_anchor(
-                &media
-                    .lock()
-                    .map_err(|_| Fault("Media state unavailable"))?
-                    .cadence,
-            );
-            state.anchor_wall = Instant::now();
-            let configs = {
-                let shared = media.lock().map_err(|_| Fault("Media state unavailable"))?;
-                if !shared.configs.contains_key(&rtmp::VIDEO) {
-                    return Err(Fault("Missing AVC decoder configuration").into());
+            let transition = if reanchor {
+                let pending = state
+                    .pending
+                    .as_ref()
+                    .ok_or(Fault("Missing playback transition"))?;
+                let (revision, delay) = match *pending {
+                    Pending::Seek {
+                        revision,
+                        requested_delay,
+                        ..
+                    } => (Some(revision), requested_delay),
+                    Pending::Live { revision, .. } => (Some(revision), 0),
+                    Pending::Reconnect {
+                        requested_delay, ..
+                    } => (None, requested_delay),
+                    Pending::Initial => (None, 0),
+                };
+                state.anchor_source = packet.timestamp_ms;
+                state.anchor_output = state.next_anchor(
+                    &media
+                        .lock()
+                        .map_err(|_| Fault("Media state unavailable"))?
+                        .cadence,
+                );
+                state.anchor_wall = Instant::now();
+                let configs = {
+                    let shared = media.lock().map_err(|_| Fault("Media state unavailable"))?;
+                    if !shared.configs.contains_key(&rtmp::VIDEO) {
+                        return Err(Fault("Missing AVC decoder configuration").into());
+                    }
+                    [rtmp::DATA_AMF0, rtmp::DATA_AMF3, rtmp::AUDIO, rtmp::VIDEO]
+                        .into_iter()
+                        .filter_map(|kind| shared.configs.get(&kind).cloned())
+                        .collect::<Vec<_>>()
+                };
+                for mut context in configs {
+                    context.timestamp = state.anchor_output as u32;
+                    context.stream_id = upstream.stream_id;
+                    write(&mut upstream.writer, &context)
+                        .await
+                        .map_err(|_| PlaybackFailure::Upstream(Fault(UPSTREAM_TRANSPORT_FAILED)))?;
                 }
-                [rtmp::DATA_AMF0, rtmp::DATA_AMF3, rtmp::AUDIO, rtmp::VIDEO]
-                    .into_iter()
-                    .filter_map(|kind| shared.configs.get(&kind).cloned())
-                    .collect::<Vec<_>>()
+                Some((revision, delay))
+            } else {
+                None
             };
-            for mut context in configs {
-                context.timestamp = state.anchor_output as u32;
-                context.stream_id = upstream.stream_id;
-                write(&mut upstream.writer, &context)
-                    .await
-                    .map_err(|_| PlaybackFailure::Transport)?;
+            let delta = packet.timestamp_ms.saturating_sub(state.anchor_source);
+            let deadline = state.anchor_wall + Duration::from_millis(delta);
+            if !reanchor && deadline > Instant::now() {
+                break;
             }
-            revision
-        } else {
-            None
-        };
-        let delta = packet.timestamp_ms.saturating_sub(state.anchor_source);
-        let deadline = state.anchor_wall + Duration::from_millis(delta);
-        if !reanchor && deadline > Instant::now() {
-            continue;
-        }
-        let stored = service
-            .history
-            .lock()
-            .map_err(|_| Fault("History unavailable"))?
-            .read(packet.sequence)
-            .map_err(|_| Fault("Selected media expired; delay protection stopped"))?;
-        let timestamp = state
-            .anchor_output
-            .saturating_add(delta)
-            .max(*state.last_by_type.get(&packet.type_id).unwrap_or(&0));
-        let message = Message {
-            csid: packet.csid,
-            timestamp: timestamp as u32,
-            type_id: packet.type_id,
-            stream_id: upstream.stream_id,
-            payload: Bytes::copy_from_slice(&stored.payload),
-        };
-        write(&mut upstream.writer, &message)
-            .await
-            .map_err(|_| PlaybackFailure::Transport)?;
-        state.cursor = Some(packet.sequence);
-        state.last_output = state.last_output.max(timestamp);
-        state.last_by_type.insert(packet.type_id, timestamp);
-        if matches!(packet.type_id, rtmp::AUDIO | rtmp::VIDEO) && !packet.configuration {
-            state.last_output_source = Some(packet.timestamp_ms);
-        }
-        if let Ok(mut shared) = media.lock() {
-            shared.bytes_sent = shared
-                .bytes_sent
-                .saturating_add(message.payload.len() as u64);
-            shared.output_source = state.last_output_source;
-            shared.output_sequence = state.cursor;
-        }
-        if let Some(revision) = apply {
-            let applied = service
-                .controller
+            let stored = service
+                .history
                 .lock()
-                .map_err(|_| Fault("Controller unavailable"))?
-                .applied(&route.id, generation, revision, packet.timestamp_ms);
-            // A command accepted while the write was in flight may supersede
-            // this frame; never publish the obsolete revision as applied.
-            if applied.is_ok() {
-                state.unapplied_revision = None;
+                .map_err(|_| Fault("History unavailable"))?
+                .read(packet.sequence)
+                .map_err(|_| Fault("Selected media expired; delay protection stopped"))?;
+            let timestamp = state
+                .anchor_output
+                .saturating_add(delta)
+                .max(*state.last_by_type.get(&packet.type_id).unwrap_or(&0));
+            let message = Message {
+                csid: packet.csid,
+                timestamp: timestamp as u32,
+                type_id: packet.type_id,
+                stream_id: upstream.stream_id,
+                payload: Bytes::copy_from_slice(&stored.payload),
+            };
+            write(&mut upstream.writer, &message)
+                .await
+                .map_err(|_| PlaybackFailure::Upstream(Fault(UPSTREAM_TRANSPORT_FAILED)))?;
+            batch_full = index == PACKETS_PER_BATCH;
+            state.cursor = Some(packet.sequence);
+            state.last_output = state.last_output.max(timestamp);
+            state.last_by_type.insert(packet.type_id, timestamp);
+            if matches!(packet.type_id, rtmp::AUDIO | rtmp::VIDEO) && !packet.configuration {
+                state.last_output_source = Some(packet.timestamp_ms);
+            }
+            {
+                let mut shared = media.lock().map_err(|_| Fault("Media state unavailable"))?;
+                shared.bytes_sent = shared
+                    .bytes_sent
+                    .saturating_add(message.payload.len() as u64);
+                shared.output_source = state.last_output_source;
+                shared.output_sequence = state.cursor;
+            }
+            if let Some((revision, delay)) = transition {
+                state.pending = None;
+                state.requested_delay = delay;
+                state.unapplied_revision = revision;
+                let mut controller = service
+                    .controller
+                    .lock()
+                    .map_err(|_| Fault("Controller unavailable"))?;
+                if state.needs_anchor {
+                    controller
+                        .set_error(&route.id, generation, None, false)
+                        .map_err(|_| Fault("Route session was superseded"))?;
+                    state.needs_anchor = false;
+                }
+                // A command accepted while the write was in flight may supersede
+                // this frame; never publish the obsolete revision as applied.
+                if let Some(revision) = revision {
+                    if controller
+                        .applied(&route.id, generation, revision, packet.timestamp_ms)
+                        .is_ok()
+                    {
+                        state.unapplied_revision = None;
+                    }
+                }
+                drop(controller);
                 service.publish();
             }
         }
@@ -1379,7 +1544,7 @@ fn select_packet(
         .map_err(|_| Fault("History unavailable"))?;
     if let Some(pending) = &state.pending {
         let selected = match pending {
-            Pending::Initial => history.first_keyframe_after(id, generation, 0),
+            Pending::Initial => history.seek_keyframe(id, generation, latest),
             Pending::Seek { target, .. } => {
                 Some(history.seek_keyframe(id, generation, *target).ok_or(Fault(
                     "No retained keyframe can sustain the requested delay",
@@ -1413,7 +1578,7 @@ fn select_packet(
         }
         // Continue the current segment while waiting for a future live keyframe.
         // Initial/reconnect sessions have no valid output context yet.
-        if !matches!(pending, Pending::Live { .. }) {
+        if state.needs_anchor || !matches!(pending, Pending::Live { .. }) {
             return Ok((None, false));
         }
     }
@@ -1500,7 +1665,7 @@ mod tests {
             diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         };
         let original_cancel = CancellationToken::new();
-        let (commands, _) = mpsc::channel(1);
+        let (commands, _) = command_channel();
         let digest: [u8; 32] = Sha256::digest(b"original-publish-name").into();
         let registry = Arc::new(Mutex::new(HashMap::from([(
             "custom".into(),
@@ -1733,6 +1898,20 @@ mod tests {
                     continue;
                 }
                 let command = amf0::command(&message).unwrap();
+                if matches!(command.name.as_str(), "releaseStream" | "FCPublish") {
+                    write(
+                        &mut writer,
+                        &rtmp::command_message(
+                            "_error",
+                            command.transaction_id,
+                            0,
+                            vec![Value::Null],
+                        )
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                }
                 if command.name == "FCPublish" {
                     write(
                         &mut writer,
@@ -1799,5 +1978,375 @@ mod tests {
         .await
         .unwrap();
         server.await.unwrap();
+    }
+
+    fn fault_service(directory: &Path) -> Service {
+        let mut config = Config::initial();
+        let route = config
+            .routes
+            .iter_mut()
+            .find(|route| route.id == "custom")
+            .unwrap();
+        route.enabled = true;
+        route.upstream_url = "rtmp://127.0.0.1:1/test".into();
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        let (wake, _) = tokio::sync::watch::channel(0);
+        Service {
+            controller: Arc::new(Mutex::new(
+                open_delay_core::Controller::new(config).unwrap(),
+            )),
+            history: Arc::new(Mutex::new(
+                DiskHistory::new(directory.join("history.ring"), 8 * 1024 * 1024, 4096).unwrap(),
+            )),
+            token: Arc::new("local-test".into()),
+            config_path: Arc::new(directory.join("config.json")),
+            ui_dir: Arc::new(directory.into()),
+            events,
+            wake,
+            shutdown: CancellationToken::new(),
+            api_port: 1,
+            rtmp_port: 0,
+            overlay: Arc::new(Mutex::new(
+                crate::overlay::OverlayControl::load(directory.join("overlay.json")).unwrap(),
+            )),
+            diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        }
+    }
+
+    fn diagnostics(service: &Service, level: &str) -> Vec<String> {
+        service
+            .diagnostics
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.level == level)
+            .map(|entry| entry.message.clone())
+            .collect()
+    }
+
+    /// Append a decodable AVC session: configuration plus one keyframe per timestamp.
+    fn seed_keyframes(service: &Service, generation: u64, timestamps: &[u64]) {
+        let mut history = service.history.lock().unwrap();
+        history
+            .append(
+                "custom",
+                generation,
+                0,
+                rtmp::VIDEO,
+                6,
+                1,
+                &[0x17, 0, 0, 0, 0, 1],
+                false,
+                true,
+            )
+            .unwrap();
+        for timestamp in timestamps {
+            history
+                .append(
+                    "custom",
+                    generation,
+                    *timestamp,
+                    rtmp::VIDEO,
+                    6,
+                    1,
+                    &[0x17, 1, 0, 0, 0, 2],
+                    true,
+                    false,
+                )
+                .unwrap();
+        }
+    }
+
+    struct FlakyIngest {
+        inner: TcpListener,
+        failures: std::sync::atomic::AtomicUsize,
+    }
+    impl Ingest for FlakyIngest {
+        async fn accept_socket(&self) -> std::io::Result<TcpStream> {
+            use std::sync::atomic::Ordering;
+            if self
+                .failures
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(std::io::Error::other("injected accept failure"));
+            }
+            self.inner.accept_socket().await
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_accept_errors_do_not_stop_the_ingest() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = fault_service(directory.path());
+        let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = inner.local_addr().unwrap();
+        let server = tokio::spawn(serve_ingest(
+            FlakyIngest {
+                inner,
+                failures: 3.into(),
+            },
+            service.clone(),
+        ));
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        timeout(Duration::from_secs(3), rtmp::client_handshake(&mut socket))
+            .await
+            .expect("ingest must still answer after transient accept errors")
+            .expect("ingest handshake");
+        assert!(!server.is_finished());
+        assert!(diagnostics(&service, "warning")
+            .iter()
+            .any(|message| message.contains("accept")));
+        service.shutdown.cancel();
+        timeout(Duration::from_secs(15), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_full_command_queue_is_coalesced_without_cancelling_the_session() {
+        let (commands, mut receiver) = command_channel();
+        let cancel = CancellationToken::new();
+        let sessions: Sessions = Arc::new(Mutex::new(HashMap::from([(
+            "custom".into(),
+            SessionHandle {
+                generation: 3,
+                commands,
+                cancel: cancel.clone(),
+                publish_digest: [0; 32],
+            },
+        )])));
+        let actions = (1..=100)
+            .map(|revision| TimelineAction {
+                route_id: "custom".into(),
+                generation: 3,
+                revision,
+                kind: TimelineActionKind::Seek {
+                    target_source_ms: revision * 10,
+                    requested_delay_ms: 1000,
+                },
+            })
+            .collect();
+        dispatch_actions(&sessions, actions).unwrap();
+        assert!(
+            !cancel.is_cancelled(),
+            "a command burst must not disconnect OBS"
+        );
+        let latest = next_command(&mut receiver).expect("latest action delivered");
+        assert_eq!(latest.revision, 100);
+        assert!(next_command(&mut receiver).is_none());
+    }
+
+    #[test]
+    fn initial_output_starts_at_the_most_recent_keyframe() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = fault_service(directory.path());
+        seed_keyframes(&service, 1, &[0, 1000, 2000, 3000]);
+        let (selected, reanchor) =
+            select_packet(&service, "custom", 1, &Playback::new(), 3000).unwrap();
+        assert!(reanchor);
+        assert_eq!(selected.unwrap().timestamp_ms, 3000);
+    }
+
+    #[test]
+    fn reconnect_before_first_output_restores_a_fresh_transition() {
+        let mut state = Playback::new();
+        state.pending = None;
+        state.resume_after_connect(9000);
+        assert!(matches!(state.pending, Some(Pending::Initial)));
+        state.pending = Some(Pending::Seek {
+            target: 1000,
+            revision: 4,
+            requested_delay: 5000,
+        });
+        state.resume_after_connect(30_000);
+        assert!(matches!(
+            state.pending,
+            Some(Pending::Seek {
+                target: 25_000,
+                revision: 4,
+                requested_delay: 5000
+            })
+        ));
+    }
+
+    struct BrokenWire;
+    impl AsyncRead for BrokenWire {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+    impl AsyncWrite for BrokenWire {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_failure_while_reanchoring_keeps_the_pending_transition() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = fault_service(directory.path());
+        seed_keyframes(&service, 1, &[0, 1000]);
+        let media = Arc::new(Mutex::new(SessionMedia {
+            configs: HashMap::from([(
+                rtmp::VIDEO,
+                Message {
+                    csid: 6,
+                    timestamp: 0,
+                    type_id: rtmp::VIDEO,
+                    stream_id: 1,
+                    payload: vec![0x17, 0, 0, 0, 0, 1].into(),
+                },
+            )]),
+            latest_source: 1000,
+            received_media: true,
+            ..SessionMedia::default()
+        }));
+        let wire: Wire = Box::new(BrokenWire);
+        let (read, write_half) = tokio::io::split(wire);
+        let mut upstream = Upstream {
+            reader: ChunkReader::new(read),
+            writer: ChunkWriter::new(write_half),
+            stream_id: 1,
+            ack: rtmp::AckTracker::new(ACK_WINDOW),
+        };
+        let (_commands, mut receiver) = command_channel();
+        let mut state = Playback::new();
+        let route = service
+            .controller
+            .lock()
+            .unwrap()
+            .config()
+            .routes
+            .iter()
+            .find(|route| route.id == "custom")
+            .unwrap()
+            .clone();
+        let result = timeout(
+            Duration::from_secs(2),
+            play_connected(
+                &service,
+                &route,
+                1,
+                &media,
+                &Arc::new(Notify::new()),
+                &mut receiver,
+                &CancellationToken::new(),
+                &mut upstream,
+                &mut state,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(PlaybackFailure::Upstream(Fault(UPSTREAM_TRANSPORT_FAILED)))
+        ));
+        assert!(state.cursor.is_none());
+        assert!(
+            state.pending.is_some(),
+            "a failed first write must keep the transition for the reconnect"
+        );
+    }
+
+    #[test]
+    fn upstream_rejections_are_distinct_from_transport_failures() {
+        let rejected = upstream_status_fault("error", "NetStream.Publish.BadName").unwrap();
+        assert_eq!(rejected.0, UPSTREAM_REJECTED);
+        assert_ne!(rejected.0, UPSTREAM_TRANSPORT_FAILED);
+        assert!(upstream_status_fault("status", "NetStream.Publish.Start").is_none());
+    }
+
+    #[test]
+    fn source_clock_clamps_pre_zero_timestamps_at_epoch_zero() {
+        let mut clock = SourceClock::default();
+        assert_eq!(clock.unwrap(5).unwrap(), 5);
+        // A slightly negative encoder timestamp is not a pre-wrap packet.
+        assert_eq!(clock.unwrap(0xffff_fff0).unwrap(), 0);
+        assert_eq!(clock.unwrap(40).unwrap(), 40);
+    }
+
+    #[test]
+    fn ipv6_upstream_host_is_resolved_without_brackets() {
+        let url = url::Url::parse("rtmp://[::1]:1935/live").unwrap();
+        assert_eq!(upstream_host(&url).unwrap(), "::1");
+        let url = url::Url::parse("rtmps://live.example.com/app").unwrap();
+        assert_eq!(upstream_host(&url).unwrap(), "live.example.com");
+    }
+
+    #[tokio::test]
+    async fn ipv6_upstream_connects_to_a_bracketed_url() {
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            eprintln!("IPv6 loopback unavailable; skipped");
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let accepted = tokio::spawn(async move { listener.accept().await.map(|_| ()) });
+        let route = Route {
+            id: "test".into(),
+            name: "Test".into(),
+            platform: "custom".into(),
+            local_app: "test".into(),
+            upstream_url: format!("rtmp://[::1]:{port}/live"),
+            enabled: true,
+            include_in_group: true,
+        };
+        let _ = timeout(Duration::from_secs(3), connect_upstream(&route, "k")).await;
+        timeout(Duration::from_secs(1), accepted)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn output_task_panic_is_recorded() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = fault_service(directory.path());
+        let output = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            panic!("injected playback panic");
+        });
+        stop_output(&service, "custom", output).await;
+        assert!(diagnostics(&service, "error")
+            .iter()
+            .any(|message| message.contains("custom") && message.contains("panic")));
+    }
+
+    #[test]
+    fn unavailable_controller_is_reported_instead_of_skipped() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = fault_service(directory.path());
+        let controller = service.controller.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = controller.lock().unwrap();
+            panic!("poison controller for test");
+        })
+        .join();
+        recovering(&service, "custom", 1, UPSTREAM_TRANSPORT_FAILED);
+        assert!(diagnostics(&service, "error")
+            .iter()
+            .any(|message| message.contains("custom") && message.contains("controller")));
     }
 }

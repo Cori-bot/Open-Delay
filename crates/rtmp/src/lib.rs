@@ -1,9 +1,14 @@
 //! Independent RTMP framing. No target application code is included.
+mod ack;
 pub mod amf0;
 mod chunk;
 mod handshake;
 
-pub use chunk::{encode_message, ChunkDecoder, ChunkReader, ChunkWriter, Message};
+pub use ack::AckTracker;
+pub use chunk::{
+    encode_message, ChunkDecoder, ChunkReader, ChunkWriter, Message, DEFAULT_MAX_PARTIAL_BYTES,
+    LAN_MAX_PARTIAL_BYTES,
+};
 pub use handshake::{client_handshake, server_handshake};
 
 #[derive(Debug, thiserror::Error)]
