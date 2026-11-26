@@ -4,7 +4,7 @@ type Request = Omit<Command, 'id'>;
 export type Outcome = { kind: 'done'; result: CommandResult } | { kind: 'skipped' };
 
 export function isLiveCommand(command: Request) {
-  return command.action === 'go_live' || ((command.action === 'set_delay' || command.action === 'prepare_delay') && command.delay_ms === 0);
+  return command.action === 'go_live' || command.action === 'panic' || ((command.action === 'set_delay' || command.action === 'prepare_delay') && command.delay_ms === 0);
 }
 const delaysOutput = (command: Request) => ['set_delay', 'prepare_delay', 'toggle_delay'].includes(command.action) && command.delay_ms !== 0;
 const settle = (promise: Promise<unknown>) => promise.then(() => undefined, () => undefined);

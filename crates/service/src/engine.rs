@@ -2179,6 +2179,16 @@ enum Pending {
         after: u64,
         revision: u64,
         started: Instant,
+        /// K6 panic: nothing of the current (delayed) segment is sent while
+        /// the live keyframe is awaited.
+        freeze: bool,
+    },
+    /// K6 dump: resume on the first keyframe at or after `target` (source
+    /// ms); the output is frozen until it exists.
+    Dump {
+        target: u64,
+        revision: u64,
+        started: Instant,
     },
     Reconnect {
         requested_delay: u64,
@@ -2242,9 +2252,22 @@ impl Playback {
                     requested_delay: requested_delay_ms,
                 });
             }
-            TimelineActionKind::Live => {
+            TimelineActionKind::Live | TimelineActionKind::Panic => {
                 self.pending = Some(Pending::Live {
                     after: latest,
+                    revision: action.revision,
+                    started: Instant::now(),
+                    freeze: matches!(action.kind, TimelineActionKind::Panic),
+                });
+            }
+            TimelineActionKind::Dump { skip_ms, delay_ms } => {
+                // The cut starts at the output position: the source time of
+                // the last coded packet sent.
+                let position = self
+                    .last_output_source
+                    .unwrap_or_else(|| latest.saturating_sub(delay_ms));
+                self.pending = Some(Pending::Dump {
+                    target: position.saturating_add(skip_ms),
                     revision: action.revision,
                     started: Instant::now(),
                 });
@@ -2328,7 +2351,11 @@ impl Playback {
         generation: u64,
     ) -> EngineResult<bool> {
         let revision = match self.pending {
-            Some(Pending::Seek { revision, .. } | Pending::Live { revision, .. }) => revision,
+            Some(
+                Pending::Seek { revision, .. }
+                | Pending::Live { revision, .. }
+                | Pending::Dump { revision, .. },
+            ) => revision,
             _ => return Ok(false),
         };
         if service
@@ -2470,8 +2497,18 @@ impl Playback {
                 revision,
                 requested_delay,
             },
-            Some(Pending::Live { revision, .. }) => Pending::Live {
+            Some(Pending::Live {
+                revision, freeze, ..
+            }) => Pending::Live {
                 after: latest,
+                revision,
+                started: Instant::now(),
+                freeze,
+            },
+            Some(Pending::Dump {
+                target, revision, ..
+            }) => Pending::Dump {
+                target,
                 revision,
                 started: Instant::now(),
             },
@@ -2486,6 +2523,7 @@ impl Playback {
                     after: latest,
                     revision,
                     started: Instant::now(),
+                    freeze: false,
                 },
                 None => Pending::Reconnect {
                     requested_delay: self.requested_delay,
@@ -2596,6 +2634,9 @@ async fn play_connected(
                         ..
                     } => (Some(revision), requested_delay),
                     Pending::Live { revision, .. } => (Some(revision), 0),
+                    Pending::Dump { revision, .. } => {
+                        (Some(revision), latest.saturating_sub(packet.timestamp_ms))
+                    }
                     Pending::Reconnect {
                         requested_delay, ..
                     } => (None, requested_delay),
@@ -2828,6 +2869,23 @@ fn output_timestamp(
     }
 }
 
+/// K6: delay left after a dump at least (its keyframe is awaited, frozen).
+const DUMP_MIN_REMAINING_MS: u64 = 1000;
+
+/// K6: how long a panic or dump may freeze the output waiting for a
+/// keyframe: twice the measured keyframe interval, between 2 and 10 s
+/// (10 s when no interval is known yet).
+fn freeze_bound(history: &DiskHistory, id: &str, generation: u64, latest: u64) -> Duration {
+    let interval = history
+        .seek_keyframe(id, generation, latest)
+        .and_then(|last| {
+            let before = last.timestamp_ms.checked_sub(1)?;
+            let previous = history.seek_keyframe(id, generation, before)?;
+            Some(last.timestamp_ms - previous.timestamp_ms)
+        });
+    Duration::from_millis(interval.map_or(10_000, |i| i.saturating_mul(2).clamp(2_000, 10_000)))
+}
+
 fn select_packet(
     service: &Service,
     id: &str,
@@ -2851,10 +2909,51 @@ fn select_packet(
                     "No retained keyframe can sustain the requested delay",
                 ))?)
             }
-            Pending::Live { after, started, .. } => {
+            Pending::Live {
+                after,
+                started,
+                freeze: false,
+                ..
+            } => {
                 let keyframe = history.first_keyframe_after(id, generation, *after);
                 if keyframe.is_none() && started.elapsed() > Duration::from_secs(15) {
                     return Err(Fault("No fresh keyframe for live return within 15 seconds"));
+                }
+                keyframe
+            }
+            Pending::Live {
+                after,
+                started,
+                freeze: true,
+                ..
+            } => {
+                let keyframe = history.first_keyframe_after(id, generation, *after);
+                let bound = freeze_bound(&history, id, generation, latest);
+                if keyframe.is_none() && started.elapsed() > bound {
+                    return Err(Fault::owned(format!(
+                        "Panic: no live keyframe within {} s; output stopped",
+                        bound.as_secs()
+                    )));
+                }
+                keyframe
+            }
+            Pending::Dump {
+                target, started, ..
+            } => {
+                // A keyframe before the target would resend cut content: the
+                // cut is rounded up to the next keyframe, which must leave at
+                // least `DUMP_MIN_REMAINING_MS` of delay (never a silent live
+                // return). Until then the output is frozen.
+                let keyframe = history
+                    .first_keyframe_after(id, generation, *target)
+                    .filter(|k| k.timestamp_ms.saturating_add(DUMP_MIN_REMAINING_MS) <= latest);
+                let bound = freeze_bound(&history, id, generation, latest)
+                    + Duration::from_millis(DUMP_MIN_REMAINING_MS);
+                if keyframe.is_none() && started.elapsed() > bound {
+                    return Err(Fault::owned(format!(
+                        "Dump: no keyframe to resume the delayed output within {} s; output stopped",
+                        bound.as_secs()
+                    )));
                 }
                 keyframe
             }
@@ -2877,9 +2976,10 @@ fn select_packet(
         if selected.is_some() {
             return Ok((selected, true));
         }
-        // Continue the current segment while waiting for a future live keyframe.
+        // Continue the current segment while waiting for a future live keyframe
+        // (never after a panic or a dump: that is the frozen content).
         // Initial/reconnect sessions have no valid output context yet.
-        if state.needs_anchor || !matches!(pending, Pending::Live { .. }) {
+        if state.needs_anchor || !matches!(pending, Pending::Live { freeze: false, .. }) {
             return Ok((None, false));
         }
     }

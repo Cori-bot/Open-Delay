@@ -17,7 +17,7 @@ try {
     preferences.onboarding_complete = true;
     status.is_connected = true;
     status.routes = [runtime];
-    const page=await browser.newPage({viewport:{width,height:820},reducedMotion:'reduce'}); const errors=[]; const commands=[];
+    const page=await browser.newPage({viewport:{width,height:820},reducedMotion:'reduce'}); const errors=[]; const commands=[]; const bodies=[];
     let overlayConfig = null;
     let releaseDelay;
     let holdDelay = false;
@@ -50,8 +50,8 @@ try {
         } else data={...preferences,language:lang};
       }
       else if(url.pathname.endsWith('/commands')) {
-        const { action }=routeRequest.request().postDataJSON();
-        commands.push(action);
+        const body=routeRequest.request().postDataJSON(); const { action }=body;
+        commands.push(action); bodies.push(body);
         if(action==='set_delay' && holdDelay) await new Promise(resolve=>{ releaseDelay=resolve; });
         data={success:action!=='set_delay',status:{...status,sequence:2,version:undefined,preferences:{...preferences,language:lang}},results:[]};
       }
@@ -150,6 +150,49 @@ try {
         await page.getByRole('option', {name:'Français',exact:true}).waitFor();
         await page.keyboard.press('Escape');
         await page.setViewportSize({width,height:820});
+      }
+      if(width===1440 && current==='dashboard') {
+        // K6: "Cut" and "Panic" need a second click (armed 4 s), are disabled when not applicable, and follow their shortcuts.
+        const fr = lang === 'fr';
+        const before = commands.length;
+        const cut = page.locator('.cut-button'); const panic = page.locator('.panic-button');
+        assert.match(await cut.innerText(), fr ? /Couper 5 s/ : /Cut 5 s/);
+        await cut.click();
+        assert.match(await cut.innerText(), fr ? /Confirmer : couper 5 s/ : /Confirm: cut 5 s/);
+        assert.equal(commands.length, before, 'a single click never cuts');
+        await cut.click();
+        for (let i = 0; i < 40 && commands.length === before; i++) await page.waitForTimeout(50);
+        assert.deepEqual(bodies.at(-1), {...bodies.at(-1), action:'dump', seconds:5});
+        await page.locator('.cut-length button', {hasText:'30'}).click();
+        assert.equal(await cut.isDisabled(), true, '30 s cut on a 30 s delay is disabled');
+        assert.match(await page.locator('.cut-status').innerText(), fr ? /Panique/ : /Panic/);
+        await page.locator('.cut-length button', {hasText:'10'}).click();
+        assert.equal(await cut.isDisabled(), false);
+        await panic.click();
+        assert.match(await panic.innerText(), fr ? /Confirmer : direct immédiat/ : /Confirm: live now/);
+        await page.keyboard.press('Escape');
+        assert.match(await panic.innerText(), fr ? /^Panique$/ : /^Panic$/);
+        const count = commands.length;
+        await panic.click(); await panic.click();
+        for (let i = 0; i < 40 && commands.length === count; i++) await page.waitForTimeout(50);
+        assert.equal(commands.at(-1), 'panic');
+        const saved = preferences.hotkeys;
+        preferences.hotkeys = {...saved, dump:'Ctrl+Shift+X', panic:'F9', dump_seconds:10};
+        try {
+          await page.reload({waitUntil:'domcontentloaded'}); await page.locator('.cut-button').waitFor();
+          await page.locator('.cut-button', {hasText: fr ? 'Couper 10 s' : 'Cut 10 s'}).waitFor({timeout:4000});
+          const keyed = commands.length;
+          await page.keyboard.press('F9');
+          for (let i = 0; i < 40 && commands.length === keyed; i++) await page.waitForTimeout(50);
+          assert.equal(commands.at(-1), 'panic', 'panic shortcut');
+          await page.keyboard.press('Control+Shift+X');
+          for (let i = 0; i < 40 && commands.length === keyed + 1; i++) await page.waitForTimeout(50);
+          assert.deepEqual([bodies.at(-1).action, bodies.at(-1).seconds], ['dump', 10], 'dump shortcut');
+        } finally { preferences.hotkeys = saved; }
+      }
+      if(width===1440 && current==='settings') {
+        await page.getByText(lang === 'fr' ? 'Panique (direct immédiat)' : 'Panic (live now)', {exact:true}).waitFor();
+        await page.getByText(lang === 'fr' ? 'Couper le différé' : 'Cut the delayed output', {exact:true}).waitFor();
       }
       if(lang==='fr' && width===1100 && current==='dashboard') {
         holdDelay = true;

@@ -21,7 +21,19 @@ Le port est attribué par l'OS, puis mémorisé. Lire `runtime.json` ou le `serv
 | GET | `/api/v1/diagnostics` | Version, statut, capacités et journaux bornés expurgés |
 | POST | `/api/v1/shutdown` | Arrêt propre authentifié du moteur headless |
 
-Commande : `id` unique (1–128 caractères), `action`, `route_ids` facultatif ; `delay_ms` pour les délais et `mode` pour le mode. Actions : `set_delay`, `prepare_delay`, `go_live`, `toggle_delay`, `set_mode`, `toggle_overlay`. Délai entier 0–600000 ms ; zéro revient toujours au direct. Mode `instant` ou `overlay`.
+Commande : `id` unique (1–128 caractères), `action`, `route_ids` facultatif ; `delay_ms` pour les délais et `mode` pour le mode. Actions : `set_delay`, `prepare_delay`, `go_live`, `toggle_delay`, `set_mode`, `toggle_overlay`, `dump` (`seconds`), `panic`. Délai entier 0–600000 ms ; zéro revient toujours au direct. Mode `instant` ou `overlay`.
+
+### `dump` et `panic` (K6, `capabilities.dump` / `capabilities.panic`)
+
+`{"id","action":"dump","seconds":N,"route_ids"?}` coupe les N prochaines secondes du différé : ce contenu (source de la position de sortie courante à position + N) n'est **jamais** émis. N entier 1–600 (`reason:"invalid_dump"` sinon). Par route :
+
+- **Arrondi au GOP** : la sortie reprend sur la première keyframe de la piste vidéo de référence à **position + N ou après** (jamais avant : une keyframe antérieure réémettrait du contenu coupé). La coupe réelle N' vaut donc N arrondi au GOP supérieur (au plus un intervalle de keyframes de plus). Il reste toujours au moins 1 s de délai : si la keyframe n'existe pas encore ou est à moins de 1 s du direct, la sortie est **gelée** (rien n'est émis) jusqu'à ce qu'elle le soit. Reprise avec les configurations de toutes les pistes, décalage commun, DTS strictement croissant par piste, chaque autre piste vidéo reprenant à sa propre keyframe (mêmes garanties qu'un seek).
+- **Après** : le délai effectif devient délai − N'. Mode `instant` : ce délai réduit devient le délai choisi (`desired_delay_ms`), état `instant_delayed` ; il n'est pas reconstruit (une reconstruction instantanée rediffuserait justement la partie coupée) — renvoyer `set_delay` pour remonter. Mode `overlay` : la cible d'origine est reconstruite derrière l'overlay (état `building_delay`, la sortie reste protégée à délai − N' pendant l'attente, puis seek : l'intervalle rejoué est du contenu overlay). Jamais de retour au direct.
+- **Refus** (`results[].reason`) : `stream_disconnected`, `recovering`, `buffer_degraded`, `transition_in_progress` (une bascule est en vol), `no_active_delay` (délai effectif nul), `dump_exceeds_delay` (N ≥ délai effectif : utiliser `panic` pour revenir au direct).
+
+`{"id","action":"panic","route_ids"?}` : retour immédiat au direct **sans émettre aucun paquet différé** pendant l'attente de la keyframe live (contrairement à `go_live`, qui continue le segment différé jusqu'à cette keyframe). La sortie est gelée, puis reprend sur la première keyframe live (source ≥ dernière reçue au moment de la commande) précédée des configurations de toutes les pistes, timestamps monotones. Le gel est borné à 2 × l'intervalle de keyframes mesuré, entre 2 et 10 s (10 s si inconnu) ; au-delà la route s'arrête avec l'erreur explicite « Panic: no live keyframe within N s; output stopped » (même borne + 1 s pour un `dump`). Efface l'intention de reprise K1, y compris pour une route déconnectée. Sur une sortie déjà en direct, équivaut à `go_live`. Comme toute commande, un retry au même `id` ne rejoue rien.
+
+Préférences : `hotkeys.dump`, `hotkeys.panic` (raccourcis globaux du bureau, facultatifs) et `hotkeys.dump_seconds` (1–600, défaut 5 : durée coupée par le raccourci et proposée par le bouton « Couper »).
 
 Sans sélection explicite, les commandes média ciblent les routes connectées incluses dans le groupe. Chaque résultat de route est vérifiable séparément ; HTTP 200 n'implique pas `success:true`. Un retry avec le même identifiant/contenu ne rejoue pas l'action ; un identifiant réutilisé pour une autre action est refusé. Le cache des 1024 dernières commandes est borné et propre au lancement : ne pas rejouer automatiquement une commande ambiguë après redémarrage.
 
@@ -45,7 +57,7 @@ Les préférences de ports peuvent différer des ports effectivement liés tant 
 
 ### Codecs acceptés (`diagnostics.capabilities`)
 
-`capabilities` vaut `{h264_aac:true, enhanced_rtmp:true, enhanced_video:["avc1","hvc1","av01","vp09"], enhanced_audio:["mp4a","Opus","fLaC","ac-3","ec-3",".mp3"], multitrack:true, aggregate:true, updates:"desktop_only"}`. Le média est relayé tel quel, octet pour octet, sans transcodage :
+`capabilities` vaut `{h264_aac:true, enhanced_rtmp:true, enhanced_video:["avc1","hvc1","av01","vp09"], enhanced_audio:["mp4a","Opus","fLaC","ac-3","ec-3",".mp3"], multitrack:true, aggregate:true, dump:true, panic:true, updates:"desktop_only"}`. Le média est relayé tel quel, octet pour octet, sans transcodage :
 
 - vidéo H.264 FLV classique et Enhanced RTMP v1/v2 (Veovera) : `avc1` (H.264), `hvc1` (HEVC), `av01` (AV1), `vp09` (VP9) ; ModEx (dont `TimestampOffsetNano`) analysé et relayé intact ; `Metadata` (colorInfo HDR) conservé et renvoyé à chaque reprise ; `SequenceEnd` et trames de commande relayés dans l'ordre ;
 - audio : AAC FLV classique et Enhanced RTMP v2 (ExHeader, SoundFormat 9) `mp4a` (AAC), `Opus`, `fLaC`, `ac-3`, `ec-3`, `.mp3` : `SequenceStart`, `CodedFrames`, `SequenceEnd`, `MultichannelConfig`, ModEx ;

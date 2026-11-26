@@ -101,6 +101,12 @@ pub struct Hotkeys {
     pub toggle_overlay: Option<String>,
     pub custom_delay: Option<String>,
     pub custom_delay_ms: u64,
+    /// K6: shortcut sending `dump` of `dump_seconds`.
+    pub dump: Option<String>,
+    /// K6: shortcut sending `panic`.
+    pub panic: Option<String>,
+    /// K6: seconds cut by the dump shortcut and the dashboard button (1–600).
+    pub dump_seconds: u64,
 }
 impl Default for Hotkeys {
     fn default() -> Self {
@@ -110,6 +116,9 @@ impl Default for Hotkeys {
             toggle_overlay: None,
             custom_delay: None,
             custom_delay_ms: 60_000,
+            dump: None,
+            panic: None,
+            dump_seconds: 5,
         }
     }
 }
@@ -202,6 +211,8 @@ impl Config {
             || p.buffer_ms > MAX_DELAY_MS
             || p.hotkeys.custom_delay_ms < 1_000
             || p.hotkeys.custom_delay_ms > MAX_DELAY_MS
+            || p.hotkeys.dump_seconds == 0
+            || p.hotkeys.dump_seconds > MAX_DELAY_MS / 1000
             || p.disk_bytes < 1024 * 1024
             || p.disk_bytes > 32 * 1024 * 1024 * 1024
             || p.cache_bytes > 256 * 1024 * 1024
@@ -216,6 +227,8 @@ impl Config {
             &p.hotkeys.go_live,
             &p.hotkeys.toggle_overlay,
             &p.hotkeys.custom_delay,
+            &p.hotkeys.dump,
+            &p.hotkeys.panic,
         ]
         .into_iter()
         .flatten()

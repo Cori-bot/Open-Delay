@@ -28,6 +28,14 @@ pub enum Action {
         delay_ms: u64,
     },
     ToggleOverlay,
+    /// K6: skip `seconds` forward in the delayed output; that content is
+    /// never sent. Refused when it would reach the live edge.
+    Dump {
+        seconds: u64,
+    },
+    /// K6: immediate live return that sends no delayed packet while it
+    /// waits for the live keyframe (the output freezes instead).
+    Panic,
 }
 fn default_delay() -> u64 {
     15_000
@@ -170,6 +178,16 @@ pub enum TimelineActionKind {
         requested_delay_ms: u64,
     },
     Live,
+    /// K6 `panic`: like `Live`, but no delayed packet is sent while the live
+    /// keyframe is awaited.
+    Panic,
+    /// K6 `dump`: resume on the first keyframe at or after the current
+    /// output position + `skip_ms`; nothing in between is sent. `delay_ms`
+    /// is the effective delay when the dump was accepted.
+    Dump {
+        skip_ms: u64,
+        delay_ms: u64,
+    },
     Stop,
 }
 
@@ -195,6 +213,8 @@ struct Runtime {
     stored_entries: u64,
     resume: Option<ResumeIntent>,
     warnings: Vec<RouteWarning>,
+    /// K6: delay selected before a dump in flight; applied by `applied`.
+    dump_target: Option<u64>,
 }
 #[derive(Debug, Clone)]
 struct Pending {
@@ -623,6 +643,7 @@ impl Controller {
         revision: u64,
         actual_source_ms: u64,
     ) -> Result<(), CoreError> {
+        let mode = self.config.preferences.mode;
         let s = self.session(id, generation)?;
         if s.revision != revision || (s.resume.is_some() && !s.seeking) {
             return Err(CoreError::StaleSession);
@@ -634,6 +655,23 @@ impl Controller {
         }
         s.seeking = false;
         s.pending = None;
+        if let Some(target) = s.dump_target.take() {
+            // K6: after a dump the output stays delayed by what remains. In
+            // overlay mode the selected delay is rebuilt behind the overlay
+            // (the replayed interval is overlay content, never the cut);
+            // instant mode would replay the cut itself, so the reduced delay
+            // becomes the selected one.
+            if mode == Mode::Overlay && target > s.effective {
+                s.desired = target;
+                s.pending = Some(Pending {
+                    delay: target,
+                    started_source: Some(s.progress.latest_source_ms),
+                    overlay_wait: true,
+                });
+            } else {
+                s.desired = s.effective;
+            }
+        }
         // The latest requested timeline is now in effect: any earlier
         // capacity degradation no longer describes the output.
         s.degraded = false;
@@ -707,6 +745,9 @@ impl Controller {
             self.sequence += 1;
             return self.ok(vec![]);
         }
+        if let Action::Dump { seconds } = command.action {
+            return self.dump(command.route_ids.as_ref(), seconds);
+        }
         if let Action::SetMode { mode } = command.action {
             if self.config.preferences.mode == mode {
                 return self.ok(vec![]);
@@ -724,7 +765,8 @@ impl Controller {
             self.sequence += 1;
             return self.ok(vec![]);
         }
-        let return_live = delay == Some(0) || matches!(command.action, Action::GoLive);
+        let panic = matches!(command.action, Action::Panic);
+        let return_live = delay == Some(0) || panic || matches!(command.action, Action::GoLive);
         let ids = command.route_ids.clone().unwrap_or_else(|| {
             self.config
                 .routes
@@ -765,7 +807,7 @@ impl Controller {
                 continue;
             }
             let target = match command.action {
-                Action::GoLive => 0,
+                Action::GoLive | Action::Panic => 0,
                 Action::ToggleDelay { delay_ms } => {
                     if s.desired > 0 || s.effective > 0 {
                         0
@@ -776,7 +818,7 @@ impl Controller {
                 _ => delay.unwrap_or(0),
             };
             if target == 0 {
-                self.live(&id);
+                self.live_with(&id, panic);
                 results.push(RouteResult {
                     route_id: id,
                     success: true,
@@ -812,6 +854,7 @@ impl Controller {
             s.revision += 1;
             s.desired = target;
             s.seeking = false;
+            s.dump_target = None;
             if let Some(intent) = s.resume.as_mut() {
                 *intent = ResumeIntent {
                     target_ms: target,
@@ -967,11 +1010,22 @@ impl Controller {
         Ok(())
     }
     fn live(&mut self, id: &str) {
+        self.live_with(id, false);
+    }
+    /// Live return; `freeze` (K6 panic) sends no delayed packet meanwhile
+    /// when the output is, or may still be, delayed.
+    fn live_with(&mut self, id: &str, freeze: bool) {
         if let Some(s) = self.runtime.get_mut(id) {
             s.resume = None;
+            s.dump_target = None;
             if !s.connected {
                 return;
             }
+            let kind = if freeze && (s.effective > 0 || s.seeking) {
+                TimelineActionKind::Panic
+            } else {
+                TimelineActionKind::Live
+            };
             s.revision += 1;
             s.desired = 0;
             s.pending = None;
@@ -984,9 +1038,80 @@ impl Controller {
                 route_id: id.into(),
                 generation: s.generation,
                 revision: s.revision,
-                kind: TimelineActionKind::Live,
+                kind,
             });
         }
+    }
+    /// K6 `dump`: per selected route, skip `seconds` of the delayed output.
+    fn dump(&mut self, route_ids: Option<&Vec<String>>, seconds: u64) -> CommandResult {
+        if seconds == 0 || seconds > MAX_DELAY_MS / 1000 {
+            return self.refusal("invalid_dump", "Dump must be between 1 and 600 seconds");
+        }
+        let skip = seconds * 1000;
+        let ids = route_ids.cloned().unwrap_or_else(|| {
+            self.config
+                .routes
+                .iter()
+                .filter(|r| r.include_in_group && self.runtime[&r.id].connected)
+                .map(|r| r.id.clone())
+                .collect()
+        });
+        if ids.is_empty() {
+            return self.refusal("stream_disconnected", "No connected routes selected");
+        }
+        if ids.len() > 32 {
+            return self.refusal("invalid_routes", "Too many route selectors");
+        }
+        let mut results = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let reason = match self.runtime.get(&id) {
+                None => Some("unknown_route"),
+                Some(s) if !s.connected => Some("stream_disconnected"),
+                Some(s) if s.recovering => Some("recovering"),
+                Some(s) if s.degraded => Some("buffer_degraded"),
+                Some(s) if s.seeking => Some("transition_in_progress"),
+                Some(s) if s.effective == 0 => Some("no_active_delay"),
+                // Reaching the live edge is what `panic` is for: a dump
+                // never returns to live silently.
+                Some(s) if skip >= s.effective => Some("dump_exceeds_delay"),
+                Some(_) => None,
+            };
+            if let Some(reason) = reason {
+                results.push(RouteResult {
+                    route_id: id,
+                    success: false,
+                    reason: Some(reason.into()),
+                });
+                continue;
+            }
+            let s = self.runtime.get_mut(&id).expect("route checked");
+            s.revision += 1;
+            s.dump_target = Some(s.desired.max(s.effective));
+            s.pending = None;
+            s.seeking = true;
+            let action = TimelineAction {
+                route_id: id.clone(),
+                generation: s.generation,
+                revision: s.revision,
+                kind: TimelineActionKind::Dump {
+                    skip_ms: skip,
+                    delay_ms: s.effective,
+                },
+            };
+            self.actions.retain(|a| a.route_id != id);
+            self.actions.push(action);
+            results.push(RouteResult {
+                route_id: id,
+                success: true,
+                reason: None,
+            });
+        }
+        self.sequence += 1;
+        self.ok(results)
     }
     fn available(s: &Runtime) -> u64 {
         if s.has_media {

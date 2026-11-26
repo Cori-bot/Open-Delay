@@ -26,9 +26,12 @@ parser.add_argument('--audio', choices=['aac', 'opus'], default='aac',
     help='Fixture audio codec; opus is published as Enhanced RTMP audio (ExHeader Opus)')
 parser.add_argument('--tracks', type=int, choices=[1, 2], default=1,
     help='Video and audio tracks; 2 publishes E-RTMP multitrack (track 1: other rendition/bitrate)')
+parser.add_argument('--k6', action='store_true',
+    help='Instant mode: delay 5 s, dump 2 s, then panic; checks that no payload of the cut is captured')
 args = parser.parse_args()
+assert not (args.k6 and args.mode != 'instant'), '--k6 runs in instant mode'
 root = Path(__file__).resolve().parents[1]
-run = root / '.local/media-tests' / (args.mode + ('' if args.codec == 'h264' else '-' + args.codec) + (f'-bf{args.bframes}' if args.bframes else '') + ('' if args.audio == 'aac' else '-' + args.audio) + (f'-tracks{args.tracks}' if args.tracks > 1 else '') + '-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
+run = root / '.local/media-tests' / (args.mode + ('' if args.codec == 'h264' else '-' + args.codec) + (f'-bf{args.bframes}' if args.bframes else '') + ('' if args.audio == 'aac' else '-' + args.audio) + (f'-tracks{args.tracks}' if args.tracks > 1 else '') + ('-k6' if args.k6 else '') + '-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
 run.mkdir(parents=True)
 ffmpeg = str(args.ffmpeg.resolve())
 ffprobe = str(args.ffmpeg.resolve().with_name('ffprobe.exe' if os.name == 'nt' else 'ffprobe'))
@@ -150,6 +153,18 @@ def analyze(reference, capture):
     assert any(j['source_delta'] > 2 for j in jumps), 'No live-return observed'
     assert offsets and max(offsets) < .08, 'A/V source timeline alignment exceeds 80ms'
     assert cut_offsets and max(cut_offsets)<.08, 'A/V cut boundaries differ by more than 80ms'
+    if args.k6:
+        # K6 dump: the first forward jump cuts >= 2 s (rounded up to the GOP)
+        # and no captured payload, audio or video, comes from inside the cut.
+        forward = [(a, b) for a, b in zip(video, video[1:]) if b['source'] - a['source'] > .3]
+        assert len(forward) >= 2, ('expected the dump and the panic jumps', forward)
+        before, after = forward[0]
+        result['k6_cut_s'] = round(after['source'] - before['source'], 3)
+        assert after['source'] - before['source'] >= 2, result['k6_cut_s']
+        inside = [m for kind in ('audio', 'video') for m in mappings[kind]
+            if before['source'] + .05 < m['source'] < after['source'] - .05]
+        assert not inside, ('cut content captured', inside[:5])
+        (run / 'analysis.json').write_text(json.dumps(result, indent=2))
     return result
 
 # FLV carries HEVC/AV1 as Enhanced RTMP (ExHeader + FourCC); the RTMP client
@@ -216,7 +231,8 @@ try:
     publisher = spawn('publisher', [ffmpeg, '-hide_banner', '-loglevel', 'warning', '-re', '-i', str(fixture),
         '-map', '0', '-c', 'copy', '-f', 'flv', *ENHANCED, f"rtmp://127.0.0.1:{runtime['rtmp_port']}/test/test"])
     start, done, events = time.monotonic(), set(), []
-    schedule = [(8,'delay3',{'action':'set_delay','delay_ms':3000}), (13,'delay5',{'action':'set_delay','delay_ms':5000}),
+    schedule = [(8,'delay5',{'action':'set_delay','delay_ms':5000}), (15,'dump2',{'action':'dump','seconds':2}),
+        (21,'panic',{'action':'panic'})] if args.k6 else [(8,'delay3',{'action':'set_delay','delay_ms':3000}), (13,'delay5',{'action':'set_delay','delay_ms':5000}),
         (21,'live',{'action':'go_live'})] if args.mode == 'instant' else [
         (5,'build3',{'action':'set_delay','delay_ms':3000}), (6,'cancel_build',{'action':'go_live'}),
         (11,'build3again',{'action':'set_delay','delay_ms':3000}), (21,'live',{'action':'go_live'})]

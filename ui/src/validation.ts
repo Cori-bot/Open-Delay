@@ -19,7 +19,10 @@ export function isPreferences(value: unknown): value is Preferences {
     && number(value.disk_bytes) && number(value.cache_bytes) && port(value.api_port) && port(value.rtmp_port)
     && ['lan_ingest', 'startup', 'quit_on_close', 'onboarding_complete'].every(key => typeof value[key] === 'boolean')
     && ['start_delay', 'go_live', 'toggle_overlay', 'custom_delay'].every(key => keys[key] === null || text(keys[key]) && keys[key].length <= 80)
-    && number(keys.custom_delay_ms) && keys.custom_delay_ms >= 1000 && keys.custom_delay_ms <= 600000;
+    && number(keys.custom_delay_ms) && keys.custom_delay_ms >= 1000 && keys.custom_delay_ms <= 600000
+    // K6 fields are absent on older engines.
+    && ['dump', 'panic'].every(key => keys[key] === undefined || keys[key] === null || text(keys[key]) && keys[key].length <= 80)
+    && (keys.dump_seconds === undefined || number(keys.dump_seconds) && keys.dump_seconds >= 1 && keys.dump_seconds <= 600);
 }
 export function parsePreferences(value: unknown): Preferences { return isPreferences(value) ? value : invalid('preferences'); }
 

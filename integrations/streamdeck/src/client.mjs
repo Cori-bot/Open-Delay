@@ -37,12 +37,14 @@ export function commandFor(action, settings, id) {
   }
   if (action === 'dev.opendelay.setdelay') return { id, action: 'prepare_delay', delay_ms: normalized.delay_seconds * 1000, ...selected };
   if (action === 'dev.opendelay.toggle') return { id, action: 'toggle_delay', delay_ms: normalized.delay_seconds * 1000, ...selected };
-  // K6: skip N seconds of the delayed output, then rebuild towards the target.
+  // K6: skip N seconds of the delayed output (rounded up to the next keyframe).
   if (action === 'dev.opendelay.dump') return { id, action: 'dump', seconds: normalized.dump_seconds, ...selected };
+  // K6: live now, nothing delayed sent while the live keyframe is awaited.
+  if (action === 'dev.opendelay.panic') return { id, action: 'panic', ...selected };
   return null;
 }
 
-const actionIds = new Set(['dev.opendelay.setdelay', 'dev.opendelay.golive', 'dev.opendelay.toggle', 'dev.opendelay.status', 'dev.opendelay.dump']);
+const actionIds = new Set(['dev.opendelay.setdelay', 'dev.opendelay.golive', 'dev.opendelay.toggle', 'dev.opendelay.status', 'dev.opendelay.dump', 'dev.opendelay.panic']);
 const eventIds = new Set(['willAppear', 'willDisappear', 'didReceiveSettings', 'keyDown']);
 export function parseStreamDeckEvent(raw) {
   if (typeof raw !== 'string' || raw.length > 1024 * 1024) return null;

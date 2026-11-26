@@ -258,6 +258,10 @@ fn native_action(name: &str, prefs: &Preferences) -> Action {
             delay_ms: prefs.hotkeys.custom_delay_ms,
         },
         "toggle_overlay" => Action::ToggleOverlay,
+        "dump" => Action::Dump {
+            seconds: prefs.hotkeys.dump_seconds,
+        },
+        "panic" => Action::Panic,
         _ => Action::GoLive,
     }
 }
@@ -409,6 +413,16 @@ fn apply_native(app: &tauri::AppHandle, prefs: &Preferences) -> Vec<NativeProble
             &prefs.hotkeys.custom_delay,
             "custom_delay",
             "Raccourci délai perso / Custom delay hotkey",
+        ),
+        (
+            &prefs.hotkeys.dump,
+            "dump",
+            "Raccourci couper / Dump hotkey",
+        ),
+        (
+            &prefs.hotkeys.panic,
+            "panic",
+            "Raccourci panique / Panic hotkey",
         ),
     ];
     for (key, action, label) in actions {
@@ -721,6 +735,12 @@ mod tests {
             Action::ToggleOverlay
         ));
         assert!(matches!(native_action("go_live", &prefs), Action::GoLive));
+        prefs.hotkeys.dump_seconds = 10;
+        assert!(matches!(
+            native_action("dump", &prefs),
+            Action::Dump { seconds: 10 }
+        ));
+        assert!(matches!(native_action("panic", &prefs), Action::Panic));
     }
 
     #[test]

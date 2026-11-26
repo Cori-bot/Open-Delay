@@ -127,6 +127,21 @@ test('K6: status-level capabilities enable Dump', async () => {
   assert.equal(h.titles('dump').at(-1), 'LIVE');
 });
 
+test('K6: Panic is gated on capabilities.panic and sends {action:"panic"}', async () => {
+  const received = [];
+  const h = harness({ capabilities: async () => ({ dump:true }),
+    command: async body => { received.push(body); return { success:true,status:status(2) }; },
+    events: async function* () { yield status(1); } });
+  h.appear('panic', 'dev.opendelay.panic', { route_id:'custom' });
+  const run = h.plugin.run(); await settle(); h.plugin.stop(); await run;
+  assert.equal(h.titles('panic').at(-1), 'N/A');
+  await h.plugin.keyDown({ context:'panic' });
+  assert.deepEqual(received, []);
+  h.client.capabilities = async () => ({ dump:true, panic:true });
+  await h.plugin.keyDown({ context:'panic' });
+  assert.deepEqual(received, [{ id:'cmd-1', action:'panic', route_ids:['custom'] }]);
+});
+
 test('S2: Stream Deck socket loss logs the cause, marks keys ERR and exits non-zero', () => {
   const h = harness();
   h.appear('key');

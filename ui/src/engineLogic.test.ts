@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError } from './api';
-import { bufferOptions, commandProblem, describeError, groupRoutes, hotkeyBinding, isChosenDelay, mergeProblem, nativeProblems, nextBackoff, rebasePreferences, routeStateKey, routesNeedRefresh, shouldHandleHotkey, uniqueRouteIdentity } from './engineLogic';
+import { bufferOptions, commandProblem, cutAvailability, hotkeyCommand, describeError, groupRoutes, hotkeyBinding, isChosenDelay, mergeProblem, nativeProblems, nextBackoff, rebasePreferences, routeStateKey, routesNeedRefresh, shouldHandleHotkey, uniqueRouteIdentity } from './engineLogic';
 import { defaultPreferences } from './types';
 import type { RouteConfig, RouteStatus, Status } from './types';
 
@@ -187,5 +187,39 @@ describe('U-m route state and presets', () => {
     expect(uniqueRouteIdentity([config()], 'twitch')).toBe('twitch-2');
     expect(uniqueRouteIdentity([config(), config({ id: 'twitch-2', local_app: 'twitch-2' })], 'twitch')).toBe('twitch-3');
     expect(uniqueRouteIdentity([], 'youtube')).toBe('youtube');
+  });
+});
+
+describe('K6 cut and panic availability', () => {
+  const delayed = (extra: Partial<RouteStatus> = {}) => runtime({ effective_mode: 'instant_delayed', desired_delay_ms: 30000, effective_delay_ms: 30000, ...extra });
+  it('enables a dump strictly shorter than the active delay', () => {
+    expect(cutAvailability([delayed()], 10)).toEqual({ dump: null, panic: true });
+    expect(cutAvailability([delayed()], 30).dump).toBe('exceeds');
+    expect(cutAvailability([delayed(), delayed({ id: 'b', effective_delay_ms: 8000 })], 10).dump).toBe('exceeds');
+  });
+  it('disables both without a connected route and the dump without an active delay', () => {
+    expect(cutAvailability([], 5)).toEqual({ dump: 'disconnected', panic: false });
+    expect(cutAvailability([runtime()], 5)).toEqual({ dump: 'no_delay', panic: false });
+  });
+  it('keeps panic while a delay is being prepared, but not the dump during a transition', () => {
+    expect(cutAvailability([runtime({ effective_mode: 'building_delay', desired_delay_ms: 15000 })], 5)).toEqual({ dump: 'no_delay', panic: true });
+    expect(cutAvailability([delayed({ effective_mode: 'transitioning' })], 5)).toEqual({ dump: 'transition', panic: true });
+  });
+  it('refuses the dump on a degraded or recovering route', () => {
+    expect(cutAvailability([delayed({ buffer: { fill_ms: 1, target_ms: 1, ready: true, degraded: true, size_bytes: 1 } })], 5).dump).toBe('issue');
+  });
+});
+
+describe('K6 shortcuts', () => {
+  const prefs = { ...defaultPreferences, hotkeys: { ...defaultPreferences.hotkeys, dump: 'Ctrl+D', panic: 'F9', dump_seconds: 10, go_live: 'F8' } };
+  it('maps the dump and panic bindings to their commands', () => {
+    expect(hotkeyCommand('Ctrl+D', prefs)).toEqual({ action: 'dump', seconds: 10 });
+    expect(hotkeyCommand('F9', prefs)).toEqual({ action: 'panic' });
+    expect(hotkeyCommand('F8', prefs)).toEqual({ action: 'go_live' });
+    expect(hotkeyCommand('F2', prefs)).toBeNull();
+  });
+  it('uses 5 s when an older engine omits dump_seconds', () => {
+    const old = { ...defaultPreferences, hotkeys: { start_delay: null, go_live: null, toggle_overlay: null, custom_delay: null, custom_delay_ms: 60000, dump: 'Ctrl+D' } };
+    expect(hotkeyCommand('Ctrl+D', old)).toEqual({ action: 'dump', seconds: 5 });
   });
 });

@@ -2167,6 +2167,35 @@ fn twitch_audio(track: u8, ts: u64) -> Message {
 /// DTS increases strictly per (type, track).
 #[tokio::test]
 async fn c2_multitrack_obs_is_relayed_intact_and_reanchors_every_track() {
+    multitrack_reanchors(
+        vec![
+            (1200, "seek1", Action::SetDelay { delay_ms: 800 }),
+            (2400, "seek2", Action::SetDelay { delay_ms: 1500 }),
+            (3600, "live", Action::GoLive),
+        ],
+        4800,
+    )
+    .await;
+}
+
+/// K6 (d): dump and panic keep the C-2 guarantees on a multitrack stream:
+/// configurations of every track at each re-anchor, each video track
+/// restarting on its own keyframe, strictly increasing DTS per track.
+#[tokio::test]
+async fn k6_multitrack_dump_and_panic_keep_every_track_guarantee() {
+    multitrack_reanchors(
+        vec![
+            (1200, "seek1", Action::SetDelay { delay_ms: 800 }),
+            (2400, "seek2", Action::SetDelay { delay_ms: 2500 }),
+            (3600, "dump", Action::Dump { seconds: 1 }),
+            (4300, "panic", Action::Panic),
+        ],
+        5200,
+    )
+    .await;
+}
+
+async fn multitrack_reanchors(schedule: Vec<(u64, &str, Action)>, run_ms: u64) {
     let dir = tempfile::tempdir().unwrap();
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let service = service(dir.path(), upstream.local_addr().unwrap());
@@ -2200,14 +2229,9 @@ async fn c2_multitrack_obs_is_relayed_intact_and_reanchors_every_track() {
             action,
         })
     };
-    let schedule = [
-        (1200, "seek1", Action::SetDelay { delay_ms: 800 }),
-        (2400, "seek2", Action::SetDelay { delay_ms: 1500 }),
-        (3600, "live", Action::GoLive),
-    ];
     let (mut slot, mut audio, mut done) = (0u64, 0u64, 0usize);
     let started = Instant::now();
-    while started.elapsed() < Duration::from_millis(4800) {
+    while started.elapsed() < Duration::from_millis(run_ms) {
         let video_at = frame_ms(slot);
         let audio_at = (audio * 1024 * 1000 + 24_000) / 48_000;
         let (batch, at) = if video_at <= audio_at {
@@ -2761,4 +2785,279 @@ async fn sec9_giant_configurations_exhaust_the_context_budget_explicitly() {
         .unwrap()
         .unwrap();
     platform.abort();
+}
+
+/// One media message received by the K6 fake platform.
+#[derive(Debug, Clone)]
+struct Received {
+    at: Instant,
+    type_id: u8,
+    dts: u64,
+    /// `None` for a decoder configuration.
+    coded: Option<K6Frame>,
+}
+#[derive(Debug, Clone, Copy)]
+struct K6Frame {
+    source: u64,
+    cts: u64,
+    keyframe: bool,
+}
+
+/// K6 (a)+(b)+(d): on an AVC B-frame + AAC stream delayed by 3 s (scaled
+/// from 30 s), `dump 1` never sends the cut interval and resumes on the
+/// next keyframe at least 1 s ahead, leaving ~2 s of delay that stays
+/// selected (instant mode); `panic` then sends no delayed packet at all:
+/// the output freezes until the live keyframe, which follows the
+/// configurations of every track. DTS stay strictly increasing per track
+/// and video PTS unique across both re-anchors (T4/T8).
+#[tokio::test]
+async fn k6_dump_never_sends_the_cut_and_panic_never_sends_delayed_packets() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = service(dir.path(), upstream.local_addr().unwrap());
+    let (ingest, server) = start_ingest(&service).await;
+    let received = Arc::new(Mutex::new(Vec::<Received>::new()));
+    let log = received.clone();
+    let platform = tokio::spawn(async move {
+        let (mut reader, _writer) = accept_publish(&upstream, None).await;
+        while let Ok(message) = reader.read_message().await {
+            let p = &message.payload;
+            let coded = match message.type_id {
+                rtmp::VIDEO if p.len() > 1 && p[1] == 0 => None,
+                rtmp::VIDEO => match Codec::Avc.parse(p) {
+                    Some((cts, tag)) => Some(K6Frame {
+                        source: u64::from_be_bytes(p[tag..tag + 8].try_into().unwrap()),
+                        cts,
+                        keyframe: p[0] >> 4 == 1,
+                    }),
+                    None => continue,
+                },
+                rtmp::AUDIO if p.len() > 1 && p[1] == 0 => None,
+                rtmp::AUDIO if p.len() > 9 => Some(K6Frame {
+                    source: u64::from_be_bytes(p[2..10].try_into().unwrap()),
+                    cts: 0,
+                    keyframe: false,
+                }),
+                _ => continue,
+            };
+            log.lock().unwrap().push(Received {
+                at: Instant::now(),
+                type_id: message.type_id,
+                dts: u64::from(message.timestamp),
+                coded,
+            });
+        }
+    });
+    let mut writer = publish(ingest).await;
+    send(&mut writer, video_config()).await;
+    send(&mut writer, audio_config()).await;
+    let order = gop_decode_order();
+    let execute = |id: &str, action: Action| {
+        service.lock_controller().execute(Command {
+            id: id.into(),
+            route_ids: None,
+            action,
+        })
+    };
+    const AUDIO_LAG: u64 = 40;
+    let schedule = [
+        (300, "delay", Some(Action::SetDelay { delay_ms: 3000 })),
+        (5000, "dump", Some(Action::Dump { seconds: 1 })),
+        (5500, "probe-dump", None),
+        // Next keyframe at 7000: a 400 ms freeze.
+        (6600, "panic", Some(Action::Panic)),
+        (7700, "probe-live", None),
+    ];
+    let mut issued = std::collections::HashMap::new();
+    let mut probes = std::collections::HashMap::new();
+    let (mut slot, mut audio, mut done) = (0u64, 0u64, 0usize);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(7800) {
+        let (video_message, video_at) = bframe_video(Codec::Avc, slot, &order);
+        let (audio_message, audio_ts) = tagged_audio(audio);
+        let audio_at = audio_ts + AUDIO_LAG;
+        let (message, at) = if video_at <= audio_at {
+            slot += 1;
+            (video_message, video_at)
+        } else {
+            audio += 1;
+            (audio_message, audio_at)
+        };
+        tokio::time::sleep_until(started + Duration::from_millis(at)).await;
+        send(&mut writer, message).await;
+        if let Some((when, id, action)) = schedule.get(done) {
+            if at >= *when {
+                match action {
+                    Some(action) => {
+                        let result = execute(id, action.clone());
+                        assert!(result.success, "{id} refused: {:?}", result.results);
+                        issued.insert(*id, (Instant::now(), at));
+                    }
+                    None => {
+                        probes.insert(*id, route_status(&service));
+                    }
+                }
+                done += 1;
+            }
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let log = received.lock().unwrap().clone();
+    let coded: Vec<(usize, &Received, K6Frame)> = log
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| r.coded.map(|frame| (i, r, frame)))
+        .collect();
+    let video: Vec<&(usize, &Received, K6Frame)> = coded
+        .iter()
+        .filter(|(_, r, _)| r.type_id == rtmp::VIDEO)
+        .collect();
+    // The 3 s delay starts with a replay (backward jump).
+    let replay = video
+        .windows(2)
+        .position(|pair| pair[1].2.source + 300 < pair[0].2.source)
+        .expect("no delay replay")
+        + 1;
+    // (a) The dump is the first forward jump after it.
+    let jump = (replay..video.len() - 1)
+        .find(|&i| video[i + 1].2.source > video[i].2.source + 300)
+        .expect("no dump jump");
+    let (before, resumed) = (video[jump], video[jump + 1]);
+    assert!(
+        resumed.2.keyframe,
+        "dump resumed on a non-keyframe {resumed:?}"
+    );
+    let last_sent = coded
+        .iter()
+        .filter(|(i, _, _)| *i < resumed.0 && *i >= video[replay].0)
+        .map(|(_, _, f)| f.source)
+        .max()
+        .unwrap();
+    assert!(
+        resumed.2.source >= before.2.source + 1000,
+        "cut shorter than 1 s: {} -> {}",
+        before.2.source,
+        resumed.2.source
+    );
+    for (_, r, frame) in coded.iter().filter(|(i, _, _)| *i >= video[replay].0) {
+        assert!(
+            !(frame.source > last_sent && frame.source < resumed.2.source),
+            "cut content sent after the dump: {r:?} in ({last_sent}, {})",
+            resumed.2.source
+        );
+    }
+    let after_dump = &probes["probe-dump"];
+    assert_eq!(
+        after_dump.effective_mode, "instant_delayed",
+        "{after_dump:?}"
+    );
+    assert!(
+        (1500..=2200).contains(&after_dump.effective_delay_ms),
+        "delay after dump {after_dump:?}"
+    );
+    assert!(
+        after_dump
+            .desired_delay_ms
+            .abs_diff(after_dump.effective_delay_ms)
+            < 200,
+        "instant mode keeps the reduced delay selected: {after_dump:?}"
+    );
+    // (b) Panic: nothing delayed is sent once the command is processed.
+    let (panic_at, panic_latest) = issued["panic"];
+    let grace = panic_at + Duration::from_millis(100);
+    for (_, r, frame) in &coded {
+        assert!(
+            r.at <= grace || frame.source >= panic_latest,
+            "delayed packet sent after panic: {r:?} (live edge {panic_latest})"
+        );
+    }
+    let live = coded
+        .iter()
+        .find(|(_, r, f)| r.type_id == rtmp::VIDEO && f.source >= panic_latest)
+        .expect("no live output after panic");
+    assert!(live.2.keyframe, "live return on a non-keyframe {live:?}");
+    let last_delayed = coded
+        .iter()
+        .filter(|(i, _, f)| *i < live.0 && f.source < panic_latest)
+        .map(|(i, _, _)| *i)
+        .max()
+        .unwrap();
+    for type_id in [rtmp::VIDEO, rtmp::AUDIO] {
+        assert!(
+            log[last_delayed..live.0]
+                .iter()
+                .any(|r| r.type_id == type_id && r.coded.is_none()),
+            "configuration of type {type_id} not re-sent before the live keyframe"
+        );
+    }
+    assert_eq!(probes["probe-live"].effective_mode, "live");
+    assert!(route_status(&service).error.is_none());
+    // (d) T4/T8 across both re-anchors.
+    for type_id in [rtmp::VIDEO, rtmp::AUDIO] {
+        let dts: Vec<u64> = coded
+            .iter()
+            .filter(|(_, r, _)| r.type_id == type_id)
+            .map(|(_, r, _)| r.dts)
+            .collect();
+        assert!(
+            dts.windows(2).all(|pair| pair[1] > pair[0]),
+            "type {type_id} output DTS not strictly increasing: {dts:?}"
+        );
+    }
+    let mut pts: Vec<u64> = video.iter().map(|(_, r, f)| r.dts + f.cts).collect();
+    pts.sort_unstable();
+    assert!(
+        pts.windows(2).all(|pair| pair[0] != pair[1]),
+        "repeated PTS"
+    );
+    service.shutdown.cancel();
+    drop(writer);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+    platform.abort();
+}
+
+/// K6 (c): a panic whose live keyframe never comes stops the route with an
+/// explicit error after the bounded freeze (2 x the 100 ms keyframe
+/// interval, floored at 2 s) and sends nothing delayed meanwhile.
+#[tokio::test]
+async fn k6_panic_without_a_live_keyframe_fails_within_the_freeze_bound() {
+    let harness = Harness::new().await;
+    let mut obs = harness.protected_session(1500).await;
+    // The live edge must be newer than the last keyframe: a keyframe at
+    // the live edge itself is a valid live return.
+    for _ in 0..3 {
+        gop_frame(&mut obs, false).await;
+        tokio::time::sleep(Duration::from_millis(98)).await;
+    }
+    let panic_at = Instant::now();
+    assert!(harness.execute("panic", Action::Panic).success);
+    let feeder = tokio::spawn(async move {
+        loop {
+            gop_frame(&mut obs, false).await;
+            tokio::time::sleep(Duration::from_millis(98)).await;
+        }
+    });
+    let error = route_fault(&harness.service, "custom").await;
+    let elapsed = panic_at.elapsed();
+    feeder.abort();
+    assert!(error.contains("Panic: no live keyframe"), "{error}");
+    assert!(
+        elapsed >= Duration::from_millis(1900) && elapsed < Duration::from_secs(6),
+        "freeze not bounded as documented: {elapsed:?}"
+    );
+    let grace = panic_at + Duration::from_millis(100);
+    let late: Vec<_> = harness
+        .platform
+        .session(1)
+        .into_iter()
+        .filter(|frame| frame.at > grace)
+        .collect();
+    assert!(
+        late.is_empty(),
+        "delayed frames sent while frozen: {late:?}"
+    );
+    harness.shutdown().await;
 }

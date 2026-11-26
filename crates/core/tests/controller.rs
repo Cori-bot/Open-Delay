@@ -1034,3 +1034,185 @@ fn c3_route_status_without_warnings_deserializes_as_empty() {
     let status: RouteStatus = serde_json::from_value(value).unwrap();
     assert!(status.warnings.is_empty());
 }
+
+/// Route "twitch" of an instant/overlay controller with `delay` applied
+/// (output at `latest - delay`).
+fn protected(mode: Mode, delay: u64) -> (Controller, u64) {
+    let mut c = controller(mode);
+    let g = c.connect("twitch").unwrap();
+    progress(&mut c, g, 60_000, 0);
+    assert!(
+        c.execute(command("protect", Action::SetDelay { delay_ms: delay }))
+            .success
+    );
+    if mode == Mode::Overlay {
+        progress(&mut c, g, 60_000 + delay, 0);
+    }
+    let seek = c.drain_actions().pop().expect("seek");
+    let latest = if mode == Mode::Overlay {
+        60_000 + delay
+    } else {
+        60_000
+    };
+    c.applied("twitch", g, seek.revision, latest - delay)
+        .unwrap();
+    assert_eq!(route(&c.snapshot(), "twitch").effective_delay_ms, delay);
+    (c, g)
+}
+
+#[test]
+fn k6_dump_skips_forward_and_instant_mode_keeps_the_reduced_delay() {
+    let (mut c, g) = protected(Mode::Instant, 30_000);
+    let result = c.execute(command("dump", Action::Dump { seconds: 10 }));
+    assert!(result.success, "{:?}", result.results);
+    let dump = c.drain_actions().pop().unwrap();
+    assert!(matches!(
+        dump.kind,
+        TimelineActionKind::Dump {
+            skip_ms: 10_000,
+            delay_ms: 30_000
+        }
+    ));
+    assert_eq!(
+        route(&c.snapshot(), "twitch").effective_mode,
+        "transitioning"
+    );
+    // A second dump while the first one is in flight is refused.
+    let again = c.execute(command("dump-2", Action::Dump { seconds: 5 }));
+    assert_eq!(
+        again.results[0].reason.as_deref(),
+        Some("transition_in_progress")
+    );
+    // GOP rounding: the engine resumed on the keyframe at 40.5 s (>= 30 + 10).
+    c.applied("twitch", g, dump.revision, 40_500).unwrap();
+    let status = route(&c.snapshot(), "twitch").clone();
+    assert_eq!(status.effective_delay_ms, 19_500);
+    assert_eq!(status.desired_delay_ms, 19_500);
+    assert_eq!(status.effective_mode, "instant_delayed");
+    // Instant mode never rebuilds by replaying the cut content.
+    progress(&mut c, g, 120_000, 0);
+    assert!(c.drain_actions().is_empty());
+}
+
+#[test]
+fn k6_dump_in_overlay_mode_rebuilds_the_target_behind_the_overlay() {
+    let (mut c, g) = protected(Mode::Overlay, 30_000);
+    assert!(
+        c.execute(command("dump", Action::Dump { seconds: 10 }))
+            .success
+    );
+    let dump = c.drain_actions().pop().unwrap();
+    c.applied("twitch", g, dump.revision, 70_000).unwrap();
+    let status = route(&c.snapshot(), "twitch").clone();
+    assert_eq!(status.effective_delay_ms, 20_000);
+    assert_eq!(status.desired_delay_ms, 30_000);
+    assert_eq!(status.effective_mode, "building_delay");
+    assert_eq!(
+        c.route_retention_ms("twitch").max(30_000),
+        c.route_retention_ms("twitch")
+    );
+    progress(&mut c, g, 110_000, 0);
+    assert!(
+        c.drain_actions().is_empty(),
+        "rebuild waits the whole target"
+    );
+    progress(&mut c, g, 120_000, 0);
+    let seek = c.drain_actions().pop().unwrap();
+    assert!(matches!(
+        seek.kind,
+        TimelineActionKind::Seek {
+            target_source_ms: 90_000,
+            requested_delay_ms: 30_000
+        }
+    ));
+}
+
+#[test]
+fn k6_dump_refusals_are_explicit() {
+    // No route connected.
+    let mut c = controller(Mode::Instant);
+    let r = c.execute(command("d0", Action::Dump { seconds: 5 }));
+    assert_eq!(r.reason.as_deref(), Some("stream_disconnected"));
+    // Out of range.
+    let (mut c, _) = protected(Mode::Instant, 15_000);
+    for (id, seconds) in [("zero", 0), ("huge", 601)] {
+        let r = c.execute(command(id, Action::Dump { seconds }));
+        assert!(!r.success);
+        assert_eq!(r.reason.as_deref(), Some("invalid_dump"));
+    }
+    // N >= effective delay: refused, never a silent live return.
+    for (id, seconds) in [("equal", 15), ("over", 20)] {
+        let r = c.execute(command(id, Action::Dump { seconds }));
+        assert!(!r.success);
+        assert_eq!(r.results[0].reason.as_deref(), Some("dump_exceeds_delay"));
+    }
+    assert!(c.drain_actions().is_empty());
+    // Explicitly selected disconnected route.
+    let r = c.execute(Command {
+        id: "kick".into(),
+        route_ids: Some(vec!["kick".into()]),
+        action: Action::Dump { seconds: 1 },
+    });
+    assert_eq!(r.results[0].reason.as_deref(), Some("stream_disconnected"));
+    // Delay 0.
+    let mut c = controller(Mode::Instant);
+    let g = c.connect("twitch").unwrap();
+    progress(&mut c, g, 60_000, 0);
+    let r = c.execute(command("live-dump", Action::Dump { seconds: 1 }));
+    assert_eq!(r.results[0].reason.as_deref(), Some("no_active_delay"));
+    assert!(c.drain_actions().is_empty());
+}
+
+#[test]
+fn k6_dump_is_idempotent() {
+    let (mut c, _) = protected(Mode::Instant, 30_000);
+    let first = c.execute(command("dump", Action::Dump { seconds: 10 }));
+    assert_eq!(c.drain_actions().len(), 1);
+    let retry = c.execute(command("dump", Action::Dump { seconds: 10 }));
+    assert_eq!(first.success, retry.success);
+    assert!(c.drain_actions().is_empty());
+    let conflict = c.execute(command("dump", Action::Dump { seconds: 5 }));
+    assert_eq!(conflict.reason.as_deref(), Some("command_id_conflict"));
+}
+
+#[test]
+fn k6_panic_freezes_the_live_return_and_is_idempotent() {
+    let (mut c, g) = protected(Mode::Instant, 15_000);
+    assert!(c.execute(command("panic", Action::Panic)).success);
+    let panic = c.drain_actions().pop().unwrap();
+    assert!(matches!(panic.kind, TimelineActionKind::Panic));
+    let status = route(&c.snapshot(), "twitch").clone();
+    assert_eq!(status.desired_delay_ms, 0);
+    assert_eq!(status.effective_mode, "transitioning");
+    assert!(c.execute(command("panic", Action::Panic)).success);
+    assert!(c.drain_actions().is_empty(), "retry must not replay");
+    c.applied("twitch", g, panic.revision, 59_990).unwrap();
+    assert_eq!(c.snapshot().effective_mode, "live");
+    // Already live: an ordinary live return, nothing to freeze.
+    assert!(c.execute(command("panic-2", Action::Panic)).success);
+    assert!(matches!(
+        c.drain_actions().pop().unwrap().kind,
+        TimelineActionKind::Live
+    ));
+}
+
+#[test]
+fn k6_panic_drops_the_resume_intent() {
+    let (mut c, g) = protected(Mode::Instant, 15_000);
+    c.disconnect("twitch", g).unwrap();
+    assert!(c.resume_intent("twitch").is_some());
+    assert!(c.execute(command("panic", Action::Panic)).success);
+    assert!(c.resume_intent("twitch").is_none());
+    c.connect("twitch").unwrap();
+    assert_eq!(route(&c.snapshot(), "twitch").desired_delay_ms, 0);
+}
+
+#[test]
+fn k6_dump_and_panic_parse_from_json() {
+    let dump: Command =
+        serde_json::from_str(r#"{"id":"a","action":"dump","seconds":10,"route_ids":["twitch"]}"#)
+            .unwrap();
+    assert_eq!(dump.action, Action::Dump { seconds: 10 });
+    let panic: Command = serde_json::from_str(r#"{"id":"b","action":"panic"}"#).unwrap();
+    assert_eq!(panic.action, Action::Panic);
+}

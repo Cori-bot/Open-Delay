@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { parseCommandResult } from './validation';
 import { createCommandScheduler } from './commandScheduler';
-import { commandProblem, describeError, hotkeyBinding, joinProblems, mergeProblem, nativeProblems, nextBackoff, routesNeedRefresh, shouldHandleHotkey } from './engineLogic';
+import { commandProblem, describeError, hotkeyBinding, hotkeyCommand, joinProblems, mergeProblem, nativeProblems, nextBackoff, routesNeedRefresh, shouldHandleHotkey } from './engineLogic';
 import type { Problem } from './engineLogic';
 import type { Command, Preferences, RouteConfig, Status } from './types';
 export function useEngine() {
@@ -202,12 +202,8 @@ export function useEngine() {
     if (isDesktop() || !preferences) return;
     const keydown = (event: KeyboardEvent) => {
       if (!shouldHandleHotkey(event)) return;
-      const binding = hotkeyBinding(event);
-      const keys = preferences.hotkeys;
-      if (binding === keys.go_live) { event.preventDefault(); void run({ action: 'go_live' }); }
-      else if (binding === keys.toggle_overlay) { event.preventDefault(); void run({ action: 'toggle_overlay' }); }
-      else if (binding === keys.custom_delay) { event.preventDefault(); void run({ action: 'prepare_delay', delay_ms: keys.custom_delay_ms }); }
-      else if (binding === keys.start_delay) { event.preventDefault(); void run({ action: 'prepare_delay', delay_ms: preferences.buffer_ms }); }
+      const command = hotkeyCommand(hotkeyBinding(event), preferences);
+      if (command) { event.preventDefault(); void run(command); }
     };
     document.addEventListener('keydown', keydown);
     return () => document.removeEventListener('keydown', keydown);

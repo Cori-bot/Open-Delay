@@ -1,4 +1,4 @@
-import type { CommandResult, Preferences, RouteConfig, RouteStatus, Status } from './types';
+import type { Command, CommandResult, Preferences, RouteConfig, RouteStatus, Status } from './types';
 
 /** A user-facing message kept in both languages so it can follow a later language switch. */
 export type Message = { fr: string; en: string };
@@ -98,6 +98,10 @@ const reasons: Record<string, Message> = {
   invalid_routes: { fr: 'sélection de sorties invalide', en: 'invalid output selection' },
   command_id_conflict: { fr: 'commande en double', en: 'duplicate command' },
   invalid_command_id: { fr: 'commande invalide', en: 'invalid command' },
+  invalid_dump: { fr: 'durée de coupe invalide (1 à 600 s)', en: 'invalid cut length (1 to 600 s)' },
+  dump_exceeds_delay: { fr: 'coupe plus longue que le délai effectif (utilisez Panique)', en: 'cut longer than the effective delay (use Panic)' },
+  no_active_delay: { fr: 'aucun délai actif à couper', en: 'no active delay to cut' },
+  transition_in_progress: { fr: 'bascule déjà en cours', en: 'transition already in progress' },
 };
 type NativeCode = { code: string; message: string; subject?: string };
 function isNativeCode(value: unknown): value is NativeCode {
@@ -192,4 +196,29 @@ export function uniqueRouteIdentity(routes: RouteConfig[], platform: string): st
   let index = 2;
   while (taken.has(`${platform}-${index}`)) index += 1;
   return `${platform}-${index}`;
+}
+
+/** K6: why the dashboard "Cut" button is unavailable (null = enabled) and whether "Panic" applies. Mirrors the controller refusals. */
+export type CutBlock = 'disconnected' | 'issue' | 'transition' | 'no_delay' | 'exceeds';
+export function cutAvailability(connected: RouteStatus[], seconds: number): { dump: CutBlock | null; panic: boolean } {
+  if (!connected.length) return { dump: 'disconnected', panic: false };
+  const panic = connected.some(route => route.effective_delay_ms > 0 || route.desired_delay_ms > 0 || ['building_delay', 'transitioning'].includes(route.effective_mode));
+  const states = connected.map(routeStateKey);
+  const actual = Math.min(...connected.map(route => route.effective_delay_ms));
+  const dump: CutBlock | null = states.some(state => ['degraded', 'recovering', 'error'].includes(state)) ? 'issue'
+    : connected.some(route => route.effective_mode === 'transitioning') ? 'transition'
+    : actual === 0 ? 'no_delay'
+    : seconds * 1000 >= actual ? 'exceeds' : null;
+  return { dump, panic };
+}
+/** Command bound to a shortcut in the current preferences (dock / browser; the desktop registers them globally). */
+export function hotkeyCommand(binding: string, preferences: Preferences): Omit<Command, 'id'> | null {
+  const keys = preferences.hotkeys;
+  if (binding === keys.go_live) return { action: 'go_live' };
+  if (binding === keys.panic) return { action: 'panic' };
+  if (binding === keys.dump) return { action: 'dump', seconds: keys.dump_seconds ?? 5 };
+  if (binding === keys.toggle_overlay) return { action: 'toggle_overlay' };
+  if (binding === keys.custom_delay) return { action: 'prepare_delay', delay_ms: keys.custom_delay_ms };
+  if (binding === keys.start_delay) return { action: 'prepare_delay', delay_ms: preferences.buffer_ms };
+  return null;
 }

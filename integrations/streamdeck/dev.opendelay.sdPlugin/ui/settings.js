@@ -24,7 +24,8 @@ window.connectElgatoStreamDeckSocket = (port, uuid, registerEvent, _info, action
   settings = actionSettings ?? {};
   delay.value = settings.delay_seconds ?? 15; dump.value = settings.dump_seconds ?? 5; route.value = settings.route_id ?? '';
   isDump = info.action === 'dev.opendelay.dump';
-  delayField.hidden = isDump; dumpField.hidden = !isDump;
+  // Panic has no length setting: only the output selection applies.
+  delayField.hidden = isDump || info.action === 'dev.opendelay.panic'; dumpField.hidden = !isDump;
   if (info.action === 'dev.opendelay.golive' || info.action === 'dev.opendelay.status') delay.disabled = true;
   socket = new WebSocket(`ws://127.0.0.1:${portNumber}`);
   socket.addEventListener('open', () => socket.send(JSON.stringify({ event: registerEvent, uuid })));

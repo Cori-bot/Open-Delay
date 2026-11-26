@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { buttonState, commandFor, parseStreamDeckEvent, StatusCursor, EngineChangedError } from './client.mjs';
 
-const DUMP = 'dev.opendelay.dump';
+// Actions that need an engine capability (K6): absent capability → N/A, nothing sent.
+const GATED = { 'dev.opendelay.dump': 'dump', 'dev.opendelay.panic': 'panic' };
 const ERR = { title: 'ERR', active: false };
 const UNSUPPORTED = { title: 'N/A', active: false };
 const PENDING = { title: '...', active: false };
@@ -21,7 +22,7 @@ export function createPlugin({
   let failing = false;
   let stopped = false;
   let feedAbort = null;
-  let dumpSupported = false;
+  let supported = {};
   let capabilitiesEpoch = -1;
   let lastFeedError = '';
 
@@ -37,7 +38,7 @@ export function createPlugin({
     if (failing) return ERR;
     // A status from a previous engine instance is never shown as current (F2).
     if (!lastStatus || statusEpoch !== client.epoch) return PENDING;
-    if (entry.action === DUMP && !dumpSupported) return UNSUPPORTED;
+    if (GATED[entry.action] && supported[GATED[entry.action]] !== true) return UNSUPPORTED;
     try {
       const state = buttonState(lastStatus, entry.settings);
       entry.renderError = '';
@@ -57,7 +58,7 @@ export function createPlugin({
     lastStatus = status; statusEpoch = client.epoch;
     const capabilities = status.capabilities;
     if (capabilities && typeof capabilities === 'object' && !Array.isArray(capabilities)) {
-      dumpSupported = capabilities.dump === true; capabilitiesEpoch = client.epoch;
+      supported = capabilities; capabilitiesEpoch = client.epoch;
     }
   }
   function failure(error) {
@@ -70,15 +71,15 @@ export function createPlugin({
     renderAll();
   }
   async function checkCapabilities(force = false) {
-    if (!force && capabilitiesEpoch === client.epoch) return dumpSupported;
+    if (!force && capabilitiesEpoch === client.epoch) return supported;
     capabilitiesEpoch = client.epoch;
-    try { dumpSupported = (await client.capabilities()).dump === true; } catch (error) {
+    try { supported = await client.capabilities(); } catch (error) {
       if (!(error instanceof EngineChangedError)) log.error('Open-Delay: cannot read engine capabilities:', error);
     }
-    return dumpSupported;
+    return supported;
   }
   async function refreshCapabilitiesIfNeeded() {
-    if (capabilitiesEpoch === client.epoch || ![...contexts.values()].some(entry => entry.action === DUMP)) return;
+    if (capabilitiesEpoch === client.epoch || ![...contexts.values()].some(entry => GATED[entry.action])) return;
     await checkCapabilities();
     renderAll();
   }
@@ -96,8 +97,9 @@ export function createPlugin({
     if (!entry || entry.busy) return;
     entry.busy = true;
     try {
-      if (entry.action === DUMP && (!dumpSupported || capabilitiesEpoch !== client.epoch)
-          && !(await checkCapabilities(true))) {
+      const capability = GATED[entry.action];
+      if (capability && (supported[capability] !== true || capabilitiesEpoch !== client.epoch)
+          && (await checkCapabilities(true))[capability] !== true) {
         render(message.context, UNSUPPORTED);
         return;
       }
@@ -120,7 +122,7 @@ export function createPlugin({
       const entry = { settings: message.payload?.settings ?? {}, action: message.action, busy: false };
       contexts.set(message.context, entry);
       render(message.context, stateFor(message.context, entry));
-      if (message.action === DUMP && lastStatus) void refreshCapabilitiesIfNeeded();
+      if (GATED[message.action] && lastStatus) void refreshCapabilitiesIfNeeded();
     } else if (message.event === 'willDisappear') contexts.delete(message.context);
     else if (message.event === 'didReceiveSettings') {
       const entry = contexts.get(message.context);
