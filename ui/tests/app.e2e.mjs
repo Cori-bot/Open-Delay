@@ -25,6 +25,7 @@ try {
     let statusAfterTimeout = null;
     let routeReads = 0;
     let failLanguageSave = false;
+    let lanReads = 0;
     const warnings = [];
     page.on('pageerror', e=>errors.push(e.message));
     page.on('console', message=>{ if (message.type() === 'warning') warnings.push(message.text()); });
@@ -42,6 +43,7 @@ try {
       }
       else if(url.pathname.endsWith('/status')) data={...status,...statusAfterTimeout,preferences:{...preferences,language:lang},endpoints:{...status.endpoints,api_base:origin}};
       else if(url.pathname.endsWith('/routes')) { routeReads++; data={routes:configuredRoutes}; }
+      else if(url.pathname.includes('/lan')) { lanReads++; data={}; }
       else if(url.pathname.endsWith('/preferences')) {
         if (routeRequest.request().method() === 'POST') {
           if (failLanguageSave) return routeRequest.fulfill({status:409,contentType:'application/json',body:JSON.stringify({reason:'invalid_delay'})});
@@ -64,6 +66,10 @@ try {
       assert.equal(await page.locator('main h1').count(),1,`${lang}/${width}/${current}: heading`);
       const overflow=await page.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth);
       assert.ok(overflow<=1,`${lang}/${width}/${current}: horizontal overflow ${overflow}px`);
+      if (current === 'routes') {
+        assert.equal(await page.locator('.lan-panel, .route-lan').count(), 0, `${lang}/${width}: nothing LAN while LAN input is off`);
+        assert.equal(lanReads, 0, `${lang}/${width}: LAN view not read while LAN input is off`);
+      }
       if (current === 'dashboard' || current === 'routes') {
         // C-3: the live OBS diagnostic badge is visible, labelled apart from the delay state.
         const badge = page.locator('.route-warnings-badge').first();
@@ -449,6 +455,82 @@ try {
     assert.deepEqual(errors, []);
     await context.close();
     console.log('OK two clients: route address and settings stay in sync without overwriting');
+  }
+  {
+    // C-6: LAN addresses per destination, IP choice, copy, regeneration with confirmation.
+    console.log('Checking the LAN ingest panel');
+    const secrets = ['0123456789abcdef0123456789abcdef', 'fedcba9876543210fedcba9876543210'];
+    const captures = process.env.LAN_CAPTURE_DIR;
+    for (const lang of ['fr','en']) for (const [width, height] of [[320,820],[360,800],[640,820],[1280,720],[1440,900]]) for (const scenario of ['two','none']) {
+      let secret = 0; const posts = [];
+      const lanPrefs = {...preferences, language:lang, lan_ingest:true, onboarding_complete:true};
+      const addresses = scenario === 'two' ? [{ip:'192.168.1.20',interface:'Ethernet'},{ip:'10.0.0.4',interface:'Wi-Fi'}] : [];
+      const view = () => ({enabled:true,configured:true,restart_required:false,rtmp_port:49155,addresses,routes:[{id:'youtube',name:'YouTube',platform:'youtube',enabled:true,urls:addresses.map(item=>`rtmp://${item.ip}:49155/youtube~${secrets[secret]}`),url:addresses.length?`rtmp://${addresses[0].ip}:49155/youtube~${secrets[secret]}`:null}]});
+      const context = await browser.newContext({viewport:{width,height},reducedMotion:'reduce',permissions:['clipboard-read','clipboard-write']});
+      const page = await context.newPage(); const errors = [];
+      page.on('pageerror', e=>errors.push(e.message));
+      await page.addInitScript((value)=>{ localStorage.setItem('open-delay.language',value); localStorage.setItem('open-delay.intro-v1','seen'); },lang);
+      await page.route('**/api/v1/**', async request => {
+        const url = new URL(request.request().url()); let data;
+        if (url.pathname.endsWith('/session')) data = {token:'isolated-test'};
+        else if (url.pathname.endsWith('/events')) return request.fulfill({status:503,body:'unavailable'});
+        else if (url.pathname.endsWith('/status')) data = {...status,is_connected:false,routes:[{...runtime,is_connected:false,transport_state:'disconnected',effective_mode:'live',warnings:[]}],preferences:lanPrefs,endpoints:{...status.endpoints,api_base:origin}};
+        else if (url.pathname.endsWith('/routes')) data = {routes:[route]};
+        else if (url.pathname.endsWith('/preferences')) data = lanPrefs;
+        else if (url.pathname.endsWith('/lan/regenerate')) { posts.push(request.request().method()); secret = 1; data = view(); }
+        else if (url.pathname.endsWith('/lan')) data = view();
+        else data = {entries:[]};
+        await request.fulfill({status:200,contentType:'application/json',body:JSON.stringify(data)});
+      });
+      await page.goto(`${origin}/?page=routes`,{waitUntil:'domcontentloaded'});
+      const panel = page.locator('.lan-panel'); await panel.waitFor({timeout:5000});
+      const label = `${lang}/${width}/${scenario}`;
+      assert.match(await panel.innerText(), lang === 'fr' ? /OBS sur un autre PC/ : /OBS on another PC/, label);
+      const regenerate = panel.getByRole('button',{name:lang === 'fr' ? 'Régénérer le secret LAN' : 'Regenerate the LAN secret'});
+      if (scenario === 'none') {
+        await panel.getByText(lang === 'fr' ? /Aucune adresse réseau local trouvée/ : /No local network address found/).waitFor();
+        assert.equal(await page.locator('.route-lan').count(), 0, `${label}: no LAN URL without an address`);
+        assert.equal(await regenerate.count(), 1, `${label}: regeneration stays available`);
+      } else {
+        const lanCopy = page.locator('.route-lan .copy-field code');
+        await lanCopy.waitFor();
+        assert.equal(await lanCopy.innerText(), `rtmp://192.168.1.20:49155/youtube~${secrets[0]}`, label);
+        assert.match(await page.locator('.route-lan').innerText(), lang === 'fr' ? /Clé de stream inchangée/ : /Stream key unchanged/);
+        assert.match(await panel.innerText(), lang === 'fr' ? /réseaux privés uniquement/ : /private networks only/);
+        // The local address stays next to the LAN one.
+        await page.locator('.copy-field code', {hasText:'rtmp://127.0.0.1:49155/youtube'}).first().waitFor();
+        if (captures && (width === 1280 || width === 360)) await page.screenshot({path:`${captures}/lan-${lang}-${width}.png`, fullPage: width === 360});
+        // Choose the other network: every LAN URL follows.
+        await panel.getByRole('combobox').click();
+        await page.getByRole('option',{name:/10\.0\.0\.4/}).click();
+        await page.waitForFunction(()=>document.querySelector('.route-lan code')?.textContent?.includes('10.0.0.4'));
+        // Copy puts the exact LAN URL on the clipboard.
+        await page.locator('.route-lan .copy-field button').click();
+        await page.locator('.route-lan .copy-feedback').waitFor();
+        assert.equal(await page.evaluate(()=>navigator.clipboard.readText()), `rtmp://10.0.0.4:49155/youtube~${secrets[0]}`, `${label}: copied URL`);
+        // Regeneration asks first; cancelling changes nothing.
+        await regenerate.click();
+        let dialog = page.getByRole('dialog'); await dialog.waitFor();
+        assert.match(await dialog.innerText(), lang === 'fr' ? /devront être reconfigurés/ : /must be set up again/);
+        await dialog.getByRole('button',{name:lang === 'fr' ? 'Annuler' : 'Cancel',exact:true}).click();
+        await dialog.waitFor({state:'detached'});
+        assert.deepEqual(posts, [], `${label}: cancel does not regenerate`);
+        await regenerate.click();
+        dialog = page.getByRole('dialog'); await dialog.waitFor();
+        await dialog.getByRole('button',{name:lang === 'fr' ? 'Régénérer' : 'Regenerate',exact:true}).click();
+        await dialog.waitFor({state:'detached'});
+        assert.deepEqual(posts, ['POST'], `${label}: one regeneration`);
+        await page.waitForFunction(value=>document.querySelector('.route-lan code')?.textContent?.endsWith(value), `~${secrets[1]}`);
+      }
+      if (captures && scenario === 'none' && lang === 'fr' && width === 360) await page.screenshot({path:`${captures}/lan-none-${lang}-${width}.png`, fullPage: true});
+      const overflow = await page.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth);
+      assert.ok(overflow <= 1, `${label}: horizontal overflow ${overflow}px`);
+      const outside = await page.locator('.lan-panel, .route-lan').evaluateAll((items, viewport) => items.filter(item => { const box = item.getBoundingClientRect(); return box.left < -1 || box.right > viewport + 1; }).length, width);
+      assert.equal(outside, 0, `${label}: LAN blocks inside the viewport`);
+      assert.deepEqual(errors, [], label);
+      await context.close();
+    }
+    console.log('OK LAN panel: conditional display, IP choice, copy, confirmed regeneration, no overflow');
   }
 } finally { await browser?.close(); await server.close(); }
 

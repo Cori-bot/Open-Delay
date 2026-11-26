@@ -677,14 +677,10 @@ async fn publisher(
                     })
                 };
                 let Some(chosen) = authorized else {
-                    // Never log the requested application: it carries the proof.
-                    service.record(
-                        "warning",
-                        &format!(
-                            "LAN publisher {} refused: missing or invalid LAN secret",
-                            lan_peer.map(|ip| ip.to_string()).unwrap_or_default()
-                        ),
-                    );
+                    // Rate-limited per address; never logs the requested application.
+                    if let Some(ip) = lan_peer {
+                        service.record_lan_refusal(ip);
+                    }
                     write(
                         &mut writer,
                         &rtmp::on_status(
@@ -3068,6 +3064,7 @@ mod tests {
                     .unwrap(),
             )),
             diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            lan: Default::default(),
         };
         let original_cancel = CancellationToken::new();
         let (commands, _) = command_channel();
@@ -4079,6 +4076,7 @@ mod tests {
                 crate::overlay::OverlayControl::load(directory.join("overlay.json")).unwrap(),
             )),
             diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            lan: Default::default(),
         }
     }
 

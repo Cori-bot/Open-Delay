@@ -81,7 +81,21 @@ Attention : les tests sont visibles dans la source liée, y compris à l'antenne
 
 L'étape overlay est facultative en mode Instant.
 
+## 7. OBS sur un autre PC (LAN)
+
+Pour un PC de stream séparé (OBS sur le PC A, Open-Delay sur le PC B, même réseau local) :
+
+1. Sur le PC d'Open-Delay : **Paramètres** (*Settings*) → **Réseau local** (*Local network*) → activez **Autoriser l'entrée RTMP depuis le réseau local** (*Allow RTMP input from the local network*), **Enregistrer les réglages**, puis redémarrez le moteur (l'application de bureau le fait). Seule l'entrée média est ouverte au réseau ; le contrôle, le dock et l'overlay restent limités à ce PC.
+2. Page **Multi-stream** (titre **Destinations**) : le panneau **OBS sur un autre PC (réseau local)** affiche l'adresse IP de ce PC. Si plusieurs réseaux sont détectés, choisissez celui que partage le PC d'OBS.
+3. Sur la carte de chaque destination, sous l'adresse locale, **Depuis un autre PC (LAN)** donne une adresse de la forme `rtmp://<IP>:<port>/<chemin>~<secret>`. Copiez-la.
+4. Dans l'OBS de l'autre PC : **Serveur** (*Server*) = cette adresse LAN ; **Clé de stream** (*Stream Key*) = votre clé habituelle, inchangée.
+5. Si Windows demande l'autorisation pour Open-Delay, autorisez-le sur les **réseaux privés** uniquement, et vérifiez que le réseau est de type **Privé** dans Windows.
+
+La partie après `~` est un secret propre à ce PC : sans lui, une connexion venue du réseau est refusée. **Régénérer le secret LAN** (*Regenerate the LAN secret*) en crée un nouveau après confirmation : les envois en cours ne sont pas coupés, mais chaque OBS distant devra recevoir la nouvelle adresse avant sa prochaine connexion. OBS sur le même PC qu'Open-Delay garde l'adresse `rtmp://127.0.0.1:...` sans secret.
+
+Si aucune adresse n'est affichée, le PC n'a pas d'adresse IPv4 privée sur une carte Ethernet ou Wi-Fi active (les adaptateurs virtuels WSL/Hyper-V, VirtualBox, VMware ou Docker sont ignorés) : voir [Dépannage → Pare-feu](depannage.md#pare-feu).
+
 ## Sources
 
 - Traductions officielles d'OBS Studio 31.1 : `UI/data/locale/{en-US,fr-FR}.ini`, `plugins/obs-x264` et `plugins/obs-nvenc` (dépôt `obsproject/obs-studio`, tag `31.1.2`) ; `data/locale` du dépôt `obsproject/obs-browser`.
-- Interface Open-Delay : `ui/src/App.tsx`, `ui/src/components/OverlayEditor.tsx`.
+- Interface Open-Delay : `ui/src/App.tsx`, `ui/src/components/OverlayEditor.tsx`, `ui/src/components/LanAccess.tsx`.

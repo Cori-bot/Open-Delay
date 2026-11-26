@@ -42,6 +42,7 @@ fn local_service(dir: &std::path::Path) -> Service {
             open_delay_service::overlay::OverlayControl::load(dir.join("overlay.json")).unwrap(),
         )),
         diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        lan: Default::default(),
     }
 }
 fn request(path: &str) -> axum::http::request::Builder {
@@ -904,4 +905,326 @@ async fn engine_restart_on_the_same_port_exposes_a_new_instance_id() {
     let [restarted, ..] = instance_views(&second.service).await;
     assert_ne!(restarted, health, "a new Service is a new instance");
     second.stop().await;
+}
+
+fn lan_service(dir: &std::path::Path) -> Service {
+    Service {
+        lan: Arc::new(open_delay_service::LanState::new(true)),
+        ..local_service(dir)
+    }
+}
+fn authenticated(path: &str) -> axum::http::request::Builder {
+    request(path).header("X-OpenDelay-Token", "test-token")
+}
+async fn body_text(response: axum::response::Response) -> String {
+    String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap()
+}
+fn lan_secret_of(service: &Service) -> String {
+    service
+        .lock_controller()
+        .config()
+        .preferences
+        .lan_secret
+        .clone()
+}
+
+/// SEC2/T11: the LAN secret is only returned by the dedicated LAN endpoint.
+#[tokio::test]
+async fn lan_secret_never_leaves_through_status_sse_overlay_or_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = lan_service(dir.path());
+    let secret = lan_secret_of(&service);
+    assert_eq!(secret.len(), 32);
+    service.record("info", "a diagnostic entry");
+    let app = api::router(service.clone());
+    let mut published = service.events.subscribe();
+    for path in [
+        "/api/v1/status",
+        "/api/v1/overlay-status",
+        "/api/v1/diagnostics",
+        "/api/v1/preferences",
+        "/api/v1/routes",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(authenticated(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let text = body_text(response).await;
+        assert!(!text.contains(&secret), "{path} exposes the LAN secret");
+        assert!(!text.contains("lan_secret"), "{path}: {text}");
+    }
+    // A control command answers with the status too.
+    let command = app
+        .clone()
+        .oneshot(
+            authenticated("/api/v1/commands")
+                .method("POST")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"id":"t11-go-live","action":"go_live"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let text = body_text(command).await;
+    assert!(text.contains("preferences"), "{text}");
+    assert!(
+        !text.contains(&secret) && !text.contains("lan_secret"),
+        "/api/v1/commands exposes the LAN secret"
+    );
+    let _ = published.try_recv();
+    // First SSE frame (the initial status).
+    let sse = app
+        .clone()
+        .oneshot(authenticated("/api/v1/events").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), StatusCode::OK);
+    let mut body = sse.into_body();
+    let frame = first_frame(&mut body).await;
+    assert!(frame.contains("preferences"), "{frame}");
+    assert!(!frame.contains(&secret) && !frame.contains("lan_secret"));
+    // A preferences write: the response hides the secret, and a secret sent by a
+    // client is ignored (only `POST /api/v1/lan/regenerate` changes it).
+    let mut preferences =
+        serde_json::to_value(&service.lock_controller().config().preferences).unwrap();
+    preferences["language"] = "en".into();
+    preferences["lan_secret"] = "0123456789abcdef0123456789abcdef".into();
+    let saved = app
+        .clone()
+        .oneshot(
+            authenticated("/api/v1/preferences")
+                .method("POST")
+                .header("Content-Type", "application/json")
+                .body(Body::from(preferences.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved = body_text(saved).await;
+    assert!(
+        !saved.contains(&secret) && !saved.contains("lan_secret"),
+        "{saved}"
+    );
+    let current = service.lock_controller().config().preferences.clone();
+    assert_eq!(current.language, "en");
+    assert_eq!(current.lan_secret, secret, "a client cannot set the secret");
+    // Broadcast SSE status after the edit.
+    let event = published.try_recv().expect("the edit publishes a status");
+    assert!(!event.contains(&secret) && !event.contains("lan_secret"));
+    for entry in service.diagnostics.lock().unwrap().iter() {
+        assert!(!entry.message.contains(&secret), "{}", entry.message);
+    }
+}
+
+async fn first_frame(body: &mut Body) -> String {
+    let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .expect("SSE frame timed out")
+        .unwrap()
+        .unwrap();
+    String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap()
+}
+
+/// C-6: the LAN endpoint is authenticated and builds URLs only while the
+/// ingest listener accepts the LAN.
+#[tokio::test]
+async fn lan_endpoint_lists_lan_urls_only_while_lan_ingest_is_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = api::router(local_service(dir.path()));
+    let refused = local
+        .clone()
+        .oneshot(request("/api/v1/lan").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let off = json_body(
+        local
+            .oneshot(authenticated("/api/v1/lan").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(off["enabled"], false);
+    assert_eq!(off["restart_required"], false);
+    assert_eq!(off["addresses"], serde_json::json!([]));
+    assert_eq!(off["routes"], serde_json::json!([]));
+
+    let dir = tempfile::tempdir().unwrap();
+    let service = lan_service(dir.path());
+    let secret = lan_secret_of(&service);
+    let on = json_body(
+        api::router(service.clone())
+            .oneshot(authenticated("/api/v1/lan").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(on["enabled"], true);
+    assert_eq!(on["configured"], false);
+    assert_eq!(on["restart_required"], true, "preference saved as off");
+    assert_eq!(on["rtmp_port"], 49156);
+    let addresses = on["addresses"].as_array().unwrap();
+    for address in addresses {
+        let ip: std::net::Ipv4Addr = address["ip"].as_str().unwrap().parse().unwrap();
+        assert!(ip.is_private(), "{ip}");
+    }
+    let routes = on["routes"].as_array().unwrap();
+    let config = service.lock_controller().config().clone();
+    assert_eq!(routes.len(), config.routes.len());
+    for (route, configured) in routes.iter().zip(&config.routes) {
+        assert_eq!(route["id"], configured.id.as_str());
+        assert_eq!(route["name"], configured.name.as_str());
+        assert_eq!(route["platform"], configured.platform.as_str());
+        let urls = route["urls"].as_array().unwrap();
+        assert_eq!(urls.len(), addresses.len());
+        for (url, address) in urls.iter().zip(addresses) {
+            assert_eq!(
+                url,
+                &serde_json::json!(format!(
+                    "rtmp://{}:49156/{}~{secret}",
+                    address["ip"].as_str().unwrap(),
+                    configured.local_app
+                ))
+            );
+        }
+        assert_eq!(route["url"], urls.first().cloned().unwrap_or_default());
+    }
+}
+
+/// C-6/SEC2: regeneration is authenticated, saved, and leaves the preferences
+/// revision of open settings forms untouched.
+#[tokio::test]
+async fn lan_secret_regeneration_is_authenticated_saved_and_revision_neutral() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = lan_service(dir.path());
+    let app = api::router(service.clone());
+    let old = lan_secret_of(&service);
+    let revision = service.snapshot().unwrap()["preferences_revision"].clone();
+    let refused = app
+        .clone()
+        .oneshot(
+            request("/api/v1/lan/regenerate")
+                .method("POST")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(lan_secret_of(&service), old);
+    let response = app
+        .clone()
+        .oneshot(
+            authenticated("/api/v1/lan/regenerate")
+                .method("POST")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = json_body(response).await;
+    assert_eq!(view["enabled"], true);
+    let new = lan_secret_of(&service);
+    assert_ne!(new, old);
+    assert!(open_delay_core::is_valid_lan_secret(&new));
+    for route in view["routes"].as_array().unwrap() {
+        for url in route["urls"].as_array().unwrap() {
+            assert!(url.as_str().unwrap().ends_with(&format!("~{new}")));
+        }
+    }
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("config.json")).unwrap()).unwrap();
+    assert_eq!(
+        saved["preferences"]["lan_secret"],
+        new.as_str(),
+        "persisted"
+    );
+    assert_eq!(
+        service.snapshot().unwrap()["preferences_revision"],
+        revision,
+        "a settings form opened before stays current"
+    );
+    for entry in service.diagnostics.lock().unwrap().iter() {
+        assert!(!entry.message.contains(&new) && !entry.message.contains(&old));
+    }
+}
+
+/// T11: a LAN peer retrying without the secret cannot flood the journal.
+#[test]
+fn lan_refusals_are_logged_once_per_address_and_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = lan_service(dir.path());
+    let a: std::net::IpAddr = "192.168.1.20".parse().unwrap();
+    let b: std::net::IpAddr = "192.168.1.21".parse().unwrap();
+    let start = std::time::Instant::now();
+    for second in 0..50 {
+        service.note_lan_refusal(a, start + Duration::from_secs(second));
+    }
+    service.note_lan_refusal(b, start + Duration::from_secs(10));
+    let refusals = |service: &Service| -> Vec<String> {
+        service
+            .diagnostics
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.message.clone())
+            .filter(|message| message.contains("refused"))
+            .collect()
+    };
+    let logged = refusals(&service);
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    assert!(logged[0].contains("192.168.1.20"));
+    assert!(logged[1].contains("192.168.1.21"));
+    service.note_lan_refusal(a, start + open_delay_service::LAN_REFUSAL_WINDOW);
+    let logged = refusals(&service);
+    assert_eq!(logged.len(), 3, "{logged:?}");
+    assert!(
+        logged[2].contains("192.168.1.20") && logged[2].contains("49 more refusals"),
+        "{}",
+        logged[2]
+    );
+}
+
+/// C-6: only private IPv4 addresses of physical-looking adapters are offered.
+#[test]
+fn lan_candidates_skip_loopback_public_ipv6_and_virtual_adapters() {
+    use open_delay_service::is_lan_candidate;
+    let ip = |text: &str| text.parse::<std::net::IpAddr>().unwrap();
+    assert!(is_lan_candidate(ip("192.168.1.10"), "Ethernet"));
+    assert!(is_lan_candidate(ip("10.0.0.2"), "Wi-Fi"));
+    assert!(is_lan_candidate(ip("172.16.4.2"), "eth0"));
+    assert!(is_lan_candidate(ip("192.168.1.10"), "en0"));
+    for (address, name) in [
+        ("127.0.0.1", "Loopback Pseudo-Interface 1"),
+        ("127.0.0.1", "Ethernet"),
+        ("169.254.10.3", "Ethernet"),
+        ("100.64.1.1", "Tailscale"),
+        ("8.8.8.8", "Ethernet"),
+        ("fd00::1", "Ethernet"),
+        ("fe80::1", "Ethernet"),
+        ("172.20.0.1", "vEthernet (WSL (Hyper-V firewall))"),
+        ("172.17.0.1", "vEthernet (Default Switch)"),
+        ("192.168.56.1", "VirtualBox Host-Only Network"),
+        ("192.168.80.1", "VMware Network Adapter VMnet8"),
+        ("172.17.0.1", "docker0"),
+        ("192.168.122.1", "virbr0"),
+        ("192.168.56.1", "vboxnet0"),
+    ] {
+        assert!(!is_lan_candidate(ip(address), name), "{address} on {name}");
+    }
 }

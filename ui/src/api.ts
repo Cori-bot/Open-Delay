@@ -1,6 +1,6 @@
 import type { Command, Preferences, RouteConfig, Status } from './types';
 import { invoke } from '@tauri-apps/api/core';
-import { parseStatus, parseRoutes, parseRouteList, parsePreferences, parseCommandResult, parseSavedPreferences, parseDiagnostics } from './validation';
+import { parseStatus, parseRoutes, parseRouteList, parsePreferences, parseCommandResult, parseSavedPreferences, parseDiagnostics, parseLan } from './validation';
 import { parseOverlayControl } from './overlayControl';
 import type { OverlayState } from './overlayControl';
 import type { OverlayConfig } from './overlay';
@@ -72,6 +72,8 @@ export const api = {
   savePreferences: (preferences: Preferences) => request('/preferences', parseSavedPreferences, preferences),
   command: (value: Omit<Command, 'id'>, id: string = crypto.randomUUID()) => request('/commands', parseCommandResult, { id, ...value }),
   diagnostics: () => request('/diagnostics', parseDiagnostics),
+  lan: (signal?: AbortSignal) => request('/lan', parseLan, undefined, signal),
+  regenerateLan: () => request('/lan/regenerate', parseLan, {}),
 };
 export async function statusEvents(signal: AbortSignal, receive: (status: Status) => void): Promise<void> {
   const response = await fetch(`${await getApiBase()}${base}/events`, { signal, cache: 'no-store', headers: { 'X-OpenDelay-Token': await token(), Accept: 'text/event-stream' } });

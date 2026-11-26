@@ -1,4 +1,4 @@
-import type { CommandResult, Preferences, RouteConfig, RouteStatus, Status } from './types';
+import type { CommandResult, LanInfo, Preferences, RouteConfig, RouteStatus, Status } from './types';
 
 type RecordValue = Record<string, unknown>;
 const object = (value: unknown): value is RecordValue => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -99,4 +99,16 @@ export function parseOverlayStatus(value: unknown): OverlayStatus {
     || !mode(value.mode) || typeof value.overlay_hidden !== 'boolean' || typeof value.is_connected !== 'boolean'
     || value.buffer !== undefined && (!object(value.buffer) || !number(value.buffer.fill_ms) || !number(value.buffer.target_ms))) return invalid('overlay status');
   return value as OverlayStatus;
+}
+
+const lanUrl = (value: unknown) => text(value) && value.length <= 256 && /^rtmp:\/\/[0-9.]+:\d{1,5}\/[A-Za-z0-9_-]+~[A-Za-z0-9]+$/.test(value);
+const ipv4 = (value: unknown) => text(value) && /^(\d{1,3}\.){3}\d{1,3}$/.test(value);
+/** `GET /api/v1/lan` and `POST /api/v1/lan/regenerate` (C-6). */
+export function parseLan(value: unknown): LanInfo {
+  if (!object(value) || !['enabled', 'configured', 'restart_required'].every(key => typeof value[key] === 'boolean') || !port(value.rtmp_port)) invalid('LAN');
+  const { addresses, routes } = value;
+  if (!Array.isArray(addresses) || addresses.length > 32 || !addresses.every(item => object(item) && ipv4(item.ip) && (item.interface === undefined || text(item.interface) && item.interface.length <= 64))) invalid('LAN');
+  if (!Array.isArray(routes) || routes.length > 32 || !routes.every(item => object(item) && ['id', 'name', 'platform'].every(key => text(item[key])) && typeof item.enabled === 'boolean'
+    && (item.url === null || lanUrl(item.url)) && Array.isArray(item.urls) && item.urls.length === addresses.length && item.urls.every(lanUrl))) invalid('LAN');
+  return value as LanInfo;
 }

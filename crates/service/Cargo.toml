@@ -25,6 +25,7 @@ clap = { version = "4", features = ["derive"] }
 thiserror = "2"
 fs2 = "0.4"
 sha2 = "0.10"
+if-addrs = "0.15"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

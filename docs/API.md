@@ -11,12 +11,14 @@ Le port est attribué par l'OS, puis mémorisé. Lire `runtime.json` ou le `serv
 | Méthode | Chemin | Contrat |
 |---|---|---|
 | GET | `/api/v1/health` | Nom, version et `instance_id`, public |
-| GET | `/api/v1/status` | Instantané authentifié : séquence, préférences, routes, état et endpoints réellement liés |
+| GET | `/api/v1/status` | Instantané authentifié : séquence, préférences (sans `lan_secret`), routes, état et endpoints réellement liés |
 | GET | `/api/v1/events` | SSE authentifié `event: status`, instantané initial, séquences croissantes et keepalive ; fermeture à l'arrêt |
 | POST | `/api/v1/commands` | Commande identifiée, réponse `{success,reason,message,status,results}` |
 | GET/POST | `/api/v1/routes` | Lecture `{routes,revision}` ; POST d'une route complète pour ajout/modification, réponse `{success,routes,revision}` |
 | DELETE | `/api/v1/routes/:id` | Suppression hors stream ; Twitch par défaut conservée |
-| GET/POST | `/api/v1/preferences` | Lecture directe avec en-tête `ETag` ; POST complet, conditionnel si `If-Match` (ou champ `revision`), réponse `{success,restart_required,revision,preferences}` |
+| GET/POST | `/api/v1/preferences` | Lecture directe (sans `lan_secret`) avec en-tête `ETag` ; POST complet, conditionnel si `If-Match` (ou champ `revision`), réponse `{success,restart_required,revision,preferences}` ; un `lan_secret` envoyé est ignoré |
+| GET | `/api/v1/lan` | Entrée réseau local (C-6) : `{enabled,configured,restart_required,rtmp_port,addresses,routes}` ; seul endroit où le secret LAN apparaît (dans les URLs) |
+| POST | `/api/v1/lan/regenerate` | Nouveau secret LAN, enregistré ; réponse identique à `GET /api/v1/lan` |
 | GET | `/api/v1/overlay-status` | État public expurgé, aucune route/clé/préférence/URL upstream |
 | GET | `/api/v1/diagnostics` | Version, statut, capacités et journaux bornés expurgés |
 | POST | `/api/v1/shutdown` | Arrêt propre authentifié du moteur headless |
@@ -39,6 +41,27 @@ Sans sélection explicite, les commandes média ciblent les routes connectées i
 
 Une route est `{id,name,platform,local_app,upstream_url,enabled,include_in_group}`. Aucun champ stream key. URL RTMP(S) de serveur sans credentials/query/fragment ; identité et chemin local uniques. Modification/suppression interdite pendant une session.
 
+### Entrée réseau local (`/api/v1/lan`, K3/C-6)
+
+Quand **Autoriser l'entrée RTMP depuis le réseau local** (`preferences.lan_ingest`) est actif au démarrage du moteur, l'entrée RTMP écoute sur toutes les interfaces IPv4 (`0.0.0.0`) ; l'API, le dock et l'overlay restent sur `127.0.0.1`. Un éditeur OBS non loopback doit publier sur `rtmp://<IP-LAN>:<rtmp_port>/<local_app>~<lan_secret>` avec sa clé de stream habituelle ; sans le bon secret la connexion est refusée (`NetConnection.Connect.Rejected`) avant d'occuper la route. OBS sur la même machine garde l'adresse `rtmp://127.0.0.1:<rtmp_port>/<local_app>`.
+
+`GET /api/v1/lan` (authentifié) :
+
+```json
+{"enabled":true,"configured":true,"restart_required":false,"rtmp_port":1935,
+ "addresses":[{"ip":"192.168.1.20","interface":"Ethernet"}],
+ "routes":[{"id":"twitch","name":"Twitch","platform":"twitch","enabled":true,
+   "url":"rtmp://192.168.1.20:1935/twitch~<secret>","urls":["rtmp://192.168.1.20:1935/twitch~<secret>"]}]}
+```
+
+- `enabled` : l'écoute LAN est réellement ouverte (état du démarrage) ; `configured` : préférence enregistrée ; `restart_required` : les deux diffèrent (redémarrer le moteur). Tant que `enabled` est faux, `addresses` et `routes` sont vides : aucune URL (donc aucun secret) n'est renvoyée.
+- `addresses` : IPv4 privées (RFC 1918) des interfaces actives de cette machine, lues dans la table locale des interfaces (aucun trafic réseau). Sont exclus : loopback, adresses APIPA `169.254.x.x`, adresses publiques ou CGNAT, interfaces point à point (VPN) et adaptateurs virtuels évidents d'après leur nom (`vEthernet`/Hyper-V/WSL, VirtualBox, VMware, Docker, `vmnet*`, `vboxnet*`, `virbr*`, `br-*`, `veth*`). IPv6 n'est jamais proposé : l'écoute LAN est IPv4 seulement. `interface` est le nom de la carte (absent s'il est vide).
+- `routes[].urls` suit l'ordre de `addresses` ; `url` est la première (ou `null` sans adresse).
+
+`POST /api/v1/lan/regenerate` (authentifié, corps ignoré) remplace le secret, l'enregistre dans `config.json` puis renvoie la même vue. Les éditeurs LAN déjà connectés continuent leur envoi ; seules les nouvelles connexions doivent utiliser la nouvelle URL. La régénération ne change pas `preferences_revision` (le secret est exclu de la révision).
+
+Le secret n'apparaît ni dans `status`, ni dans les événements SSE, ni dans les réponses de `commands`, `preferences` ou `diagnostics`, ni dans `overlay-status`, ni dans les journaux. Un refus LAN est journalisé (adresse de l'éditeur, jamais l'application demandée) au plus une fois par adresse et par minute ; l'entrée suivante indique combien de refus ont été regroupés.
+
 ### Identité d'instance
 
 `instance_id` (32 caractères hexadécimaux) identifie un moteur démarré : il change à chaque démarrage, y compris un redémarrage dans la même application, sur le même port et avec le même PID (`runtime.json` identique), et reste stable pendant toute la vie de ce moteur. Il est renvoyé par `health` (public, sans jeton), `session`, `status` et chaque événement SSE `status`. Il est dérivé à sens unique du jeton de session et ne permet pas de le retrouver.
@@ -47,7 +70,7 @@ Un client mémorise l'`instance_id` de sa session. S'il voit une autre valeur, r
 
 ### Révisions de configuration
 
-`status` (et chaque événement SSE) porte `routes_revision` et `preferences_revision` : une empreinte hexadécimale du contenu courant des routes et des préférences. Deux contenus identiques donnent la même révision, quel que soit le client ou la commande (`set_mode`) qui les a modifiés. `GET /api/v1/routes` et les réponses d'écriture des routes renvoient la même valeur dans `revision` : un client recharge sa liste dès que `status.routes_revision` diffère de la révision lue, y compris quand seuls `local_app` ou `upstream_url` ont changé.
+`status` (et chaque événement SSE) porte `routes_revision` et `preferences_revision` : une empreinte hexadécimale du contenu courant des routes et des préférences (secret LAN exclu). Deux contenus identiques donnent la même révision, quel que soit le client ou la commande (`set_mode`) qui les a modifiés. `GET /api/v1/routes` et les réponses d'écriture des routes renvoient la même valeur dans `revision` : un client recharge sa liste dès que `status.routes_revision` diffère de la révision lue, y compris quand seuls `local_app` ou `upstream_url` ont changé.
 
 `GET /api/v1/preferences` renvoie la révision dans l'en-tête `ETag` (`"<revision>"`, exposé en CORS). Un `POST /api/v1/preferences` accompagné de `If-Match: "<revision>"` (ou, à défaut, d'un champ `"revision"` dans le corps) n'est appliqué que si les préférences n'ont pas changé depuis cette lecture ; sinon le moteur répond `409` `{success:false,reason:"preferences_conflict",revision,message}` sans rien écrire. Le client relit alors les préférences, réapplique uniquement les champs que l'utilisateur a modifiés et réessaie. Sans `If-Match` ni `revision` (ou avec `If-Match: *`), l'écriture reste inconditionnelle, comme pour les clients antérieurs et le plugin Stream Deck.
 

@@ -10,6 +10,7 @@ Symptôme → cause probable → action. Les messages techniques du moteur sont 
 - [Reconnexion](#reconnexion)
 - [Ports](#ports)
 - [Pare-feu](#pare-feu)
+- [OBS sur un autre PC (LAN)](#obs-sur-un-autre-pc-lan)
 - [SmartScreen à l'installation](#smartscreen-à-linstallation)
 
 ## Sortie refusée (codec)
@@ -70,7 +71,18 @@ Open-Delay n'utilise pas de port fixe : les adresses affichées correspondent to
 | Fonctionnement sur un seul PC | L'API, le dock, l'overlay et l'entrée RTMP écoutent uniquement sur `127.0.0.1` | Aucune règle de pare-feu nécessaire |
 | Un second PC (PC de stream séparé) ne parvient pas à envoyer vers Open-Delay | L'entrée réseau local est désactivée par défaut, ou le pare-feu Windows bloque le port RTMP | Activez **Paramètres → Réseau local → Autoriser l'entrée RTMP depuis le réseau local**, redémarrez le moteur, autorisez Open-Delay sur les **réseaux privés** si Windows le demande. Seule l'entrée média est exposée ; le contrôle reste limité à ce PC |
 
-L'adresse LAN à saisir sur l'autre PC n'est pas encore affichée dans l'application (prévu) : utilisez l'adresse IP locale de ce PC avec le port RTMP affiché.
+## OBS sur un autre PC (LAN)
+
+Mise en place : [OBS Studio → OBS sur un autre PC (LAN)](obs-studio.md#7-obs-sur-un-autre-pc-lan). Les adresses LAN apparaissent page **Multi-stream** quand l'entrée réseau local est active.
+
+| Symptôme | Cause | Action |
+|---|---|---|
+| Le panneau indique **Redémarrez le moteur pour ouvrir l'entrée RTMP au réseau local** | Le réglage est enregistré mais le moteur tourne encore avec l'ancienne écoute | Redémarrez le moteur (ou l'application) |
+| **Aucune adresse réseau local trouvée** | Pas d'adresse IPv4 privée (`192.168.x.x`, `10.x.x.x`, `172.16–31.x.x`) sur une carte Ethernet/Wi-Fi active ; les cartes virtuelles (WSL/Hyper-V, VirtualBox, VMware, Docker) et VPN sont ignorées | Reliez le PC au réseau local, puis **Actualiser** (*Refresh*) |
+| Plusieurs adresses proposées | Plusieurs cartes réseau actives | Choisissez dans **Adresse de cet ordinateur** celle du réseau partagé avec le PC d'OBS |
+| OBS distant : connexion refusée immédiatement, journal `LAN publisher <IP> refused: missing or invalid LAN secret` | Adresse sans `~<secret>`, secret mal recopié ou secret régénéré depuis | Recopiez l'adresse LAN complète depuis la carte de la destination. Les refus répétés d'une même adresse sont regroupés : une entrée par minute au plus, avec le nombre de refus non journalisés |
+| OBS distant : délai dépassé, aucune entrée dans le journal | Pare-feu Windows ou réseau de type **Public** | Autorisez Open-Delay sur les **réseaux privés** et passez le réseau en **Privé** dans Windows |
+| Après **Régénérer le secret LAN**, un OBS distant ne se reconnecte plus | L'ancienne adresse n'est plus valable pour une nouvelle connexion (l'envoi déjà en cours n'est pas coupé) | Copiez la nouvelle adresse LAN dans l'OBS distant |
 
 ## SmartScreen à l'installation
 

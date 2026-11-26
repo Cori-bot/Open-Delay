@@ -74,6 +74,7 @@ fn service_with(
             open_delay_service::overlay::OverlayControl::load(dir.join("overlay.json")).unwrap(),
         )),
         diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        lan: Default::default(),
     }
 }
 
@@ -1432,6 +1433,60 @@ async fn k3_regenerated_secret_applies_to_new_lan_connections() {
         .await
         .expect("the new secret is accepted");
     wait_connected(&lan.service, true).await;
+    lan.shutdown().await;
+}
+
+/// T11: a LAN publisher already streaming keeps its session when the secret is
+/// regenerated through the service (API path); the next connection needs the new one.
+#[tokio::test]
+async fn t11_regeneration_keeps_connected_lan_publishers() {
+    let lan = LanIngest::new().await;
+    let old = lan.secret();
+    let _streaming = try_publish(lan.connect_lan().await, &format!("custom~{old}"))
+        .await
+        .expect("admitted with the current secret");
+    let generation = wait_connected(&lan.service, true).await.generation;
+    lan.service.regenerate_lan_secret().await.unwrap();
+    let new = lan.secret();
+    assert_ne!(new, old);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let status = route_status(&lan.service);
+    assert!(status.is_connected, "the existing LAN session is not cut");
+    assert_eq!(status.generation, generation);
+    assert_eq!(
+        try_publish(lan.connect_lan().await, &format!("custom~{old}"))
+            .await
+            .err()
+            .as_deref(),
+        Some("NetConnection.Connect.Rejected"),
+        "new connections need the new secret"
+    );
+    assert!(
+        lan.diagnostics()
+            .iter()
+            .any(|message| message.contains("invalid LAN secret")),
+        "refused for its secret, not for the occupied route"
+    );
+    lan.shutdown().await;
+}
+
+/// T11: repeated refusals from one LAN address give one diagnostic per window.
+#[tokio::test]
+async fn t11_repeated_lan_refusals_are_grouped_in_the_journal() {
+    let lan = LanIngest::new().await;
+    for _ in 0..8 {
+        let refused = try_publish(lan.connect_lan().await, "custom~wrong").await;
+        assert_eq!(
+            refused.err().as_deref(),
+            Some("NetConnection.Connect.Rejected")
+        );
+    }
+    let refusals: Vec<_> = lan
+        .diagnostics()
+        .into_iter()
+        .filter(|message| message.contains("refused"))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
     lan.shutdown().await;
 }
 

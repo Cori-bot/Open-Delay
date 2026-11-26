@@ -56,8 +56,9 @@ pub struct Preferences {
     /// (`{local_app}~{lan_secret}`). A payload without this field deserializes
     /// to an empty string, which `Controller::set_preferences` treats as "keep
     /// the current secret" and `Config::load_recovering` replaces with a fresh
-    /// one; it is never persisted empty (validation refuses it).
-    #[serde(default)]
+    /// one; it is never persisted empty (validation refuses it). An empty value
+    /// (status snapshots) is not serialized at all.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lan_secret: String,
 }
 /// Fresh LAN secret: UUID v4 rendered without dashes (32 alphanumerics).

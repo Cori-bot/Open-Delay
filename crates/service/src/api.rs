@@ -215,6 +215,8 @@ pub fn router(service: Service) -> Router {
             get(preferences).post(save_preferences),
         )
         .route("/api/v1/diagnostics", get(diagnostics))
+        .route("/api/v1/lan", get(lan))
+        .route("/api/v1/lan/regenerate", post(regenerate_lan))
         .route("/api/v1/shutdown", post(shutdown))
         .fallback_service(assets)
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -444,10 +446,26 @@ fn etag(revision: &str) -> HeaderValue {
 }
 /// `reason` of the 409 answered when a conditional preferences write is stale.
 const PREFERENCES_CONFLICT: &str = "preferences_conflict";
+async fn lan(State(service): State<Service>) -> Response {
+    let view = tokio::task::spawn_blocking(move || service.lan_view()).await;
+    match view {
+        Ok(view) => Json(view).into_response(),
+        Err(_) => failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "LAN addresses unavailable",
+        ),
+    }
+}
+async fn regenerate_lan(State(service): State<Service>) -> Response {
+    match service.regenerate_lan_secret().await {
+        Ok(()) => lan(State(service)).await,
+        Err(error) => edit_response(Err(error)),
+    }
+}
 async fn preferences(State(service): State<Service>) -> Response {
     let preferences = service.lock_controller().config().preferences.clone();
-    let revision = crate::revision_of(&preferences);
-    let mut response = Json(preferences).into_response();
+    let revision = crate::preferences_revision(&preferences);
+    let mut response = Json(crate::public_preferences(&preferences)).into_response();
     response.headers_mut().insert(header::ETAG, etag(&revision));
     response
 }
@@ -480,7 +498,12 @@ async fn save_preferences(
 ) -> Response {
     let expected = expected_revision(&headers, &body);
     let preferences: Preferences = match serde_json::from_value(body) {
-        Ok(preferences) => preferences,
+        // SEC2: this write never sets the LAN secret (`POST /api/v1/lan/regenerate`
+        // does); an empty one keeps the current secret.
+        Ok(preferences) => Preferences {
+            lan_secret: String::new(),
+            ..preferences
+        },
         Err(error) => {
             return failure(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -492,7 +515,7 @@ async fn save_preferences(
         .edit_config(move |c| {
             // Checked inside the edit: the write gate makes check-and-save atomic.
             if let Some(expected) = &expected {
-                if &crate::revision_of(&c.config().preferences) != expected {
+                if &crate::preferences_revision(&c.config().preferences) != expected {
                     return Err(PREFERENCES_CONFLICT.into());
                 }
             }
@@ -507,11 +530,12 @@ async fn save_preferences(
                 || old.lan_ingest != new.lan_ingest
                 || old.disk_bytes != new.disk_bytes
                 || old.cache_bytes != new.cache_bytes;
-            json!({"success":true,"restart_required":restart,"revision":crate::revision_of(new),"preferences":after.preferences})
+            json!({"success":true,"restart_required":restart,"revision":crate::preferences_revision(new),"preferences":crate::public_preferences(new)})
         });
     match result {
         Err(crate::EditError::Rejected(reason)) if reason == PREFERENCES_CONFLICT => {
-            let current = crate::revision_of(&service.lock_controller().config().preferences);
+            let current =
+                crate::preferences_revision(&service.lock_controller().config().preferences);
             let mut response = (
                 StatusCode::CONFLICT,
                 Json(json!({"success":false,"reason":PREFERENCES_CONFLICT,"revision":current,"message":"Preferences changed since they were read; reload them and retry"})),

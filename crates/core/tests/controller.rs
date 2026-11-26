@@ -824,6 +824,22 @@ fn k3_lan_secret_is_generated_valid_and_regenerable() {
     }
 }
 
+/// SEC2/T11: statuses (SSE, command responses, diagnostics) never carry the
+/// LAN secret; the configuration still saves it.
+#[test]
+fn t11_status_never_serializes_the_lan_secret() {
+    let config = Config::initial();
+    let secret = config.preferences.lan_secret.clone();
+    let mut c = Controller::new(config).unwrap();
+    let status = serde_json::to_string(&c.snapshot()).unwrap();
+    assert!(!status.contains(&secret) && !status.contains("lan_secret"));
+    let result = c.execute(command("live", Action::GoLive));
+    let result = serde_json::to_string(&result).unwrap();
+    assert!(!result.contains(&secret) && !result.contains("lan_secret"));
+    let saved = serde_json::to_string(c.config()).unwrap();
+    assert!(saved.contains(&format!("\"lan_secret\":\"{secret}\"")));
+}
+
 #[test]
 fn k3_config_without_lan_secret_gets_one_persisted_on_load() {
     let dir = tempfile::tempdir().unwrap();

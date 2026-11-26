@@ -39,6 +39,98 @@ pub struct Service {
     pub rtmp_port: u16,
     pub overlay: Arc<Mutex<overlay::OverlayControl>>,
     pub diagnostics: Arc<Mutex<std::collections::VecDeque<DiagnosticEntry>>>,
+    /// LAN ingest state of this running engine (C-6, SEC2).
+    pub lan: Arc<LanState>,
+}
+
+/// Refused LAN publishers are logged at most once per address and window.
+pub const LAN_REFUSAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+const LAN_REFUSAL_ADDRESSES: usize = 1024;
+
+/// LAN ingest state that lives as long as one running engine.
+#[derive(Default)]
+pub struct LanState {
+    /// Whether the RTMP listener was bound on every interface at startup. A saved
+    /// `lan_ingest` preference only takes effect at the next start.
+    pub bound: bool,
+    /// Per address: start of the current logging window and refusals not logged in it.
+    refusals: Mutex<std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>>,
+}
+impl LanState {
+    pub fn new(bound: bool) -> Self {
+        Self {
+            bound,
+            ..Self::default()
+        }
+    }
+}
+
+/// One address of this computer that LAN publishers can reach.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct LanAddress {
+    pub ip: std::net::Ipv4Addr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+}
+
+/// Adapter names of virtual switches, VM host-only networks and container
+/// bridges (Windows friendly names, Linux/macOS interface names): their private
+/// addresses are not reachable from another computer of the LAN.
+const VIRTUAL_ADAPTER_WORDS: [&str; 7] = [
+    "vethernet",
+    "hyper-v",
+    "wsl",
+    "virtualbox",
+    "vmware",
+    "docker",
+    "loopback",
+];
+const VIRTUAL_ADAPTER_PREFIXES: [&str; 5] = ["vmnet", "vboxnet", "virbr", "br-", "veth"];
+
+/// Whether an interface address is worth showing as a LAN ingest address:
+/// a private IPv4 (RFC 1918) on an adapter that is not an obvious virtual one.
+/// IPv6 is never offered: the ingest listener binds IPv4 only (`0.0.0.0`).
+pub fn is_lan_candidate(ip: std::net::IpAddr, interface: &str) -> bool {
+    let std::net::IpAddr::V4(ip) = ip else {
+        return false;
+    };
+    let name = interface.to_ascii_lowercase();
+    ip.is_private()
+        && !VIRTUAL_ADAPTER_WORDS.iter().any(|word| name.contains(word))
+        && !VIRTUAL_ADAPTER_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+/// Private IPv4 addresses of this computer, read from the local interface table
+/// (no network traffic). Wired and Wi-Fi adapters come first, in table order.
+pub fn lan_addresses() -> Vec<LanAddress> {
+    let interfaces = match if_addrs::get_if_addrs() {
+        Ok(interfaces) => interfaces,
+        Err(_) => return Vec::new(),
+    };
+    let mut addresses: Vec<LanAddress> = Vec::new();
+    for interface in interfaces {
+        if !interface.is_oper_up() || interface.is_p2p() {
+            continue;
+        }
+        let ip = interface.ip();
+        if !is_lan_candidate(ip, &interface.name) {
+            continue;
+        }
+        let std::net::IpAddr::V4(ip) = ip else {
+            continue;
+        };
+        if addresses.iter().any(|known| known.ip == ip) {
+            continue;
+        }
+        let name = interface.name.trim();
+        addresses.push(LanAddress {
+            ip,
+            interface: (!name.is_empty()).then(|| name.chars().take(64).collect()),
+        });
+    }
+    addresses
 }
 
 pub struct RunningService {
@@ -90,6 +182,25 @@ pub fn revision_of<T: serde::Serialize>(value: &T) -> String {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
     });
     format!("{hash:016x}")
+}
+
+/// Revision of the preferences as clients see them: computed without the LAN
+/// secret, so a regenerated secret never makes a settings form stale and the
+/// revision reveals nothing about it.
+pub fn preferences_revision(preferences: &open_delay_core::Preferences) -> String {
+    let mut visible = preferences.clone();
+    visible.lan_secret.clear();
+    revision_of(&visible)
+}
+
+/// Preferences as returned to API clients: without the LAN secret (SEC2), which
+/// only `GET /api/v1/lan` exposes. A write without it keeps the current one.
+pub fn public_preferences(preferences: &open_delay_core::Preferences) -> serde_json::Value {
+    let mut value = serde_json::to_value(preferences).unwrap_or_default();
+    if let Some(object) = value.as_object_mut() {
+        object.remove("lan_secret");
+    }
+    value
 }
 
 /// Why a configuration edit did not complete.
@@ -239,6 +350,112 @@ impl Service {
         .await
         .map_err(|e| EditError::NotSaved(format!("configuration writer interrupted: {e}")))?
     }
+    /// Logs a refused LAN publisher at most once per address and
+    /// `LAN_REFUSAL_WINDOW`; the next entry counts the refusals left out.
+    pub fn record_lan_refusal(&self, ip: std::net::IpAddr) {
+        self.note_lan_refusal(ip, std::time::Instant::now());
+    }
+    /// Test seam of `record_lan_refusal` with an explicit clock.
+    #[doc(hidden)]
+    pub fn note_lan_refusal(&self, ip: std::net::IpAddr, now: std::time::Instant) {
+        let left_out = {
+            let mut refusals = self
+                .lan
+                .refusals
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some((start, left_out)) = refusals.get_mut(&ip) {
+                if now.saturating_duration_since(*start) < LAN_REFUSAL_WINDOW {
+                    *left_out = left_out.saturating_add(1);
+                    return;
+                }
+            }
+            if refusals.len() >= LAN_REFUSAL_ADDRESSES {
+                refusals.retain(|_, (start, _)| {
+                    now.saturating_duration_since(*start) < LAN_REFUSAL_WINDOW
+                });
+                if refusals.len() >= LAN_REFUSAL_ADDRESSES {
+                    refusals.clear();
+                }
+            }
+            refusals
+                .insert(ip, (now, 0))
+                .map(|(_, left_out)| left_out)
+                .unwrap_or(0)
+        };
+        // Never log the requested application: it carries the proof.
+        let mut message = format!("LAN publisher {ip} refused: missing or invalid LAN secret");
+        if left_out > 0 {
+            message.push_str(&format!(
+                " ({left_out} more refusals from this address were not logged)"
+            ));
+        }
+        self.record("warning", &message);
+    }
+    /// Generates a LAN secret and saves it. Publishers already connected keep
+    /// streaming; only new LAN connections must use the new secret.
+    pub async fn regenerate_lan_secret(&self) -> Result<(), EditError> {
+        let secret = open_delay_core::generate_lan_secret();
+        self.edit_config(move |controller| {
+            let mut preferences = controller.config().preferences.clone();
+            preferences.lan_secret.clone_from(&secret);
+            controller
+                .update_preferences(preferences)
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+        self.record(
+            "info",
+            "LAN secret regenerated; remote OBS must use the new LAN address",
+        );
+        Ok(())
+    }
+    /// `GET /api/v1/lan`: the LAN ingest addresses of every route. URLs (which
+    /// carry the LAN secret) are only built while the listener accepts the LAN.
+    pub fn lan_view(&self) -> serde_json::Value {
+        let (configured, secret, routes) = {
+            let controller = self.lock_controller();
+            let config = controller.config();
+            (
+                config.preferences.lan_ingest,
+                config.preferences.lan_secret.clone(),
+                config.routes.clone(),
+            )
+        };
+        let enabled = self.lan.bound;
+        let addresses = if enabled { lan_addresses() } else { Vec::new() };
+        let routes: Vec<_> = if enabled {
+            routes
+                .iter()
+                .map(|route| {
+                    let url = |ip: &std::net::Ipv4Addr| {
+                        format!(
+                            "rtmp://{ip}:{}/{}~{secret}",
+                            self.rtmp_port, route.local_app
+                        )
+                    };
+                    serde_json::json!({
+                        "id": route.id,
+                        "name": route.name,
+                        "platform": route.platform,
+                        "enabled": route.enabled,
+                        "url": addresses.first().map(|address| url(&address.ip)),
+                        "urls": addresses.iter().map(|address| url(&address.ip)).collect::<Vec<_>>(),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        serde_json::json!({
+            "enabled": enabled,
+            "configured": configured,
+            "restart_required": configured != enabled,
+            "rtmp_port": self.rtmp_port,
+            "addresses": addresses,
+            "routes": routes,
+        })
+    }
     pub fn record(&self, level: &str, message: &str) {
         let seconds = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -288,7 +505,7 @@ impl Service {
             (
                 controller.snapshot(),
                 revision_of(&config.routes),
-                revision_of(&config.preferences),
+                preferences_revision(&config.preferences),
             )
         };
         let mut value = match serde_json::to_value(status) {
@@ -366,6 +583,7 @@ async fn start_with_config(
     let (mut config, warning) = load(&config_path);
     config.validate()?;
     clean_abandoned_history(&data_dir)?;
+    let lan_bound = config.preferences.lan_ingest;
     let api = bind_available(std::net::Ipv4Addr::LOCALHOST, config.preferences.api_port).await?;
     let ingest_ip = if config.preferences.lan_ingest {
         std::net::Ipv4Addr::UNSPECIFIED
@@ -400,6 +618,7 @@ async fn start_with_config(
             data_dir.join("overlay.json"),
         )?)),
         diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        lan: Arc::new(LanState::new(lan_bound)),
     };
     let runtime_path = data_dir.join("runtime.json");
     std::fs::write(

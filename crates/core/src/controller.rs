@@ -438,7 +438,12 @@ impl Controller {
             effective_delay_ms: effective,
             transition_in_progress: transition,
             routes,
-            preferences: self.config.preferences.clone(),
+            // SEC2: statuses reach SSE, command responses and diagnostics; the
+            // LAN secret stays in the configuration (it serializes only when set).
+            preferences: Preferences {
+                lan_secret: String::new(),
+                ..self.config.preferences.clone()
+            },
             worst_route_state,
             route_state_counts,
             retention_ms: self.retention_ms(),
