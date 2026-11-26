@@ -36,6 +36,9 @@ const PUBLISHER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONTEXT_BYTES: usize = 1024 * 1024;
 const MAX_PACKET_BYTES: usize = 8 * 1024 * 1024;
 const ACK_WINDOW: u32 = 5_000_000;
+/// R21: concurrent publisher connections per peer class (handshake included).
+const LOOPBACK_PUBLISHERS: usize = 32;
+const LAN_PUBLISHERS: usize = 8;
 const RETRY_SECONDS: [u64; 6] = [1, 2, 4, 8, 15, 30];
 const UPSTREAM_TRANSPORT_FAILED: &str = "Upstream transport failed";
 const UPSTREAM_REJECTED: &str = "Upstream publication was rejected or stopped";
@@ -241,14 +244,11 @@ struct SessionHandle {
 type Sessions = Arc<Mutex<HashMap<String, SessionHandle>>>;
 
 fn admit_route(
-    controller: &Mutex<open_delay_core::Controller>,
+    controller: &mut open_delay_core::Controller,
     shutdown: &CancellationToken,
     route_id: &str,
 ) -> EngineResult<(u64, bool)> {
-    let mut controller = controller
-        .lock()
-        .map_err(|_| Fault("Controller unavailable"))?;
-    // The updater checks idle state and cancels shutdown under this same lock.
+    // The caller holds the controller lock. The updater checks idle state and cancels shutdown under this same lock.
     // A publisher queued behind that check must never become an active route.
     if shutdown.is_cancelled() {
         return Err(Fault("Local engine is stopping"));
@@ -311,12 +311,33 @@ fn dispatch_actions(sessions: &Sessions, actions: Vec<TimelineAction>) -> Engine
 
 /// All connection work is owned by this server and joined during shutdown.
 pub async fn serve(listener: TcpListener, service: Service) {
-    serve_ingest(listener, service).await
+    serve_ingest(listener, service, is_loopback_peer).await
 }
 
-pub(crate) async fn serve_ingest<L: Ingest>(listener: L, service: Service) {
+/// Test seam: `is_loopback` decides which peers may publish without the LAN
+/// secret, so LAN admission is testable on a machine without a LAN address.
+#[doc(hidden)]
+pub async fn serve_with_loopback_check(
+    listener: TcpListener,
+    service: Service,
+    is_loopback: fn(std::net::IpAddr) -> bool,
+) {
+    serve_ingest(listener, service, is_loopback).await
+}
+
+fn is_loopback_peer(ip: std::net::IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
+}
+
+pub(crate) async fn serve_ingest<L: Ingest>(
+    listener: L,
+    service: Service,
+    is_loopback: fn(std::net::IpAddr) -> bool,
+) {
     let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
-    let permits = Arc::new(Semaphore::new(32));
+    // R21: separate pools, so idle LAN sockets never take a place of local OBS.
+    let loopback_permits = Arc::new(Semaphore::new(LOOPBACK_PUBLISHERS));
+    let lan_permits = Arc::new(Semaphore::new(LAN_PUBLISHERS));
     let mut tasks = JoinSet::new();
     let mut dispatcher = tokio::time::interval(Duration::from_millis(20));
     dispatcher.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -342,19 +363,20 @@ pub(crate) async fn serve_ingest<L: Ingest>(listener: L, service: Service) {
                         continue;
                     }
                 };
-                let Ok(permit)=permits.clone().try_acquire_owned() else {drop(socket);continue;};
+                let Ok(peer)=socket.peer_addr() else {drop(socket);continue;};
+                let lan_peer=(!is_loopback(peer.ip())).then_some(peer.ip());
+                let pool=if lan_peer.is_some() {&lan_permits} else {&loopback_permits};
+                let Ok(permit)=pool.clone().try_acquire_owned() else {drop(socket);continue;};
                 let child=service.clone();let registry=sessions.clone();
-                tasks.spawn(async move {let _permit=permit;let _=publisher(socket,child,registry).await;});
+                tasks.spawn(async move {let _permit=permit;let _=publisher(socket,child,registry,lan_peer).await;});
             }
             _=dispatcher.tick()=>{
-                // Keep accepting and joining sessions even if the controller is
-                // unusable; report the failure once instead of silently stopping.
+                // S4: a poisoned controller is recovered (and reported as degraded)
+                // so delay commands keep reaching active routes.
                 // Admission locks the registry before the controller. Release
                 // the controller guard before dispatch takes the registry.
-                let actions=service.controller.lock()
-                    .map(|mut controller|controller.drain_actions())
-                    .map_err(|_|Fault("Controller unavailable"));
-                let dispatched=actions.and_then(|actions|dispatch_actions(&sessions,actions));
+                let actions=service.lock_controller().drain_actions();
+                let dispatched=dispatch_actions(&sessions,actions);
                 match dispatched {
                     Err(fault) if !dispatch_failure_reported=>{
                         service.record("error",&format!("Timeline command dispatch stopped: {fault}; delay commands cannot reach active routes"));
@@ -423,10 +445,12 @@ impl TrackCadence {
     }
 }
 
+/// `lan_peer` is the address of a non-loopback publisher (contract K3).
 async fn publisher(
     mut socket: TcpStream,
     service: Service,
     sessions: Sessions,
+    lan_peer: Option<std::net::IpAddr>,
 ) -> EngineResult<()> {
     let _ = socket.set_nodelay(true);
     tokio::select! {
@@ -436,7 +460,10 @@ async fn publisher(
         }
     }
     let (read, write_half) = socket.into_split();
-    let mut reader = ChunkReader::new(read);
+    let mut reader = match lan_peer {
+        Some(_) => ChunkReader::with_max_partial_bytes(read, rtmp::LAN_MAX_PARTIAL_BYTES),
+        None => ChunkReader::new(read),
+    };
     let mut writer = ChunkWriter::new(write_half);
     let mut route = None;
     let mut published = None;
@@ -468,18 +495,44 @@ async fn publisher(
                     .and_then(|v| v.get("app"))
                     .and_then(Value::as_str)
                     .ok_or(Fault("Publisher connect requires an application path"))?;
-                let local_app = app.split('?').next().unwrap_or(app).trim_matches('/');
-                let chosen = {
-                    let controller = service
-                        .controller
-                        .lock()
-                        .map_err(|_| Fault("Controller unavailable"))?;
-                    controller
-                        .config()
-                        .routes
-                        .iter()
-                        .find(|r| r.local_app == local_app && r.enabled)
-                        .cloned()
+                let requested = app.split('?').next().unwrap_or(app).trim_matches('/');
+                let authorized = {
+                    let controller = service.lock_controller();
+                    let config = controller.config();
+                    // Read at every connect: a regenerated secret applies at once.
+                    admitted_app(
+                        requested,
+                        &config.preferences.lan_secret,
+                        lan_peer.is_some(),
+                    )
+                    .map(|local_app| {
+                        config
+                            .routes
+                            .iter()
+                            .find(|r| r.local_app == local_app && r.enabled)
+                            .cloned()
+                    })
+                };
+                let Some(chosen) = authorized else {
+                    // Never log the requested application: it carries the proof.
+                    service.record(
+                        "warning",
+                        &format!(
+                            "LAN publisher {} refused: missing or invalid LAN secret",
+                            lan_peer.map(|ip| ip.to_string()).unwrap_or_default()
+                        ),
+                    );
+                    write(
+                        &mut writer,
+                        &rtmp::on_status(
+                            0,
+                            "NetConnection.Connect.Rejected",
+                            "LAN publishing requires the LAN secret",
+                        )
+                        .map_err(|_| Fault("Command encoding failed"))?,
+                    )
+                    .await?;
+                    return Err(Fault("LAN publisher refused: invalid LAN secret"));
                 };
                 let Some(chosen) = chosen else {
                     write(
@@ -584,7 +637,7 @@ async fn publisher(
             // publisher cannot increment generation before proving the same
             // ephemeral publish name as the currently active session.
             let (generation, restore_delay) =
-                admit_route(&service.controller, &service.shutdown, &route.id)?;
+                admit_route(&mut service.lock_controller(), &service.shutdown, &route.id)?;
             if let Some(previous) = registry.insert(
                 route.id.clone(),
                 SessionHandle {
@@ -703,7 +756,8 @@ async fn publisher(
             ),
         );
     }
-    if let Ok(mut controller) = service.controller.lock() {
+    {
+        let mut controller = service.lock_controller();
         match result {
             Err(fault) => {
                 let _ = controller.disconnect_with_error(&route.id, generation, fault.0.into());
@@ -712,14 +766,6 @@ async fn publisher(
                 let _ = controller.disconnect(&route.id, generation);
             }
         }
-    } else {
-        service.record(
-            "error",
-            &format!(
-                "Route {}: controller unavailable during publisher cleanup",
-                route.id
-            ),
-        );
     }
     if let Ok(mut history) = service.history.index() {
         history.remove_route(&route.id, generation);
@@ -779,6 +825,25 @@ fn record_output_join_error(service: &Service, id: &str, error: tokio::task::Joi
         "was cancelled"
     };
     service.record("error", &format!("Route {id}: playback task {outcome}"));
+}
+
+/// K3: the local application a publisher may use. Non-loopback peers must
+/// name `{local_app}~{lan_secret}`; loopback peers may use either form.
+fn admitted_app<'a>(requested: &'a str, lan_secret: &str, lan: bool) -> Option<&'a str> {
+    match requested.rsplit_once('~') {
+        Some((local_app, proof)) if same_lan_secret(proof, lan_secret) => Some(local_app),
+        _ if lan => None,
+        _ => Some(requested),
+    }
+}
+
+/// Constant time in the secret content: both sides are compared as digests.
+fn same_lan_secret(proof: &str, secret: &str) -> bool {
+    !secret.is_empty()
+        && same_publish_name(
+            &Sha256::digest(proof.as_bytes()).into(),
+            &Sha256::digest(secret.as_bytes()).into(),
+        )
 }
 
 fn same_publish_name(left: &[u8; 32], right: &[u8; 32]) -> bool {
@@ -932,10 +997,7 @@ fn report_progress(
         return Ok(());
     }
     let (retention, protection) = {
-        let controller = service
-            .controller
-            .lock()
-            .map_err(|_| Fault("Controller unavailable"))?;
+        let controller = service.lock_controller();
         let retention = controller.config().preferences.buffer_ms;
         let protection = controller
             .snapshot()
@@ -979,10 +1041,7 @@ fn report_progress(
             history.entry_capacity(),
         )
     };
-    let mut controller = service
-        .controller
-        .lock()
-        .map_err(|_| Fault("Controller unavailable"))?;
+    let mut controller = service.lock_controller();
     // Delay admission budgets packets against the real shared bound.
     controller.set_entry_capacity(entry_capacity);
     controller
@@ -1406,9 +1465,7 @@ impl Playback {
             _ => return Ok(false),
         };
         if service
-            .controller
-            .lock()
-            .map_err(|_| Fault("Controller unavailable"))?
+            .lock_controller()
             .transition_is_current(id, generation, revision)
         {
             Ok(true)
@@ -1554,21 +1611,14 @@ impl Playback {
 
 fn recovering(service: &Service, id: &str, generation: u64, detail: &'static str) {
     service.record("warning", &format!("Route {id}: {detail}; reconnecting"));
-    if let Ok(mut controller) = service.controller.lock() {
-        let _ = controller.set_error(
-            id,
-            generation,
-            Some(format!(
-                "{detail}; reconnecting with delay protection retained"
-            )),
-            true,
-        );
-    } else {
-        service.record(
-            "error",
-            &format!("Route {id}: controller unavailable while reporting upstream recovery"),
-        );
-    }
+    let _ = service.lock_controller().set_error(
+        id,
+        generation,
+        Some(format!(
+            "{detail}; reconnecting with delay protection retained"
+        )),
+        true,
+    );
     service.publish();
 }
 async fn wait_retry(cancel: &CancellationToken, retry: &mut usize) -> EngineResult<()> {
@@ -1736,10 +1786,7 @@ async fn play_connected(
                 state.pending = None;
                 state.requested_delay = delay;
                 state.unapplied_revision = revision;
-                let mut controller = service
-                    .controller
-                    .lock()
-                    .map_err(|_| Fault("Controller unavailable"))?;
+                let mut controller = service.lock_controller();
                 if state.needs_anchor {
                     controller
                         .set_error(&route.id, generation, None, false)
@@ -1848,7 +1895,7 @@ mod tests {
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                admit_route(&controller, &shutdown, "twitch")
+                admit_route(&mut controller.lock().unwrap(), &shutdown, "twitch")
             })
         };
         barrier.wait();
@@ -1923,7 +1970,7 @@ mod tests {
         let sessions = registry.clone();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            publisher(socket, server_service, sessions).await
+            publisher(socket, server_service, sessions, None).await
         });
         let mut socket = TcpStream::connect(address).await.unwrap();
         rtmp::client_handshake(&mut socket).await.unwrap();
@@ -2332,6 +2379,7 @@ mod tests {
                 failures: 3.into(),
             },
             service.clone(),
+            is_loopback_peer,
         ));
         let mut socket = TcpStream::connect(address).await.unwrap();
         timeout(Duration::from_secs(3), rtmp::client_handshake(&mut socket))
@@ -2580,7 +2628,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_controller_is_reported_instead_of_skipped() {
+    fn poisoned_controller_is_recovered_and_reported() {
         let directory = tempfile::tempdir().unwrap();
         let service = fault_service(directory.path());
         let controller = service.controller.clone();
@@ -2589,9 +2637,15 @@ mod tests {
             panic!("poison controller for test");
         })
         .join();
+        // S4: the poisoned controller is recovered, not skipped, and the
+        // degraded state is reported.
         recovering(&service, "custom", 1, UPSTREAM_TRANSPORT_FAILED);
+        assert!(diagnostics(&service, "warning")
+            .iter()
+            .any(|message| message.contains("custom") && message.contains("reconnecting")));
         assert!(diagnostics(&service, "error")
             .iter()
-            .any(|message| message.contains("custom") && message.contains("controller")));
+            .any(|message| message.contains("internal panic")));
+        assert!(service.degraded_reason().is_some());
     }
 }

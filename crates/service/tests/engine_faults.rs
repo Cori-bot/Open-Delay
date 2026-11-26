@@ -91,9 +91,7 @@ fn route_status(service: &Service) -> RouteStatus {
 }
 fn status_of(service: &Service, id: &str) -> RouteStatus {
     service
-        .controller
-        .lock()
-        .unwrap()
+        .lock_controller()
         .snapshot()
         .routes
         .into_iter()
@@ -697,7 +695,7 @@ impl Harness {
         }
     }
     fn execute(&self, id: &str, action: Action) -> CommandResult {
-        self.service.controller.lock().unwrap().execute(Command {
+        self.service.lock_controller().execute(Command {
             id: id.into(),
             route_ids: None,
             action,
@@ -705,9 +703,7 @@ impl Harness {
     }
     fn resume_target(&self) -> Option<u64> {
         self.service
-            .controller
-            .lock()
-            .unwrap()
+            .lock_controller()
             .resume_intent("custom")
             .map(|intent| intent.target_ms)
     }
@@ -1216,4 +1212,325 @@ async fn r4_full_history_write_queue_stops_the_route_explicitly() {
         .unwrap()
         .unwrap();
     platform.task.abort();
+}
+
+// ---- K3 / R21: LAN admission. A second loopback address stands in for a LAN
+// peer through the engine's loopback-classification seam.
+
+const LAN_PEER: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+const PUBLISH_KEY: &str = "local-test-key";
+
+fn only_localhost(ip: std::net::IpAddr) -> bool {
+    ip == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+}
+
+struct LanIngest {
+    service: Service,
+    ingest: SocketAddr,
+    server: JoinHandle<()>,
+    _upstream: TcpListener,
+    _dir: tempfile::TempDir,
+}
+impl LanIngest {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let service = service(dir.path(), upstream.local_addr().unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ingest = listener.local_addr().unwrap();
+        let server = tokio::spawn(engine::serve_with_loopback_check(
+            listener,
+            service.clone(),
+            only_localhost,
+        ));
+        Self {
+            service,
+            ingest,
+            server,
+            _upstream: upstream,
+            _dir: dir,
+        }
+    }
+    async fn connect_lan(&self) -> TcpStream {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::new(LAN_PEER, 0)).unwrap();
+        socket.connect(self.ingest).await.unwrap()
+    }
+    async fn connect_loopback(&self) -> TcpStream {
+        TcpStream::connect(self.ingest).await.unwrap()
+    }
+    fn secret(&self) -> String {
+        self.service
+            .lock_controller()
+            .config()
+            .preferences
+            .lan_secret
+            .clone()
+    }
+    fn diagnostics(&self) -> Vec<String> {
+        self.service
+            .diagnostics
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.message.clone())
+            .collect()
+    }
+    async fn shutdown(self) {
+        self.service.shutdown.cancel();
+        timeout(Duration::from_secs(15), self.server)
+            .await
+            .expect("engine did not stop within 15 s")
+            .unwrap();
+    }
+}
+
+async fn try_command(reader: &mut Reader) -> Option<amf0::Command> {
+    loop {
+        let message = timeout(Duration::from_secs(10), reader.read_message())
+            .await
+            .expect("read timed out")
+            .ok()?;
+        if matches!(message.type_id, rtmp::COMMAND_AMF0 | rtmp::COMMAND_AMF3) {
+            if let Ok(command) = amf0::command(&message) {
+                return Some(command);
+            }
+        }
+    }
+}
+fn status_code(command: &amf0::Command) -> Option<String> {
+    command
+        .arguments
+        .get(1)
+        .and_then(|value| value.get("code"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Full OBS-like publish on `socket`; the error is the refusal status code,
+/// or `closed` when the engine dropped the connection.
+async fn try_publish(mut socket: TcpStream, app: &str) -> Result<Writer, String> {
+    rtmp::client_handshake(&mut socket)
+        .await
+        .map_err(|_| "closed".to_string())?;
+    let (read, write_half) = socket.into_split();
+    let mut reader = ChunkReader::new(read);
+    let mut writer = ChunkWriter::new(write_half);
+    let steps = [
+        (
+            "connect",
+            0,
+            vec![Value::object([("app", Value::String(app.into()))])],
+        ),
+        ("createStream", 0, vec![Value::Null]),
+        (
+            "publish",
+            1,
+            vec![
+                Value::Null,
+                Value::String(PUBLISH_KEY.into()),
+                Value::String("live".into()),
+            ],
+        ),
+    ];
+    for (index, (name, stream, arguments)) in steps.into_iter().enumerate() {
+        let transaction = index as f64 + 1.0;
+        let message = rtmp::command_message(name, transaction, stream, arguments).unwrap();
+        writer
+            .write_message(&message)
+            .await
+            .map_err(|_| "closed".to_string())?;
+        loop {
+            let reply = try_command(&mut reader).await.ok_or("closed")?;
+            match status_code(&reply) {
+                Some(code) if code == "NetStream.Publish.Start" => {
+                    tokio::spawn(async move { while reader.read_message().await.is_ok() {} });
+                    return Ok(writer);
+                }
+                Some(code) if code.contains("Rejected") || code.contains("BadName") => {
+                    return Err(code)
+                }
+                _ if name != "publish" && reply.transaction_id == transaction => break,
+                _ => {}
+            }
+        }
+    }
+    Err("closed".into())
+}
+
+async fn wait_connected(service: &Service, connected: bool) -> RouteStatus {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = route_status(service);
+        if status.is_connected == connected {
+            return status;
+        }
+        assert!(Instant::now() < end, "route state not reached: {status:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// K3: a LAN peer without the right secret is refused at connect, before it
+/// can occupy the route, and neither the secret nor the key is logged.
+#[tokio::test]
+async fn k3_lan_publisher_without_the_secret_is_refused_before_the_route() {
+    let lan = LanIngest::new().await;
+    let secret = lan.secret();
+    for app in ["custom", "custom~", "custom~wrong-secret", "custom~~"] {
+        let refused = try_publish(lan.connect_lan().await, app).await;
+        assert_eq!(
+            refused.err().as_deref(),
+            Some("NetConnection.Connect.Rejected"),
+            "app {app:?}"
+        );
+        assert!(!route_status(&lan.service).is_connected, "app {app:?}");
+    }
+    let diagnostics = lan.diagnostics();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|message| message.contains("LAN") && message.contains("secret")),
+        "{diagnostics:?}"
+    );
+    let _admitted = try_publish(lan.connect_lan().await, &format!("custom~{secret}"))
+        .await
+        .expect("a LAN publisher with the secret is admitted");
+    wait_connected(&lan.service, true).await;
+    for message in lan.diagnostics() {
+        assert!(!message.contains(&secret), "secret logged: {message}");
+        assert!(!message.contains(PUBLISH_KEY), "key logged: {message}");
+    }
+    lan.shutdown().await;
+}
+
+/// K3: OBS on the same machine keeps publishing on the plain application.
+#[tokio::test]
+async fn k3_loopback_publisher_needs_no_secret() {
+    let lan = LanIngest::new().await;
+    let _obs = try_publish(lan.connect_loopback().await, "custom")
+        .await
+        .expect("loopback publishing is unchanged");
+    wait_connected(&lan.service, true).await;
+    lan.shutdown().await;
+}
+
+/// K3: a regenerated secret applies to the next LAN connection.
+#[tokio::test]
+async fn k3_regenerated_secret_applies_to_new_lan_connections() {
+    let lan = LanIngest::new().await;
+    let old = lan.secret();
+    let new = lan.service.lock_controller().regenerate_lan_secret();
+    assert_ne!(old, new);
+    assert_eq!(
+        try_publish(lan.connect_lan().await, &format!("custom~{old}"))
+            .await
+            .err()
+            .as_deref(),
+        Some("NetConnection.Connect.Rejected")
+    );
+    let _admitted = try_publish(lan.connect_lan().await, &format!("custom~{new}"))
+        .await
+        .expect("the new secret is accepted");
+    wait_connected(&lan.service, true).await;
+    lan.shutdown().await;
+}
+
+/// R21: idle LAN connections use their own small pool and can never take
+/// the places of OBS on loopback.
+#[tokio::test]
+async fn r21_idle_lan_connections_cannot_starve_loopback() {
+    use tokio::io::AsyncReadExt;
+    const IDLE: usize = 40;
+    let lan = LanIngest::new().await;
+    let mut idle = Vec::new();
+    for _ in 0..IDLE {
+        idle.push(lan.connect_lan().await);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _obs = timeout(
+        Duration::from_secs(5),
+        try_publish(lan.connect_loopback().await, "custom"),
+    )
+    .await
+    .expect("loopback publish timed out")
+    .expect("loopback must still be admitted");
+    wait_connected(&lan.service, true).await;
+    // Connections over the LAN pool were closed at once; the others wait in
+    // the bounded handshake.
+    let mut closed = 0;
+    for socket in &mut idle {
+        let mut byte = [0u8; 1];
+        if let Ok(read) = timeout(Duration::from_millis(200), socket.read(&mut byte)).await {
+            if read.map_or(true, |n| n == 0) {
+                closed += 1;
+            }
+        }
+    }
+    assert!(closed < IDLE, "every LAN connection was closed");
+    assert!(
+        closed >= IDLE - 8,
+        "LAN pool is larger than 8: closed {closed}"
+    );
+    lan.shutdown().await;
+}
+
+/// R21/SEC2: an admitted LAN publisher gets the reduced partial-message
+/// budget: a single message larger than it closes the connection.
+#[tokio::test]
+async fn r21_lan_publisher_has_a_reduced_partial_message_budget() {
+    let lan = LanIngest::new().await;
+    let secret = lan.secret();
+    let mut writer = try_publish(lan.connect_lan().await, &format!("custom~{secret}"))
+        .await
+        .unwrap();
+    wait_connected(&lan.service, true).await;
+    let oversized = keyframe(0, rtmp::LAN_MAX_PARTIAL_BYTES + 1024);
+    let _ = timeout(Duration::from_secs(10), writer.write_message(&oversized)).await;
+    wait_connected(&lan.service, false).await;
+    let diagnostics = lan.diagnostics();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|message| message.contains("framing")),
+        "{diagnostics:?}"
+    );
+    lan.shutdown().await;
+}
+
+/// S4: a panic while holding the controller lock must not stop the engine:
+/// publishers are still admitted, delay commands still reach playback and
+/// the degraded state stays visible.
+#[tokio::test]
+async fn s4_poisoned_controller_keeps_admission_and_dispatch_running() {
+    const DELAY: u64 = 1500;
+    let h = Harness::new().await;
+    let controller = h.service.controller.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = controller.lock().unwrap();
+        panic!("poison controller for test");
+    })
+    .join();
+    assert!(h.service.controller.is_poisoned());
+    let mut obs = h.publish(1).await;
+    obs.feed_for(Duration::from_millis(300)).await;
+    assert!(
+        h.execute("delay-after-poison", Action::SetDelay { delay_ms: DELAY })
+            .success
+    );
+    obs.feed_until(&h.service, Duration::from_secs(10), &mut vec![], |r| {
+        r.effective_mode == "instant_delayed" && r.effective_delay_ms + 300 >= DELAY
+    })
+    .await;
+    assert_eq!(
+        h.service.degraded_reason(),
+        Some(open_delay_service::CONTROLLER_POISONED)
+    );
+    assert!(
+        h.diagnostics()
+            .iter()
+            .any(|message| message.contains("internal panic")),
+        "{:?}",
+        h.diagnostics()
+    );
+    h.shutdown().await;
 }
