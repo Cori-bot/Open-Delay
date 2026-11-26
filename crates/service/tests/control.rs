@@ -261,6 +261,46 @@ async fn ports_are_allocated_without_stealing_occupied_listeners_and_sse_stops()
         .is_ok());
 }
 
+fn history_rings(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("history-") && name.ends_with(".ring"))
+        .collect()
+}
+
+/// T11b: a stopped engine leaves no history ring behind, and a start removes the
+/// ring a killed engine abandoned in its own data directory (and nothing else).
+#[tokio::test]
+async fn t11b_history_ring_is_removed_on_stop_and_orphans_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let orphan = format!("history-{}.ring", uuid::Uuid::new_v4());
+    std::fs::write(dir.path().join(&orphan), b"abandoned").unwrap();
+    std::fs::write(dir.path().join("history-notes.ring"), b"kept").unwrap();
+    let mut config = Config::initial();
+    config.preferences.api_port = 0;
+    config.preferences.rtmp_port = 0;
+    config.preferences.disk_bytes = 1024 * 1024;
+    let running = start(
+        config,
+        dir.path().join("config.json"),
+        dir.path().into(),
+        dir.path().into(),
+    )
+    .await
+    .unwrap();
+    let live = history_rings(dir.path());
+    assert_eq!(live.len(), 2, "{live:?}");
+    assert!(
+        !live.contains(&orphan),
+        "orphan ring removed at start: {live:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), running.stop())
+        .await
+        .unwrap();
+    assert_eq!(history_rings(dir.path()), vec!["history-notes.ring"]);
+}
+
 #[tokio::test]
 async fn invalid_config_is_quarantined_and_warning_is_visible_after_startup() {
     let dir = tempfile::tempdir().unwrap();

@@ -120,6 +120,8 @@ pub struct History {
     failed: Arc<AtomicBool>,
     reader: HistoryReader,
     index: Arc<Mutex<DiskHistory>>,
+    /// Joined on drop so the ring file is removed before the process exits.
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 impl History {
     pub fn new(disk: DiskHistory) -> Result<Self, Error> {
@@ -145,7 +147,7 @@ impl History {
             queued_bytes: queued_bytes.clone(),
             failed: failed.clone(),
         };
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("open-delay-history-writer".into())
             .spawn(move || worker.run(pending))?;
         Ok(Self {
@@ -155,6 +157,7 @@ impl History {
             failed,
             reader,
             index,
+            worker: Some(worker),
         })
     }
     /// Metadata only: never hold it across disk I/O or an `.await`.
@@ -246,6 +249,18 @@ impl History {
             write_queue_bytes: self.queued_bytes.load(Ordering::SeqCst) as u64,
             write_queue_limit_bytes: self.queue_limit as u64,
         })
+    }
+}
+
+/// T11b: closing the queue ends the writer thread, which releases its share of
+/// the index; the ring file is then removed when this value finishes dropping,
+/// instead of depending on a detached thread outliving the process.
+impl Drop for History {
+    fn drop(&mut self) {
+        drop(std::mem::replace(&mut self.queue, mpsc::channel().0));
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -642,11 +657,14 @@ async fn publisher(
     let mut published = None;
     let mut stream_created = false;
     let mut enhanced = EnhancedCaps::default();
+    // SEC11: set once a LAN peer is admitted; cancelled when its secret is regenerated.
+    let mut revoked: Option<CancellationToken> = None;
     // A client must connect and publish within a bounded setup window.
     let setup_deadline = Instant::now() + Duration::from_secs(30);
     while published.is_none() {
         let message = tokio::select! {
             _=service.shutdown.cancelled()=>return Ok(()),
+            _=lan_revoked(revoked.as_ref())=>return Err(Fault(LAN_SECRET_REGENERATED)),
             result=timeout_at(setup_deadline,reader.read_message())=>result.map_err(|_|Fault("Publisher setup timed out"))?.map_err(|_|Fault("Publisher setup read failed"))?,
         };
         if message.type_id == rtmp::USER_CONTROL {
@@ -674,7 +692,7 @@ async fn publisher(
                     let controller = service.lock_controller();
                     let config = controller.config();
                     // Read at every connect: a regenerated secret applies at once.
-                    admitted_app(
+                    let authorized = admitted_app(
                         requested,
                         &config.preferences.lan_secret,
                         lan_peer.is_some(),
@@ -685,7 +703,12 @@ async fn publisher(
                             .iter()
                             .find(|r| r.local_app == local_app && r.enabled)
                             .cloned()
-                    })
+                    });
+                    // SEC11: registered under the lock that read the secret.
+                    if authorized.is_some() && lan_peer.is_some() {
+                        revoked = Some(service.lan.admission(&config.preferences.lan_secret));
+                    }
+                    authorized
                 };
                 let Some(chosen) = authorized else {
                     // Rate-limited per address; never logs the requested application.
@@ -872,6 +895,7 @@ async fn publisher(
             tokio::select! {
                 biased;
                 _=cancel.cancelled()=>return Ok(()),
+                _=lan_revoked(revoked.as_ref())=>return Err(Fault(LAN_SECRET_REGENERATED)),
                 result=&mut output=>{
                     output_joined=true;
                     return match result {
@@ -1009,6 +1033,18 @@ fn record_output_join_error(service: &Service, id: &str, error: tokio::task::Joi
         "was cancelled"
     };
     service.record("error", &format!("Route {id}: playback task {outcome}"));
+}
+
+/// SEC11: ends a LAN session whose secret was regenerated; the K1 delay intent
+/// of its route is kept for a reconnection with the new LAN address.
+const LAN_SECRET_REGENERATED: &str = "LAN secret regenerated; reconnect with the new URL";
+
+/// Resolves when the LAN admission token is cancelled; never for loopback.
+async fn lan_revoked(token: Option<&CancellationToken>) {
+    match token {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// K3: the local application a publisher may use. Non-loopback peers must

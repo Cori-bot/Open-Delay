@@ -1236,9 +1236,23 @@ struct LanIngest {
 }
 impl LanIngest {
     async fn new() -> Self {
+        Self::with_routes(&["custom"]).await
+    }
+    async fn with_routes(routes: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let service = service(dir.path(), upstream.local_addr().unwrap());
+        let history = DiskHistory::new(
+            dir.path().join("faults.ring"),
+            64 * 1024 * 1024,
+            1024 * 1024,
+        )
+        .unwrap();
+        let service = service_with(
+            dir.path(),
+            upstream.local_addr().unwrap(),
+            routes,
+            engine::History::new(history).unwrap(),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ingest = listener.local_addr().unwrap();
         let server = tokio::spawn(engine::serve_with_loopback_check(
@@ -1438,37 +1452,53 @@ async fn k3_regenerated_secret_applies_to_new_lan_connections() {
     lan.shutdown().await;
 }
 
-/// T11: a LAN publisher already streaming keeps its session when the secret is
-/// regenerated through the service (API path); the next connection needs the new one.
+/// SEC11: regenerating the secret (API path) disconnects the LAN publishers
+/// admitted with the previous one, with a visible error; OBS on loopback on
+/// another route keeps streaming; only the new secret is admitted afterwards.
 #[tokio::test]
-async fn t11_regeneration_keeps_connected_lan_publishers() {
-    let lan = LanIngest::new().await;
+async fn sec11_regeneration_revokes_connected_lan_publishers_only() {
+    let lan = LanIngest::with_routes(&["custom", "kick"]).await;
     let old = lan.secret();
-    let _streaming = try_publish(lan.connect_lan().await, &format!("custom~{old}"))
+    let _remote = try_publish(lan.connect_lan().await, &format!("custom~{old}"))
         .await
         .expect("admitted with the current secret");
-    let generation = wait_connected(&lan.service, true).await.generation;
+    wait_connected(&lan.service, true).await;
+    let mut local = try_publish(lan.connect_loopback().await, "kick")
+        .await
+        .expect("loopback publisher admitted");
+    let local_generation = status_of(&lan.service, "kick").generation;
+    assert!(status_of(&lan.service, "kick").is_connected);
+
     lan.service.regenerate_lan_secret().await.unwrap();
     let new = lan.secret();
     assert_ne!(new, old);
+    let status = wait_connected(&lan.service, false).await;
+    assert_eq!(
+        status.error.as_deref(),
+        Some("LAN secret regenerated; reconnect with the new URL"),
+        "{status:?}"
+    );
+    send(&mut local, video_config()).await;
+    send(&mut local, keyframe(0, 16)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let status = route_status(&lan.service);
-    assert!(status.is_connected, "the existing LAN session is not cut");
-    assert_eq!(status.generation, generation);
+    let kick = status_of(&lan.service, "kick");
+    assert!(kick.is_connected, "loopback publisher was cut: {kick:?}");
+    assert_eq!(kick.generation, local_generation);
+
     assert_eq!(
         try_publish(lan.connect_lan().await, &format!("custom~{old}"))
             .await
             .err()
             .as_deref(),
         Some("NetConnection.Connect.Rejected"),
-        "new connections need the new secret"
+        "the previous secret is refused"
     );
-    assert!(
-        lan.diagnostics()
-            .iter()
-            .any(|message| message.contains("invalid LAN secret")),
-        "refused for its secret, not for the occupied route"
-    );
+    let _again = try_publish(lan.connect_lan().await, &format!("custom~{new}"))
+        .await
+        .expect("the new secret is admitted");
+    wait_connected(&lan.service, true).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(route_status(&lan.service).is_connected);
     lan.shutdown().await;
 }
 

@@ -47,6 +47,16 @@ def spawn(name, argv):
     processes.append(proc)
     return proc
 
+
+def remove_history_rings(state):
+    # The engine removes its ring on a graceful stop; a killed one leaves it.
+    # Only this run's own state directory, only the engine's ring files.
+    for ring in state.glob('history-*.ring'):
+        try:
+            ring.unlink()
+        except OSError as error:
+            print('History ring not removed:', ring.name, type(error).__name__, flush=True)
+
 def api(path, body=None):
     request = urllib.request.Request(base + '/api/v1' + path,
         data=None if body is None else json.dumps(body).encode(),
@@ -271,3 +281,4 @@ finally:
             proc.wait(timeout=5)
     for log in logs:
         log.close()
+    remove_history_rings(run / 'state')

@@ -91,7 +91,7 @@ Pour un PC de stream séparé (OBS sur le PC A, Open-Delay sur le PC B, même r�
 4. Dans l'OBS de l'autre PC : **Serveur** (*Server*) = cette adresse LAN ; **Clé de stream** (*Stream Key*) = votre clé habituelle, inchangée.
 5. Si Windows demande l'autorisation pour Open-Delay, autorisez-le sur les **réseaux privés** uniquement, et vérifiez que le réseau est de type **Privé** dans Windows.
 
-La partie après `~` est un secret propre à ce PC : sans lui, une connexion venue du réseau est refusée. **Régénérer le secret LAN** (*Regenerate the LAN secret*) en crée un nouveau après confirmation : les envois en cours ne sont pas coupés, mais chaque OBS distant devra recevoir la nouvelle adresse avant sa prochaine connexion. OBS sur le même PC qu'Open-Delay garde l'adresse `rtmp://127.0.0.1:...` sans secret.
+La partie après `~` est un secret propre à ce PC : sans lui, une connexion venue du réseau est refusée. **Régénérer le secret LAN** (*Regenerate the LAN secret*) en crée un nouveau après confirmation : les OBS connectés depuis un autre PC sont déconnectés immédiatement et devront utiliser la nouvelle adresse. OBS sur le même PC qu'Open-Delay garde l'adresse `rtmp://127.0.0.1:...` sans secret.
 
 Si aucune adresse n'est affichée, le PC n'a pas d'adresse IPv4 privée sur une carte Ethernet ou Wi-Fi active (les adaptateurs virtuels WSL/Hyper-V, VirtualBox, VMware ou Docker sont ignorés) : voir [Dépannage → Pare-feu](depannage.md#pare-feu).
 

@@ -1,17 +1,14 @@
 // Real engine + built UI, isolated first-run data and loopback ports. No media ingestion.
 import { chromium } from 'playwright';
-import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, mkdir } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import { startIsolatedEngine } from './live-engine.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
-await mkdir(path.join(root, '.tmp'), { recursive: true });
-const dataDir = await mkdtemp(path.join(root, '.tmp', 'ux-live-'));
-const service = spawn(path.join(root, 'target/debug/open-delay-service.exe'), [
-  '--data-dir', dataDir, '--api-port', '0', '--rtmp-port', '0', '--ui-dir', path.join(root, 'ui/dist'),
-], { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+const engine = await startIsolatedEngine(root, 'ux-live-');
+const { service, dataDir } = engine;
 let browser;
 let origin;
 let token;
@@ -178,10 +175,6 @@ try {
   assert.deepEqual(errors, [], 'No browser exception');
   console.log('OK REAL UX: overlay persisted/reloaded, independent browser source displays and stops the test; no external stream or media command');
 } finally {
-  await browser?.close();
-  if (origin && token) await fetch(`${origin}/api/v1/shutdown`, { method: 'POST', headers: { Origin: origin, 'X-OpenDelay-Token': token } }).catch(() => undefined);
-  if (service.exitCode === null) {
-    await Promise.race([new Promise(resolve => service.once('exit', resolve)), sleep(3000)]);
-    if (service.exitCode === null) service.kill();
-  }
+  await browser?.close().catch(() => undefined);
+  await engine.stop({ origin, token });
 }

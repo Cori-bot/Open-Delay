@@ -88,6 +88,16 @@ def spawn(stack, run, name, argv, **pipes):
     return process
 
 
+def remove_history_rings(state):
+    # The engine removes its ring on a graceful stop; a killed one leaves it.
+    # Only this run's own state directory, only the engine's ring files.
+    for ring in state.glob('history-*.ring'):
+        try:
+            ring.unlink()
+        except OSError as error:
+            print('History ring not removed:', ring.name, type(error).__name__, flush=True)
+
+
 def api(base, token, path, body=None):
     headers = {'Origin': base, 'Content-Type': 'application/json'}
     if token:
@@ -134,6 +144,8 @@ def verify_reconnect(args, root, mode, header, tags):
 
     ffmpeg = [str(args.ffmpeg.resolve()), '-hide_banner', '-loglevel', 'warning']
     with ThreadPoolExecutor(max_workers=2) as workers, ExitStack() as processes:
+        # Registered first, so it runs after every process of this run has stopped.
+        processes.callback(remove_history_rings, state)
         service = spawn(processes, run, 'service', [str(args.service.resolve()), '--data-dir', str(state)],
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         runtime_path = state / 'runtime.json'

@@ -1,14 +1,13 @@
 // Real service + real browser-source document, isolated data and dynamic ports.
 import { chromium } from 'playwright';
-import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, mkdir } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import { startIsolatedEngine } from './live-engine.mjs';
 
 const root=path.resolve('..');
-await mkdir(path.join(root,'.tmp'),{recursive:true});
-const dataDir=await mkdtemp(path.join(root,'.tmp','overlay-live-'));
-const service=spawn(path.join(root,'target/debug/open-delay-service.exe'),['--data-dir',dataDir,'--api-port','0','--rtmp-port','0','--ui-dir',path.join(root,'ui/dist')],{cwd:root,windowsHide:true,stdio:['ignore','pipe','pipe']});
+const engine=await startIsolatedEngine(root,'overlay-live-');
+const {service,dataDir}=engine;
 let browser; let origin; let token; let serviceError;
 service.on('error',error=>{serviceError=error;});
 try {
@@ -52,7 +51,6 @@ try {
   assert.deepEqual(errors,[]);
   console.log('OK REAL SERVICE: editor → authenticated API → persisted settings → independent browser source; test, stop, expiry; no media commands');
 } finally {
-  await browser?.close();
-  if(origin && token) await fetch(`${origin}/api/v1/shutdown`,{method:'POST',headers:{'X-OpenDelay-Token':token}}).catch(()=>undefined);
-  if(service.exitCode===null) service.kill();
+  await browser?.close().catch(()=>undefined);
+  await engine.stop({origin,token});
 }

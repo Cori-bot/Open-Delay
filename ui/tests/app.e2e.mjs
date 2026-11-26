@@ -551,7 +551,7 @@ try {
         // Regeneration asks first; cancelling changes nothing.
         await regenerate.click();
         let dialog = page.getByRole('dialog'); await dialog.waitFor();
-        assert.match(await dialog.innerText(), lang === 'fr' ? /devront être reconfigurés/ : /must be set up again/);
+        assert.match(await dialog.innerText(), lang === 'fr' ? /déconnectés immédiatement[\s\S]*OBS sur ce PC n’est pas affecté/ : /disconnected immediately[\s\S]*OBS on this PC is not affected/);
         await dialog.getByRole('button',{name:lang === 'fr' ? 'Annuler' : 'Cancel',exact:true}).click();
         await dialog.waitFor({state:'detached'});
         assert.deepEqual(posts, [], `${label}: cancel does not regenerate`);

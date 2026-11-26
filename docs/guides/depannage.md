@@ -82,7 +82,7 @@ Mise en place : [OBS Studio → OBS sur un autre PC (LAN)](obs-studio.md#7-obs-s
 | Plusieurs adresses proposées | Plusieurs cartes réseau actives | Choisissez dans **Adresse de cet ordinateur** celle du réseau partagé avec le PC d'OBS |
 | OBS distant : connexion refusée immédiatement, journal `LAN publisher <IP> refused: missing or invalid LAN secret` | Adresse sans `~<secret>`, secret mal recopié ou secret régénéré depuis | Recopiez l'adresse LAN complète depuis la carte de la destination. Les refus répétés d'une même adresse sont regroupés : une entrée par minute au plus, avec le nombre de refus non journalisés |
 | OBS distant : délai dépassé, aucune entrée dans le journal | Pare-feu Windows ou réseau de type **Public** | Autorisez Open-Delay sur les **réseaux privés** et passez le réseau en **Privé** dans Windows |
-| Après **Régénérer le secret LAN**, un OBS distant ne se reconnecte plus | L'ancienne adresse n'est plus valable pour une nouvelle connexion (l'envoi déjà en cours n'est pas coupé) | Copiez la nouvelle adresse LAN dans l'OBS distant |
+| Après **Régénérer le secret LAN**, un OBS distant est déconnecté (erreur `LAN secret regenerated; reconnect with the new URL`) et ne se reconnecte plus | La régénération coupe immédiatement les OBS distants admis avec l'ancien secret, et l'ancienne adresse est refusée (OBS sur ce PC n'est pas affecté) | Copiez la nouvelle adresse LAN dans l'OBS distant |
 
 ## SmartScreen à l'installation
 

@@ -61,12 +61,49 @@ pub struct LanState {
     pub bound: bool,
     /// Per address: start of the current logging window and refusals not logged in it.
     refusals: Mutex<std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>>,
+    /// SEC11: the secret the current LAN sessions were admitted with, and the
+    /// token that ends them all once that secret is no longer the current one.
+    admissions: Mutex<Option<(String, CancellationToken)>>,
 }
 impl LanState {
     pub fn new(bound: bool) -> Self {
         Self {
             bound,
             ..Self::default()
+        }
+    }
+    /// SEC11: the revocation token of a LAN session admitted with `secret`.
+    /// The caller holds the controller lock under which it read `secret`, so a
+    /// regeneration cannot commit between the check and this registration.
+    pub fn admission(&self, secret: &str) -> CancellationToken {
+        let mut admissions = self
+            .admissions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match admissions.as_ref() {
+            Some((admitted, token)) if admitted == secret => token.clone(),
+            _ => {
+                let token = CancellationToken::new();
+                if let Some((_, stale)) = admissions.replace((secret.to_owned(), token.clone())) {
+                    stale.cancel();
+                }
+                token
+            }
+        }
+    }
+    /// SEC11: ends every LAN session admitted with a secret other than `current`.
+    pub fn revoke_except(&self, current: &str) {
+        let mut admissions = self
+            .admissions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if admissions
+            .as_ref()
+            .is_some_and(|(admitted, _)| admitted != current)
+        {
+            if let Some((_, stale)) = admissions.take() {
+                stale.cancel();
+            }
         }
     }
 }
@@ -398,8 +435,8 @@ impl Service {
         }
         self.record("warning", &message);
     }
-    /// Generates a LAN secret and saves it. Publishers already connected keep
-    /// streaming; only new LAN connections must use the new secret.
+    /// Generates a LAN secret and saves it. SEC11: LAN publishers admitted with
+    /// the previous secret are disconnected at once; OBS on loopback is untouched.
     pub async fn regenerate_lan_secret(&self) -> Result<(), EditError> {
         let secret = open_delay_core::generate_lan_secret();
         self.edit_config(move |controller| {
@@ -410,9 +447,14 @@ impl Service {
                 .map_err(|e| e.to_string())
         })
         .await?;
+        {
+            let controller = self.lock_controller();
+            self.lan
+                .revoke_except(&controller.config().preferences.lan_secret);
+        }
         self.record(
             "info",
-            "LAN secret regenerated; remote OBS must use the new LAN address",
+            "LAN secret regenerated; LAN publishers were disconnected and must use the new LAN address",
         );
         Ok(())
     }
