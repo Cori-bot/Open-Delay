@@ -162,3 +162,26 @@ fn acknowledgement_window_zero_disables_and_can_change() {
         Some((u64::MAX / 2 + 10) as u32)
     );
 }
+
+/// T7: an Enhanced RTMP server states its codecs in the connect properties
+/// object; the plain result is unchanged.
+#[test]
+fn connect_result_carries_extra_enhanced_properties() {
+    use open_delay_rtmp::amf0::{self, Value};
+    let plain = amf0::command(&open_delay_rtmp::connect_result(1.0).unwrap()).unwrap();
+    let extended = amf0::command(
+        &open_delay_rtmp::connect_result_with(1.0, vec![("capsEx".to_owned(), Value::Number(4.0))])
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(plain.arguments[1], extended.arguments[1]);
+    assert_eq!(plain.arguments[0].get("capsEx"), None);
+    assert_eq!(
+        extended.arguments[0].get("capsEx"),
+        Some(&Value::Number(4.0))
+    );
+    assert_eq!(
+        extended.arguments[0].get("fmsVer"),
+        plain.arguments[0].get("fmsVer")
+    );
+}

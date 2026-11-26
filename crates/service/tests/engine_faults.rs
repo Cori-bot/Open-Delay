@@ -1541,7 +1541,7 @@ struct Timed {
     type_id: u8,
     /// Output DTS (RTMP message timestamp).
     dts: u64,
-    /// AVC composition time offset (PTS - DTS); zero for audio.
+    /// Composition time offset (PTS - DTS); zero for audio and AV1.
     cts: u64,
     /// Source DTS embedded by the publisher.
     source: u64,
@@ -1551,6 +1551,81 @@ const FPS: u64 = 30;
 /// Closed GOP of 15 frames with two B-frames between references, like
 /// x264 `-bf 2` (decode order I0 P3 B1 B2 P6 B4 B5 ... P14 B13).
 const GOP: u64 = 15;
+
+/// Video bitstream framing of the recorder tests.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Codec {
+    /// Legacy FLV AVC: `[frame << 4 | 7, AVCPacketType, CTS SI24]`.
+    Avc,
+    /// E-RTMP `hvc1`: `[0x80 | frame << 4 | PacketType, FourCC, CTS SI24]`.
+    Hevc,
+    /// E-RTMP `av01`: no CTS and no reordering on the RTMP timeline.
+    Av1,
+}
+impl Codec {
+    fn fourcc(self) -> &'static [u8; 4] {
+        match self {
+            Codec::Avc => b"avc1",
+            Codec::Hevc => b"hvc1",
+            Codec::Av1 => b"av01",
+        }
+    }
+    fn reorders(self) -> bool {
+        self != Codec::Av1
+    }
+    /// Header of a video message; `packet` is the E-RTMP VideoPacketType
+    /// (0 SequenceStart, 1 CodedFrames), mapped to AVCPacketType for AVC.
+    fn header(self, keyframe: bool, packet: u8, cts: u64) -> Vec<u8> {
+        let frame: u8 = if keyframe { 1 } else { 2 };
+        let cts = [(cts >> 16) as u8, (cts >> 8) as u8, cts as u8];
+        let mut header = match self {
+            Codec::Avc => vec![frame << 4 | 7, packet],
+            _ => {
+                let mut header = vec![0x80 | frame << 4 | packet];
+                header.extend_from_slice(self.fourcc());
+                header
+            }
+        };
+        if packet == 1 && self.reorders() {
+            header.extend_from_slice(&cts);
+        }
+        header
+    }
+    fn config(self) -> Message {
+        if self == Codec::Avc {
+            return video_config();
+        }
+        let mut payload = self.header(true, 0, 0);
+        payload.extend_from_slice(&[1, 2, 3, 4]);
+        media(rtmp::VIDEO, 0, payload)
+    }
+    /// (composition offset, header length) of a coded video message.
+    fn parse(self, payload: &[u8]) -> Option<(u64, usize)> {
+        match self {
+            Codec::Avc if payload.len() > 5 && payload[0] & 0x0f == 7 && payload[1] == 1 => Some((
+                u64::from(payload[2]) << 16 | u64::from(payload[3]) << 8 | u64::from(payload[4]),
+                5,
+            )),
+            Codec::Hevc | Codec::Av1
+                if payload.len() > 5
+                    && payload[0] & 0x8f == 0x81
+                    && &payload[1..5] == self.fourcc() =>
+            {
+                Some(if self.reorders() {
+                    (
+                        u64::from(payload[5]) << 16
+                            | u64::from(payload[6]) << 8
+                            | u64::from(payload[7]),
+                        8,
+                    )
+                } else {
+                    (0, 5)
+                })
+            }
+            _ => None,
+        }
+    }
+}
 
 fn gop_decode_order() -> Vec<u64> {
     let mut order = vec![0];
@@ -1567,18 +1642,15 @@ fn frame_ms(index: u64) -> u64 {
     (index * 1000 + FPS / 2) / FPS
 }
 /// Video at decode slot `slot`: millisecond DTS/PTS rounded like an encoder
-/// with a two-frame reorder delay, CTS carried in the AVC header.
-fn bframe_video(slot: u64, order: &[u64]) -> (Message, u64) {
-    let display = slot / GOP * GOP + order[(slot % GOP) as usize];
-    let (dts, pts) = (frame_ms(slot), frame_ms(display + 2));
-    let cts = pts - dts;
-    let mut payload = vec![
-        if slot.is_multiple_of(GOP) { 0x17 } else { 0x27 },
-        1,
-        (cts >> 16) as u8,
-        (cts >> 8) as u8,
-        cts as u8,
-    ];
+/// with a two-frame reorder delay (none for AV1), CTS in the codec header.
+fn bframe_video(codec: Codec, slot: u64, order: &[u64]) -> (Message, u64) {
+    let (dts, pts) = if codec.reorders() {
+        let display = slot / GOP * GOP + order[(slot % GOP) as usize];
+        (frame_ms(slot), frame_ms(display + 2))
+    } else {
+        (frame_ms(slot), frame_ms(slot))
+    };
+    let mut payload = codec.header(slot.is_multiple_of(GOP), 1, pts - dts);
     payload.extend_from_slice(&dts.to_be_bytes());
     (media(rtmp::VIDEO, dts as u32, payload), dts)
 }
@@ -1589,37 +1661,154 @@ fn tagged_audio(index: u64) -> (Message, u64) {
     (media(rtmp::AUDIO, ts as u32, payload), ts)
 }
 
+/// Fake platform recording the destination `connect` command object.
+async fn accept_publish_recording_connect(listener: &TcpListener) -> (Reader, Writer, Value) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    rtmp::server_handshake(&mut socket).await.unwrap();
+    let (read, write_half) = socket.into_split();
+    let mut reader = ChunkReader::new(read);
+    let mut writer = ChunkWriter::new(write_half);
+    let mut connect = Value::Null;
+    loop {
+        let (message, command) = command(&mut reader).await;
+        match command.name.as_str() {
+            "connect" => {
+                connect = command.arguments.first().cloned().unwrap_or(Value::Null);
+                send(
+                    &mut writer,
+                    rtmp::connect_result(command.transaction_id).unwrap(),
+                )
+                .await
+            }
+            "createStream" => {
+                send(
+                    &mut writer,
+                    rtmp::create_stream_result(command.transaction_id, 1).unwrap(),
+                )
+                .await
+            }
+            "publish" => {
+                send(
+                    &mut writer,
+                    rtmp::on_status(message.stream_id, "NetStream.Publish.Start", "Ready").unwrap(),
+                )
+                .await;
+                return (reader, writer, connect);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// OBS 30+ style Enhanced publisher: `fourCcList` in its `connect`.
+async fn publish_enhanced(ingest: SocketAddr, fourcc: &str) -> (Writer, Value) {
+    let mut socket = TcpStream::connect(ingest).await.unwrap();
+    rtmp::client_handshake(&mut socket).await.unwrap();
+    let (read, write_half) = socket.into_split();
+    let mut reader = ChunkReader::new(read);
+    let mut writer = ChunkWriter::new(write_half);
+    send(
+        &mut writer,
+        rtmp::command_message(
+            "connect",
+            1.0,
+            0,
+            vec![Value::object([
+                ("app", Value::String("custom".into())),
+                (
+                    "fourCcList",
+                    Value::StrictArray(vec![Value::String(fourcc.into())]),
+                ),
+            ])],
+        )
+        .unwrap(),
+    )
+    .await;
+    let result = loop {
+        let (_, result) = command(&mut reader).await;
+        if result.name == "_result" {
+            break result;
+        }
+    };
+    let properties = result.arguments.first().cloned().unwrap_or(Value::Null);
+    for (transaction, name, stream, args) in [
+        (2.0, "createStream", 0, vec![Value::Null]),
+        (
+            3.0,
+            "publish",
+            1,
+            vec![
+                Value::Null,
+                Value::String("local-test-key".into()),
+                Value::String("live".into()),
+            ],
+        ),
+    ] {
+        send(
+            &mut writer,
+            rtmp::command_message(name, transaction, stream, args).unwrap(),
+        )
+        .await;
+    }
+    loop {
+        let (_, status) = command(&mut reader).await;
+        if status
+            .arguments
+            .get(1)
+            .and_then(|value| value.get("code"))
+            .and_then(Value::as_str)
+            == Some("NetStream.Publish.Start")
+        {
+            break;
+        }
+    }
+    tokio::spawn(async move { while reader.read_message().await.is_ok() {} });
+    (writer, properties)
+}
+
 /// F1: every seek / go-live re-anchor of a B-frame stream keeps, per track,
 /// strictly increasing output DTS, unique video PTS that never fall on the
 /// same 1/fps tick (what FFmpeg's CFR timebase and platforms require) and
 /// the same output-minus-source offset for audio and video.
 #[tokio::test]
 async fn f1_reanchoring_a_bframe_stream_keeps_monotonic_dts_and_unique_pts() {
+    reanchoring_keeps_monotonic_dts_and_unique_pts(Codec::Avc).await;
+}
+
+/// C-1 (T7): an OBS Enhanced RTMP HEVC publisher is accepted; the platform
+/// connect announces `hvc1` and receives every ExHeader payload intact,
+/// with the F1 timing guarantees across seek and go-live.
+#[tokio::test]
+async fn c1_enhanced_hevc_is_forwarded_intact_with_monotonic_reanchoring() {
+    reanchoring_keeps_monotonic_dts_and_unique_pts(Codec::Hevc).await;
+}
+
+/// C-1 (T7): same for AV1, which carries no composition offset.
+#[tokio::test]
+async fn c1_enhanced_av1_is_forwarded_intact_with_monotonic_reanchoring() {
+    reanchoring_keeps_monotonic_dts_and_unique_pts(Codec::Av1).await;
+}
+
+async fn reanchoring_keeps_monotonic_dts_and_unique_pts(codec: Codec) {
     let dir = tempfile::tempdir().unwrap();
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let service = service(dir.path(), upstream.local_addr().unwrap());
     let (ingest, server) = start_ingest(&service).await;
     let received = Arc::new(Mutex::new(Vec::<Timed>::new()));
-    let log = received.clone();
+    let payloads = Arc::new(Mutex::new(Vec::<Message>::new()));
+    let (connect_tx, connect_rx) = oneshot::channel();
+    let (log, raw) = (received.clone(), payloads.clone());
     let platform = tokio::spawn(async move {
-        let (mut reader, _writer) = accept_publish(&upstream, None).await;
+        let (mut reader, _writer, connect) = accept_publish_recording_connect(&upstream).await;
+        let _ = connect_tx.send(connect);
         while let Ok(message) = reader.read_message().await {
-            let coded = match message.type_id {
-                rtmp::VIDEO => is_coded_video(&message),
-                rtmp::AUDIO => message.payload.len() > 2 && message.payload[1] == 1,
-                _ => false,
-            };
-            if !coded {
-                continue;
-            }
-            let (cts, tag) = if message.type_id == rtmp::VIDEO {
-                let p = &message.payload;
-                (
-                    u64::from(p[2]) << 16 | u64::from(p[3]) << 8 | u64::from(p[4]),
-                    5,
-                )
-            } else {
-                (0, 2)
+            let (cts, tag) = match message.type_id {
+                rtmp::VIDEO => match codec.parse(&message.payload) {
+                    Some(parsed) => parsed,
+                    None => continue,
+                },
+                rtmp::AUDIO if message.payload.len() > 2 && message.payload[1] == 1 => (0, 2),
+                _ => continue,
             };
             log.lock().unwrap().push(Timed {
                 type_id: message.type_id,
@@ -1627,10 +1816,26 @@ async fn f1_reanchoring_a_bframe_stream_keeps_monotonic_dts_and_unique_pts() {
                 cts,
                 source: u64::from_be_bytes(message.payload[tag..tag + 8].try_into().unwrap()),
             });
+            raw.lock().unwrap().push(message);
         }
     });
-    let mut writer = publish(ingest).await;
-    send(&mut writer, video_config()).await;
+    let mut writer = if codec == Codec::Avc {
+        publish(ingest).await
+    } else {
+        let fourcc = std::str::from_utf8(codec.fourcc()).unwrap();
+        let (writer, properties) = publish_enhanced(ingest, fourcc).await;
+        // The ingest states its E-RTMP support in its connect result.
+        assert_eq!(
+            properties
+                .get("videoFourCcInfoMap")
+                .and_then(|map| map.get(fourcc))
+                .and_then(Value::as_number),
+            Some(4.0),
+            "{properties:?}"
+        );
+        writer
+    };
+    send(&mut writer, codec.config()).await;
     send(&mut writer, audio_config()).await;
     let order = gop_decode_order();
     let execute = |id: &str, action: Action| {
@@ -1649,9 +1854,10 @@ async fn f1_reanchoring_a_bframe_stream_keeps_monotonic_dts_and_unique_pts() {
         (3600, "live", Action::GoLive),
     ];
     let (mut slot, mut audio, mut done) = (0u64, 0u64, 0usize);
+    let mut sent = std::collections::HashMap::new();
     let started = Instant::now();
     while started.elapsed() < Duration::from_millis(4800) {
-        let (video_message, video_at) = bframe_video(slot, &order);
+        let (video_message, video_at) = bframe_video(codec, slot, &order);
         let (audio_message, audio_ts) = tagged_audio(audio);
         let audio_at = audio_ts + AUDIO_LAG;
         let (message, at) = if video_at <= audio_at {
@@ -1661,6 +1867,10 @@ async fn f1_reanchoring_a_bframe_stream_keeps_monotonic_dts_and_unique_pts() {
             audio += 1;
             (audio_message, audio_at)
         };
+        sent.insert(
+            (message.type_id, message.timestamp),
+            message.payload.clone(),
+        );
         tokio::time::sleep_until(started + Duration::from_millis(at)).await;
         send(&mut writer, message).await;
         if let Some((when, id, action)) = schedule.get(done) {
@@ -1671,11 +1881,38 @@ async fn f1_reanchoring_a_bframe_stream_keeps_monotonic_dts_and_unique_pts() {
         }
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
+    let connect = timeout(Duration::from_secs(1), connect_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let announced = connect.get("fourCcList");
+    if codec == Codec::Avc {
+        assert_eq!(announced, None, "legacy connect must stay unchanged");
+    } else {
+        assert_eq!(
+            announced,
+            Some(&Value::StrictArray(vec![Value::String(
+                std::str::from_utf8(codec.fourcc()).unwrap().into()
+            )])),
+            "{connect:?}"
+        );
+    }
     let frames = received.lock().unwrap().clone();
+    // Passthrough: every forwarded payload is byte-identical to its source.
+    for (message, frame) in payloads.lock().unwrap().iter().zip(&frames) {
+        assert_eq!(
+            sent.get(&(message.type_id, frame.source as u32)),
+            Some(&message.payload),
+            "payload of {frame:?} altered"
+        );
+    }
     let (video, sound): (Vec<Timed>, Vec<Timed>) = frames
         .iter()
         .partition(|frame| frame.type_id == rtmp::VIDEO);
     assert!(video.len() > 60 && sound.len() > 100, "too little output");
+    if codec.reorders() {
+        assert!(video.iter().any(|frame| frame.cts > 0), "no reordering");
+    }
     let jumps: Vec<i64> = video
         .windows(2)
         .map(|pair| pair[1].source as i64 - pair[0].source as i64)
@@ -1719,6 +1956,107 @@ async fn f1_reanchoring_a_bframe_stream_keeps_monotonic_dts_and_unique_pts() {
             "audio {frame:?} uses output offset {offset} ms that no video segment uses {offsets:?}"
         );
     }
+    service.shutdown.cancel();
+    drop(writer);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+    platform.abort();
+}
+
+/// C-1 (T7): out-of-scope E-RTMP features are refused with an explicit,
+/// codec-naming route error rather than a generic one.
+#[tokio::test]
+async fn c1_unsupported_enhanced_codec_and_multitrack_are_refused_explicitly() {
+    for (payload, expected) in [
+        (
+            vec![0x80, b'v', b'v', b'c', b'1', 1, 2, 3],
+            "Unsupported Enhanced RTMP video codec 'vvc1'",
+        ),
+        (
+            vec![0x96, 0x00, b'h', b'v', b'c', b'1', 0, 1, 2, 3],
+            "multitrack",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let service = service(dir.path(), upstream.local_addr().unwrap());
+        let (ingest, server) = start_ingest(&service).await;
+        let (mut writer, _) = publish_enhanced(ingest, "hvc1").await;
+        send(&mut writer, media(rtmp::VIDEO, 0, payload)).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let error = loop {
+            let status = route_status(&service);
+            if let Some(error) = status.error.filter(|_| !status.is_connected) {
+                break error;
+            }
+            assert!(Instant::now() < deadline, "publisher not refused");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(error.contains(expected), "{error}");
+        service.shutdown.cancel();
+        drop(writer);
+        timeout(Duration::from_secs(15), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// C-1 (T7): a publisher that does not declare its Enhanced codec (no
+/// `fourCcList`) still reaches the platform with `hvc1` announced: no HEVC
+/// frame is ever written on a connection whose connect lacked it.
+#[tokio::test]
+async fn c1_undeclared_enhanced_codec_is_announced_before_any_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = service(dir.path(), upstream.local_addr().unwrap());
+    let (ingest, server) = start_ingest(&service).await;
+    let frames_by_announcement = Arc::new(Mutex::new(Vec::<(bool, usize)>::new()));
+    let log = frames_by_announcement.clone();
+    let platform = tokio::spawn(async move {
+        loop {
+            let (mut reader, _writer, connect) = accept_publish_recording_connect(&upstream).await;
+            let announced = connect.get("fourCcList")
+                == Some(&Value::StrictArray(vec![Value::String("hvc1".into())]));
+            let index = {
+                let mut log = log.lock().unwrap();
+                log.push((announced, 0));
+                log.len() - 1
+            };
+            while let Ok(message) = reader.read_message().await {
+                if Codec::Hevc.parse(&message.payload).is_some() {
+                    log.lock().unwrap()[index].1 += 1;
+                }
+            }
+        }
+    });
+    let mut writer = publish(ingest).await;
+    send(&mut writer, Codec::Hevc.config()).await;
+    send(&mut writer, audio_config()).await;
+    let order = gop_decode_order();
+    let started = Instant::now();
+    let mut slot = 0;
+    while started.elapsed() < Duration::from_millis(3500) {
+        let (message, at) = bframe_video(Codec::Hevc, slot, &order);
+        slot += 1;
+        tokio::time::sleep_until(started + Duration::from_millis(at)).await;
+        send(&mut writer, message).await;
+    }
+    let connections = frames_by_announcement.lock().unwrap().clone();
+    assert!(
+        connections
+            .iter()
+            .all(|(announced, frames)| *announced || *frames == 0),
+        "HEVC written on a connection that did not announce it: {connections:?}"
+    );
+    assert!(
+        connections
+            .iter()
+            .any(|(announced, frames)| *announced && *frames > 0),
+        "no HEVC output: {connections:?}"
+    );
     service.shutdown.cancel();
     drop(writer);
     timeout(Duration::from_secs(15), server)

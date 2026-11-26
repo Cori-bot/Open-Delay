@@ -541,7 +541,7 @@ async fn diagnostics(State(service): State<Service>) -> Response {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    Json(json!({"version":env!("CARGO_PKG_VERSION"),"status":status,"degraded":service.degraded_reason(),"diagnostics_degraded":service.diagnostics.is_poisoned(),"capabilities":{"h264_aac":true,"enhanced_rtmp":false,"updates":"desktop_only"},"logs":logs})).into_response()
+    Json(json!({"version":env!("CARGO_PKG_VERSION"),"status":status,"degraded":service.degraded_reason(),"diagnostics_degraded":service.diagnostics.is_poisoned(),"capabilities":{"h264_aac":true,"enhanced_rtmp":true,"enhanced_video":["avc1","hvc1","av01","vp09"],"updates":"desktop_only"},"logs":logs})).into_response()
 }
 async fn events(State(service): State<Service>) -> Response {
     let subscription = service.events.subscribe();

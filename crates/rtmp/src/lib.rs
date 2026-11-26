@@ -79,16 +79,27 @@ pub fn command_message(
 }
 
 pub fn connect_result(transaction_id: f64) -> Result<Message> {
+    connect_result_with(transaction_id, Vec::new())
+}
+
+/// `connect` result whose properties object also carries `extra` fields,
+/// e.g. the Enhanced RTMP `videoFourCcInfoMap` / `capsEx` a server states.
+pub fn connect_result_with(
+    transaction_id: f64,
+    extra: Vec<(String, amf0::Value)>,
+) -> Result<Message> {
     use amf0::Value as V;
+    let mut properties = vec![
+        ("fmsVer".to_owned(), V::String("FMS/3,5,7,7009".into())),
+        ("capabilities".to_owned(), V::Number(31.0)),
+    ];
+    properties.extend(extra);
     command_message(
         "_result",
         transaction_id,
         0,
         vec![
-            V::object([
-                ("fmsVer", V::String("FMS/3,5,7,7009".into())),
-                ("capabilities", V::Number(31.0)),
-            ]),
+            V::Object(properties),
             V::object([
                 ("level", V::String("status".into())),
                 ("code", V::String("NetConnection.Connect.Success".into())),

@@ -43,11 +43,29 @@ const RETRY_SECONDS: [u64; 6] = [1, 2, 4, 8, 15, 30];
 const UPSTREAM_TRANSPORT_FAILED: &str = "Upstream transport failed";
 const UPSTREAM_REJECTED: &str = "Upstream publication was rejected or stopped";
 
-#[derive(Debug, Clone, Copy)]
-struct Fault(&'static str);
+/// `message` is a fixed text, except for the few faults naming an offending
+/// value (an unsupported FourCC); built with [`Fault()`] or [`Fault::owned`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fault {
+    message: std::borrow::Cow<'static, str>,
+}
+/// Constructor kept in call form: every static fault reads `Fault("...")`.
+#[allow(non_snake_case)]
+const fn Fault(message: &'static str) -> Fault {
+    Fault {
+        message: std::borrow::Cow::Borrowed(message),
+    }
+}
+impl Fault {
+    fn owned(message: String) -> Self {
+        Self {
+            message: std::borrow::Cow::Owned(message),
+        }
+    }
+}
 impl std::fmt::Display for Fault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.message)
     }
 }
 impl std::error::Error for Fault {}
@@ -409,7 +427,10 @@ pub(crate) async fn serve_ingest<L: Ingest>(
 
 #[derive(Default)]
 struct SessionMedia {
+    /// Decoder configurations and AMF data, by RTMP message type.
     configs: HashMap<u8, Message>,
+    /// Latest E-RTMP video Metadata (colorInfo), replayed after the configs.
+    video_metadata: Option<Message>,
     latest_source: u64,
     bytes_received: u64,
     bytes_sent: u64,
@@ -468,6 +489,7 @@ async fn publisher(
     let mut route = None;
     let mut published = None;
     let mut stream_created = false;
+    let mut enhanced = EnhancedCaps::default();
     // A client must connect and publish within a bounded setup window.
     let setup_deadline = Instant::now() + Duration::from_secs(30);
     while published.is_none() {
@@ -564,9 +586,17 @@ async fn publisher(
                     &rtmp::control(rtmp::SET_CHUNK_SIZE, 4096u32.to_be_bytes().to_vec()),
                 )
                 .await?;
+                // Remembered here: this connect precedes publish, hence the
+                // destination connect that relays the announced codecs.
+                enhanced = EnhancedCaps::from_connect(command.arguments.first());
+                let fields = if enhanced.is_enhanced() {
+                    enhanced_server_fields()
+                } else {
+                    Vec::new()
+                };
                 write(
                     &mut writer,
-                    &rtmp::connect_result(command.transaction_id)
+                    &rtmp::connect_result_with(command.transaction_id, fields)
                         .map_err(|_| Fault("Command encoding failed"))?,
                 )
                 .await?;
@@ -678,6 +708,7 @@ async fn publisher(
         commands_rx,
         cancel.clone(),
         restore_delay,
+        enhanced,
     ));
     service.publish();
     let mut output_joined = false;
@@ -758,9 +789,13 @@ async fn publisher(
     }
     {
         let mut controller = service.lock_controller();
-        match result {
+        match &result {
             Err(fault) => {
-                let _ = controller.disconnect_with_error(&route.id, generation, fault.0.into());
+                let _ = controller.disconnect_with_error(
+                    &route.id,
+                    generation,
+                    fault.message.clone().into_owned(),
+                );
             }
             Ok(()) => {
                 let _ = controller.disconnect(&route.id, generation);
@@ -783,8 +818,8 @@ async fn publisher(
         &format!(
             "Route {}: {}",
             route.id,
-            match result {
-                Err(fault) => fault.0,
+            match &result {
+                Err(fault) => &fault.message,
                 Ok(()) => "publisher disconnected",
             }
         ),
@@ -899,37 +934,46 @@ fn append_media(
     if message.payload.is_empty() {
         return Err(Fault("Empty media message"));
     }
-    let (configuration, keyframe) = classify(message)?;
-    let timestamp = if configuration || matches!(message.type_id, rtmp::DATA_AMF0 | rtmp::DATA_AMF3)
-    {
+    let class = classify(message)?;
+    let coded = matches!(class, MediaClass::Coded { .. });
+    let timestamp = if coded {
+        clock.unwrap(message.timestamp)?
+    } else {
         media
             .lock()
             .map_err(|_| Fault("Media state unavailable"))?
             .latest_source
-    } else {
-        clock.unwrap(message.timestamp)?
     };
     {
         let mut shared = media.lock().map_err(|_| Fault("Media state unavailable"))?;
-        if configuration || matches!(message.type_id, rtmp::DATA_AMF0 | rtmp::DATA_AMF3) {
-            if message.payload.len() > MAX_CONTEXT_BYTES {
-                return Err(Fault("Codec or metadata context exceeds 1 MiB"));
+        match class {
+            MediaClass::Config | MediaClass::Context => {
+                if message.payload.len() > MAX_CONTEXT_BYTES {
+                    return Err(Fault("Codec or metadata context exceeds 1 MiB"));
+                }
+                if class == MediaClass::Config
+                    && shared
+                        .configs
+                        .get(&message.type_id)
+                        .is_some_and(|old| old.payload != message.payload)
+                {
+                    return Err(Fault(
+                        "Midstream codec configuration changes require a new session",
+                    ));
+                }
+                if message.type_id == rtmp::VIDEO && class == MediaClass::Context {
+                    // E-RTMP colorInfo: each one replaces the previous one.
+                    shared.video_metadata = Some(message.clone());
+                } else {
+                    shared.configs.insert(message.type_id, message.clone());
+                }
             }
-            if configuration
-                && shared
-                    .configs
-                    .get(&message.type_id)
-                    .is_some_and(|old| old.payload != message.payload)
-            {
-                return Err(Fault(
-                    "Midstream codec configuration changes require a new session",
-                ));
+            MediaClass::Coded { .. } if !shared.configs.contains_key(&message.type_id) => {
+                return Err(Fault("Media arrived before its codec configuration"));
             }
-            shared.configs.insert(message.type_id, message.clone());
-        } else if message.is_media() && !shared.configs.contains_key(&message.type_id) {
-            return Err(Fault("Media arrived before its codec configuration"));
+            MediaClass::Coded { .. } | MediaClass::Signal => {}
         }
-        if message.is_media() && !configuration {
+        if coded {
             shared.latest_source = shared.latest_source.max(timestamp);
             shared.received_media = true;
             shared
@@ -940,38 +984,338 @@ fn append_media(
         }
         shared.bytes_received = received;
     }
+    let keyframe = matches!(class, MediaClass::Coded { keyframe: true });
+    // History "configuration": an audio/video message that is not coded media.
+    // It is replayed in order but is never a keyframe nor a timing reference.
+    // AMF data keeps its former flag (the playback already treats it as
+    // non-coded through its message type).
+    let configuration = message.is_media() && !coded;
     service
         .history
         .append(id, generation, timestamp, message, keyframe, configuration)
 }
 
-fn classify(message: &Message) -> EngineResult<(bool, bool)> {
-    match message.type_id {
-        rtmp::VIDEO => {
-            if message.payload.len() < 5
-                || message.payload[0] & 0x80 != 0
-                || message.payload[0] & 0x0f != 7
-            {
-                return Err(Fault("Only H.264 AVC video is supported by this build"));
-            }
-            if message.payload[1] > 2 {
-                return Err(Fault("Unsupported AVC packet type"));
-            }
-            Ok((
-                message.payload[1] == 0,
-                message.payload[0] >> 4 == 1 && message.payload[1] == 1,
+/// How an ingested message is retained and timed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaClass {
+    /// Decoder configuration: retained, replayed at every re-anchor; a
+    /// different one midstream is refused.
+    Config,
+    /// Replaceable context (onMetaData, E-RTMP video Metadata/colorInfo):
+    /// retained and replayed at every re-anchor.
+    Context,
+    /// Forwarded in order, neither retained nor timing the session
+    /// (E-RTMP SequenceEnd and command frames).
+    Signal,
+    /// Coded audio/video on the source clock.
+    Coded { keyframe: bool },
+}
+
+/// Video FourCCs forwarded untouched in Enhanced RTMP (E-RTMP v1/v2).
+const ENHANCED_VIDEO_FOURCCS: [[u8; 4]; 4] = [*b"avc1", *b"hvc1", *b"av01", *b"vp09"];
+/// E-RTMP FourCcInfoMask.CanForward.
+const FOURCC_CAN_FORWARD: f64 = 4.0;
+/// E-RTMP CapsExMask bits this engine honours: ModEx parsing and the
+/// sub-millisecond TimestampNanoOffset (forwarded untouched).
+const CAPS_EX_FORWARDED: u32 = 0x04 | 0x08;
+
+/// E-RTMP VideoPacketType.
+mod video_packet {
+    pub const SEQUENCE_START: u8 = 0;
+    pub const CODED_FRAMES: u8 = 1;
+    pub const SEQUENCE_END: u8 = 2;
+    pub const CODED_FRAMES_X: u8 = 3;
+    pub const METADATA: u8 = 4;
+    pub const MPEG2TS_SEQUENCE_START: u8 = 5;
+    pub const MULTITRACK: u8 = 6;
+    pub const MOD_EX: u8 = 7;
+}
+const VIDEO_FRAME_KEY: u8 = 1;
+const VIDEO_FRAME_COMMAND: u8 = 5;
+
+/// Parsed E-RTMP ExVideoTagHeader (single track).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExVideo {
+    frame_type: u8,
+    packet_type: u8,
+    /// `None` for a command frame, which carries no FourCC.
+    fourcc: Option<[u8; 4]>,
+    /// Composition time offset (PTS - DTS) in ms. Only CodedFrames of
+    /// avc1/hvc1 carry one; every other packet implies zero.
+    cts: i64,
+}
+
+fn printable_fourcc(fourcc: &[u8; 4]) -> String {
+    if fourcc
+        .iter()
+        .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+    {
+        String::from_utf8_lossy(fourcc).into_owned()
+    } else {
+        let hex: String = fourcc.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("0x{hex}")
+    }
+}
+
+/// Parses the ExVideoTagHeader of a video message whose IsExHeader bit is set
+/// (Veovera enhanced-rtmp v2). Multitrack is refused here: it is the single
+/// place a multitrack follow-up has to extend.
+fn parse_ex_video(payload: &[u8]) -> EngineResult<ExVideo> {
+    const TRUNCATED: &str = "Truncated Enhanced RTMP video header";
+    let byte = |at: usize| payload.get(at).copied().ok_or(Fault(TRUNCATED));
+    let first = byte(0)?;
+    let frame_type = (first >> 4) & 0x07;
+    let mut packet_type = first & 0x0f;
+    let mut position = 1usize;
+    // ModEx: size-prefixed extension data, then the real packet type. The
+    // only defined extension (TimestampOffsetNano) is sub-millisecond: it is
+    // forwarded as is and never changes the millisecond RTMP timeline.
+    while packet_type == video_packet::MOD_EX {
+        let mut size = usize::from(byte(position)?) + 1;
+        position += 1;
+        if size == 256 {
+            size = usize::from(u16::from_be_bytes([byte(position)?, byte(position + 1)?])) + 1;
+            position += 2;
+        }
+        position += size;
+        packet_type = byte(position)? & 0x0f;
+        position += 1;
+    }
+    if packet_type != video_packet::METADATA && frame_type == VIDEO_FRAME_COMMAND {
+        return Ok(ExVideo {
+            frame_type,
+            packet_type,
+            fourcc: None,
+            cts: 0,
+        });
+    }
+    match packet_type {
+        video_packet::MULTITRACK => {
+            return Err(Fault(
+                "Enhanced RTMP multitrack video is not supported by this build; send a single video track",
             ))
         }
+        video_packet::MPEG2TS_SEQUENCE_START => {
+            return Err(Fault(
+                "Enhanced RTMP MPEG2-TS sequence start is not supported by this build",
+            ))
+        }
+        video_packet::SEQUENCE_START
+        | video_packet::CODED_FRAMES
+        | video_packet::SEQUENCE_END
+        | video_packet::CODED_FRAMES_X
+        | video_packet::METADATA => {}
+        _ => return Err(Fault("Unknown Enhanced RTMP video packet type")),
+    }
+    let fourcc = [
+        byte(position)?,
+        byte(position + 1)?,
+        byte(position + 2)?,
+        byte(position + 3)?,
+    ];
+    position += 4;
+    if !ENHANCED_VIDEO_FOURCCS.contains(&fourcc) {
+        return Err(Fault::owned(format!(
+            "Unsupported Enhanced RTMP video codec '{}' (supported: avc1, hvc1, av01, vp09)",
+            printable_fourcc(&fourcc)
+        )));
+    }
+    let cts = if packet_type == video_packet::CODED_FRAMES && matches!(&fourcc, b"avc1" | b"hvc1") {
+        let [a, b, c] = [byte(position)?, byte(position + 1)?, byte(position + 2)?];
+        i64::from(i32::from_be_bytes([a, b, c, 0]) >> 8)
+    } else {
+        0
+    };
+    Ok(ExVideo {
+        frame_type,
+        packet_type,
+        fourcc: Some(fourcc),
+        cts,
+    })
+}
+
+/// FourCC of an Enhanced RTMP video message; `None` for legacy FLV video.
+fn enhanced_video_fourcc(payload: &[u8]) -> Option<[u8; 4]> {
+    if payload.first()? & 0x80 == 0 {
+        return None;
+    }
+    parse_ex_video(payload).ok()?.fourcc
+}
+
+/// Enhanced RTMP codec announcement for the destination `connect`.
+///
+/// It comes from the publisher's own `connect` (`fourCcList`, v2
+/// `videoFourCcInfoMap`, `capsEx`), which always precedes `publish` and
+/// therefore the destination connection; codecs a publisher did not declare
+/// are deduced from its received sequence start (see `playback`).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct EnhancedCaps {
+    /// Supported video FourCCs with their FourCcInfoMask flags.
+    video: Vec<([u8; 4], f64)>,
+    /// Relay a `videoFourCcInfoMap` (the publisher sent one).
+    info_map: bool,
+    /// Publisher `capsEx` restricted to [`CAPS_EX_FORWARDED`].
+    caps_ex: u32,
+}
+impl EnhancedCaps {
+    fn from_connect(object: Option<&Value>) -> Self {
+        let mut caps = Self::default();
+        let Some(object) = object else {
+            return caps;
+        };
+        if let Some(Value::StrictArray(list)) = object.get("fourCcList") {
+            for entry in list.iter().filter_map(Value::as_str) {
+                caps.declare(entry, FOURCC_CAN_FORWARD);
+            }
+        } else if let Some(Value::EcmaArray(fields)) = object.get("fourCcList") {
+            for entry in fields.iter().filter_map(|(_, value)| value.as_str()) {
+                caps.declare(entry, FOURCC_CAN_FORWARD);
+            }
+        }
+        if let Some(Value::Object(fields) | Value::EcmaArray(fields)) =
+            object.get("videoFourCcInfoMap")
+        {
+            caps.info_map = true;
+            for (name, flags) in fields {
+                if let Some(flags) = flags.as_number().filter(|f| f.is_finite()) {
+                    caps.declare(name, flags);
+                }
+            }
+        }
+        if let Some(value) = object.get("capsEx").and_then(Value::as_number) {
+            if value.is_finite() && value >= 0.0 && value <= f64::from(u32::MAX) {
+                caps.caps_ex = value as u32 & CAPS_EX_FORWARDED;
+            }
+        }
+        caps
+    }
+    /// `"*"` (any codec) stands for every forwarded FourCC.
+    fn declare(&mut self, name: &str, flags: f64) {
+        if name == "*" {
+            for fourcc in ENHANCED_VIDEO_FOURCCS {
+                self.add(fourcc, flags);
+            }
+        } else if let Ok(fourcc) = <[u8; 4]>::try_from(name.as_bytes()) {
+            if ENHANCED_VIDEO_FOURCCS.contains(&fourcc) {
+                self.add(fourcc, flags);
+            }
+        }
+    }
+    fn add(&mut self, fourcc: [u8; 4], flags: f64) {
+        match self.video.iter_mut().find(|(known, _)| *known == fourcc) {
+            Some((_, known)) if self.info_map => *known = flags,
+            Some(_) => {}
+            None => self.video.push((fourcc, flags)),
+        }
+    }
+    fn announces(&self, fourcc: &[u8; 4]) -> bool {
+        self.video.iter().any(|(known, _)| known == fourcc)
+    }
+    fn is_enhanced(&self) -> bool {
+        !self.video.is_empty()
+    }
+    /// Fields added to the destination `connect` command object.
+    fn connect_fields(&self) -> Vec<(String, Value)> {
+        if !self.is_enhanced() {
+            return Vec::new();
+        }
+        let name = |fourcc: &[u8; 4]| String::from_utf8_lossy(fourcc).into_owned();
+        let mut fields = vec![(
+            "fourCcList".to_owned(),
+            Value::StrictArray(
+                self.video
+                    .iter()
+                    .map(|(fourcc, _)| Value::String(name(fourcc)))
+                    .collect(),
+            ),
+        )];
+        if self.info_map {
+            fields.push((
+                "videoFourCcInfoMap".to_owned(),
+                Value::Object(
+                    self.video
+                        .iter()
+                        .map(|(fourcc, flags)| (name(fourcc), Value::Number(*flags)))
+                        .collect(),
+                ),
+            ));
+        }
+        if self.caps_ex != 0 {
+            fields.push(("capsEx".to_owned(), Value::Number(f64::from(self.caps_ex))));
+        }
+        fields
+    }
+}
+
+/// What this ingest states in its `connect` result to an Enhanced publisher.
+fn enhanced_server_fields() -> Vec<(String, Value)> {
+    vec![
+        (
+            "videoFourCcInfoMap".to_owned(),
+            Value::Object(
+                ENHANCED_VIDEO_FOURCCS
+                    .iter()
+                    .map(|fourcc| {
+                        (
+                            String::from_utf8_lossy(fourcc).into_owned(),
+                            Value::Number(FOURCC_CAN_FORWARD),
+                        )
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "capsEx".to_owned(),
+            Value::Number(f64::from(CAPS_EX_FORWARDED)),
+        ),
+    ]
+}
+
+fn classify(message: &Message) -> EngineResult<MediaClass> {
+    match message.type_id {
+        rtmp::VIDEO if message.payload.first().is_some_and(|b| b & 0x80 != 0) => {
+            let video = parse_ex_video(&message.payload)?;
+            Ok(match video.packet_type {
+                _ if video.fourcc.is_none() => MediaClass::Signal,
+                video_packet::SEQUENCE_START => MediaClass::Config,
+                video_packet::CODED_FRAMES | video_packet::CODED_FRAMES_X => MediaClass::Coded {
+                    keyframe: video.frame_type == VIDEO_FRAME_KEY,
+                },
+                video_packet::METADATA => MediaClass::Context,
+                _ => MediaClass::Signal,
+            })
+        }
+        rtmp::VIDEO => {
+            if message.payload.len() < 5 || message.payload[0] & 0x0f != 7 {
+                return Err(Fault(
+                    "Only H.264 AVC or Enhanced RTMP (hvc1, av01, vp09, avc1) video is supported by this build",
+                ));
+            }
+            match message.payload[1] {
+                0 => Ok(MediaClass::Config),
+                1 => Ok(MediaClass::Coded {
+                    keyframe: message.payload[0] >> 4 == 1,
+                }),
+                2 => Ok(MediaClass::Coded { keyframe: false }),
+                _ => Err(Fault("Unsupported AVC packet type")),
+            }
+        }
         rtmp::AUDIO => {
+            if message.payload.first().is_some_and(|b| b >> 4 == 9) {
+                return Err(Fault(
+                    "Enhanced RTMP audio (ExHeader) is not supported by this build; use AAC",
+                ));
+            }
             if message.payload.len() < 2 || message.payload[0] >> 4 != 10 {
                 return Err(Fault("Only AAC audio is supported by this build"));
             }
-            if message.payload[1] > 1 {
-                return Err(Fault("Unsupported AAC packet type"));
+            match message.payload[1] {
+                0 => Ok(MediaClass::Config),
+                1 => Ok(MediaClass::Coded { keyframe: false }),
+                _ => Err(Fault("Unsupported AAC packet type")),
             }
-            Ok((message.payload[1] == 0, false))
         }
-        rtmp::DATA_AMF0 | rtmp::DATA_AMF3 => Ok((false, false)),
+        rtmp::DATA_AMF0 | rtmp::DATA_AMF3 => Ok(MediaClass::Context),
         _ => Err(Fault("Unsupported media message type")),
     }
 }
@@ -1104,6 +1448,8 @@ struct Upstream {
     writer: UpWriter,
     stream_id: u32,
     ack: rtmp::AckTracker,
+    /// Enhanced RTMP codecs announced in this connection's `connect`.
+    announced: EnhancedCaps,
 }
 
 fn upstream_command(message: &Message) -> EngineResult<Option<amf0::Command>> {
@@ -1210,7 +1556,11 @@ fn upstream_host(url: &url::Url) -> EngineResult<String> {
     }
 }
 
-async fn connect_upstream(route: &Route, key: &str) -> EngineResult<Upstream> {
+async fn connect_upstream(
+    route: &Route,
+    key: &str,
+    enhanced: &EnhancedCaps,
+) -> EngineResult<Upstream> {
     let url =
         url::Url::parse(&route.upstream_url).map_err(|_| Fault("Invalid upstream server URL"))?;
     let host = upstream_host(&url)?;
@@ -1258,31 +1608,32 @@ async fn connect_upstream(route: &Route, key: &str) -> EngineResult<Upstream> {
         writer: ChunkWriter::new(write_half),
         stream_id: 1,
         ack: rtmp::AckTracker::new(ACK_WINDOW),
+        announced: enhanced.clone(),
     };
     let app = url.path().trim_matches('/');
-    let connect = rtmp::command_message(
-        "connect",
-        1.0,
-        0,
-        vec![Value::object([
-            ("app", Value::String(app.into())),
-            (
-                "tcUrl",
-                Value::String(route.upstream_url.trim_end_matches('/').into()),
-            ),
-            (
-                "flashVer",
-                Value::String("FMLE/3.0 (compatible; Open-Delay)".into()),
-            ),
-            ("fpad", Value::Boolean(false)),
-            ("capabilities", Value::Number(15.0)),
-            ("audioCodecs", Value::Number(4071.0)),
-            ("videoCodecs", Value::Number(252.0)),
-            ("videoFunction", Value::Number(1.0)),
-            ("objectEncoding", Value::Number(0.0)),
-        ])],
-    )
-    .map_err(|_| Fault("Upstream connect encoding failed"))?;
+    let Value::Object(mut properties) = Value::object([
+        ("app", Value::String(app.into())),
+        (
+            "tcUrl",
+            Value::String(route.upstream_url.trim_end_matches('/').into()),
+        ),
+        (
+            "flashVer",
+            Value::String("FMLE/3.0 (compatible; Open-Delay)".into()),
+        ),
+        ("fpad", Value::Boolean(false)),
+        ("capabilities", Value::Number(15.0)),
+        ("audioCodecs", Value::Number(4071.0)),
+        ("videoCodecs", Value::Number(252.0)),
+        ("videoFunction", Value::Number(1.0)),
+        ("objectEncoding", Value::Number(0.0)),
+    ]) else {
+        unreachable!("Value::object builds an object");
+    };
+    // E-RTMP: without the announced FourCCs platforms refuse HEVC/AV1/VP9.
+    properties.extend(enhanced.connect_fields());
+    let connect = rtmp::command_message("connect", 1.0, 0, vec![Value::Object(properties)])
+        .map_err(|_| Fault("Upstream connect encoding failed"))?;
     // Keep the initial 128-byte framing here: long connect commands must work.
     write(&mut upstream.writer, &connect).await?;
     upstream.result(1.0).await?;
@@ -1524,6 +1875,7 @@ async fn playback(
     mut commands: CommandReceiver,
     cancel: CancellationToken,
     restore_delay: bool,
+    enhanced: EnhancedCaps,
 ) -> EngineResult<()> {
     let mut state = Playback::new();
     if restore_delay {
@@ -1561,11 +1913,18 @@ async fn playback(
                 };
             }
         }
-        let connection = tokio::select! {_ = cancel.cancelled()=>return Ok(()),result=connect_upstream(&route,&key)=>result};
+        // A publisher that did not declare its Enhanced codec is covered by
+        // its received sequence start; if that arrives only after this
+        // connect, the re-anchor reconnects to announce it.
+        let mut caps = enhanced.clone();
+        if let Some(fourcc) = configured_video_fourcc(&media)? {
+            caps.add(fourcc, FOURCC_CAN_FORWARD);
+        }
+        let connection = tokio::select! {_ = cancel.cancelled()=>return Ok(()),result=connect_upstream(&route,&key,&caps)=>result};
         let mut upstream = match connection {
             Ok(upstream) => upstream,
             Err(fault) => {
-                recovering(&service, &route.id, generation, fault.0);
+                recovering(&service, &route.id, generation, &fault.message);
                 wait_retry(&cancel, &mut retry).await?;
                 continue;
             }
@@ -1595,7 +1954,7 @@ async fn playback(
                 if connected_at.elapsed() >= Duration::from_secs(30) {
                     retry = 0;
                 }
-                recovering(&service, &route.id, generation, fault.0);
+                recovering(&service, &route.id, generation, &fault.message);
                 // Previously sent source stays selected across retries. A fresh
                 // keyframe is selected only at the explicitly requested delay.
                 wait_retry(&cancel, &mut retry).await?;
@@ -1645,7 +2004,7 @@ impl Playback {
     }
 }
 
-fn recovering(service: &Service, id: &str, generation: u64, detail: &'static str) {
+fn recovering(service: &Service, id: &str, generation: u64, detail: &str) {
     service.record("warning", &format!("Route {id}: {detail}; reconnecting"));
     let _ = service.lock_controller().set_error(
         id,
@@ -1761,12 +2120,21 @@ async fn play_connected(
                 state.anchor_wall = Instant::now();
                 let configs = {
                     let shared = media.lock().map_err(|_| Fault("Media state unavailable"))?;
-                    if !shared.configs.contains_key(&rtmp::VIDEO) {
-                        return Err(Fault("Missing AVC decoder configuration").into());
+                    let Some(video) = shared.configs.get(&rtmp::VIDEO) else {
+                        return Err(Fault("Missing video decoder configuration").into());
+                    };
+                    if enhanced_video_fourcc(&video.payload)
+                        .is_some_and(|fourcc| !upstream.announced.announces(&fourcc))
+                    {
+                        // The destination connected before the codec was known.
+                        return Err(PlaybackFailure::Upstream(Fault(
+                            "Destination connected before the Enhanced RTMP codec was known; reconnecting to announce it",
+                        )));
                     }
                     [rtmp::DATA_AMF0, rtmp::DATA_AMF3, rtmp::AUDIO, rtmp::VIDEO]
                         .into_iter()
                         .filter_map(|kind| shared.configs.get(&kind).cloned())
+                        .chain(shared.video_metadata.clone())
                         .collect::<Vec<_>>()
                 };
                 for mut context in configs {
@@ -1889,15 +2257,29 @@ fn output_timestamp(
     }
 }
 
-/// AVC composition time offset (PTS - DTS, signed 24-bit) of a coded video
-/// message; zero for anything else (Enhanced RTMP is refused at ingest).
+/// Composition time offset (PTS - DTS, signed 24-bit ms) of a coded video
+/// message: legacy AVC and E-RTMP CodedFrames of avc1/hvc1; zero otherwise
+/// (AV1/VP9, CodedFramesX, configuration, audio).
 fn composition_offset(type_id: u8, payload: &[u8]) -> i64 {
     match payload {
+        [header, ..] if type_id == rtmp::VIDEO && header & 0x80 != 0 => {
+            parse_ex_video(payload).map_or(0, |video| video.cts)
+        }
         [header, 1, a, b, c, ..] if type_id == rtmp::VIDEO && header & 0x0f == 7 => {
             i64::from(i32::from_be_bytes([*a, *b, *c, 0]) >> 8)
         }
         _ => 0,
     }
+}
+
+/// FourCC of the received Enhanced RTMP video sequence start, if any.
+fn configured_video_fourcc(media: &Mutex<SessionMedia>) -> EngineResult<Option<[u8; 4]>> {
+    Ok(media
+        .lock()
+        .map_err(|_| Fault("Media state unavailable"))?
+        .configs
+        .get(&rtmp::VIDEO)
+        .and_then(|config| enhanced_video_fourcc(&config.payload)))
 }
 
 fn select_packet(
@@ -1996,10 +2378,10 @@ mod tests {
             .any(|route| route.is_connected));
         shutdown.cancel();
         drop(guard);
-        assert!(matches!(
-            pending.join().unwrap(),
-            Err(Fault("Local engine is stopping"))
-        ));
+        assert_eq!(
+            pending.join().unwrap().unwrap_err(),
+            Fault("Local engine is stopping")
+        );
         let after = serde_json::to_value(controller.lock().unwrap().snapshot()).unwrap();
         assert_eq!(after, before);
     }
@@ -2225,6 +2607,191 @@ mod tests {
         assert_eq!(clock.unwrap(0xfffffff5).unwrap(), 0xfffffff5);
         assert_eq!(clock.unwrap(20).unwrap(), (1u64 << 32) + 20);
     }
+    /// E-RTMP ExVideoTagHeader: IsExHeader | FrameType << 4 | PacketType,
+    /// then the FourCC; SI24 CTS only for CodedFrames of avc1/hvc1.
+    fn ex_video(frame: u8, packet: u8, fourcc: &[u8; 4], body: &[u8]) -> Message {
+        let mut payload = vec![0x80 | frame << 4 | packet];
+        payload.extend_from_slice(fourcc);
+        payload.extend_from_slice(body);
+        Message {
+            csid: 6,
+            timestamp: 0,
+            type_id: rtmp::VIDEO,
+            stream_id: 1,
+            payload: payload.into(),
+        }
+    }
+    const KEY: MediaClass = MediaClass::Coded { keyframe: true };
+    const INTER: MediaClass = MediaClass::Coded { keyframe: false };
+    #[test]
+    fn enhanced_hevc_header_carries_configuration_keyframes_and_cts() {
+        assert_eq!(
+            classify(&ex_video(1, 0, b"hvc1", &[1, 2, 3])).unwrap(),
+            MediaClass::Config
+        );
+        let coded = ex_video(1, 1, b"hvc1", &[0, 0, 67, 9]);
+        assert_eq!(classify(&coded).unwrap(), KEY);
+        assert_eq!(composition_offset(rtmp::VIDEO, &coded.payload), 67);
+        let negative = ex_video(2, 1, b"hvc1", &[0xff, 0xff, 0xdf, 9]);
+        assert_eq!(classify(&negative).unwrap(), INTER);
+        assert_eq!(composition_offset(rtmp::VIDEO, &negative.payload), -33);
+        // CodedFramesX: no SI24 on the wire, CTS implied zero; the first
+        // body byte must not be read as an offset.
+        let x = ex_video(2, 3, b"hvc1", &[0, 0, 67]);
+        assert_eq!(classify(&x).unwrap(), INTER);
+        assert_eq!(composition_offset(rtmp::VIDEO, &x.payload), 0);
+        assert_eq!(
+            classify(&ex_video(1, 3, b"hvc1", &[9])).unwrap(),
+            KEY,
+            "keyframe = FrameType 1"
+        );
+        // SequenceEnd is forwarded but is neither context nor media.
+        assert_eq!(
+            classify(&ex_video(1, 2, b"hvc1", &[])).unwrap(),
+            MediaClass::Signal
+        );
+        // Metadata (HDR colorInfo) is replaceable context; FrameType ignored.
+        assert_eq!(
+            classify(&ex_video(5, 4, b"hvc1", &[2, 0, 9])).unwrap(),
+            MediaClass::Context
+        );
+        // Enhanced AVC carries a CTS too.
+        let avc = ex_video(2, 1, b"avc1", &[0, 0, 33, 1]);
+        assert_eq!(classify(&avc).unwrap(), INTER);
+        assert_eq!(composition_offset(rtmp::VIDEO, &avc.payload), 33);
+    }
+    #[test]
+    fn enhanced_av1_and_vp9_have_no_composition_offset() {
+        assert_eq!(
+            classify(&ex_video(1, 0, b"av01", &[0x81, 0, 0])).unwrap(),
+            MediaClass::Config
+        );
+        // AV1 CodedFrames has no SI24: the OBUs start right after the FourCC.
+        let av1 = ex_video(1, 1, b"av01", &[0x12, 0, 0x0a]);
+        assert_eq!(classify(&av1).unwrap(), KEY);
+        assert_eq!(composition_offset(rtmp::VIDEO, &av1.payload), 0);
+        assert_eq!(classify(&ex_video(2, 1, b"av01", &[0x32])).unwrap(), INTER);
+        let vp9 = ex_video(1, 1, b"vp09", &[0x82, 0x49, 0x83]);
+        assert_eq!(classify(&vp9).unwrap(), KEY);
+        assert_eq!(composition_offset(rtmp::VIDEO, &vp9.payload), 0);
+        // 0x97 = ExHeader keyframe ModEx: never read as legacy AVC (codec 7).
+        assert_eq!(composition_offset(rtmp::VIDEO, &[0x97, 1, 0, 0, 67]), 0);
+    }
+    #[test]
+    fn enhanced_modex_is_parsed_through_to_the_real_packet() {
+        // ModEx TimestampOffsetNano (3 bytes), then CodedFrames hvc1 + CTS.
+        let payload = [
+            0x97, 2, 0x00, 0x01, 0x02, 0x01, b'h', b'v', b'c', b'1', 0, 0, 67, 9,
+        ];
+        let message = Message {
+            payload: Bytes::copy_from_slice(&payload),
+            ..ex_video(1, 1, b"hvc1", &[])
+        };
+        assert_eq!(classify(&message).unwrap(), KEY);
+        assert_eq!(composition_offset(rtmp::VIDEO, &payload), 67);
+        let truncated = Message {
+            payload: Bytes::copy_from_slice(&payload[..4]),
+            ..message
+        };
+        assert!(classify(&truncated).is_err());
+    }
+    #[test]
+    fn unknown_fourcc_and_out_of_scope_enhanced_features_are_explicit_errors() {
+        let unknown = classify(&ex_video(1, 0, b"vvc1", &[1])).unwrap_err();
+        assert!(unknown.message.contains("'vvc1'"), "{unknown}");
+        let binary = classify(&ex_video(1, 0, &[0, 1, 2, 3], &[1])).unwrap_err();
+        assert!(binary.message.contains("0x00010203"), "{binary}");
+        // Multitrack (packet type 6), then OneTrack | CodedFrames, FourCC.
+        let multitrack = Message {
+            payload: Bytes::from_static(&[0x96, 0x01, b'h', b'v', b'c', b'1', 0, 0, 0, 0]),
+            ..ex_video(1, 1, b"hvc1", &[])
+        };
+        let error = classify(&multitrack).unwrap_err();
+        assert!(error.message.contains("multitrack"), "{error}");
+        assert!(classify(&ex_video(1, 5, b"av01", &[1])).is_err());
+        assert!(classify(&ex_video(1, 9, b"hvc1", &[1])).is_err());
+        let audio = Message {
+            type_id: rtmp::AUDIO,
+            payload: Bytes::from_static(&[0x90, b'O', b'p', b'u', b's']),
+            ..ex_video(1, 1, b"hvc1", &[])
+        };
+        let error = classify(&audio).unwrap_err();
+        assert!(error.message.contains("Enhanced RTMP audio"), "{error}");
+    }
+    #[test]
+    fn publisher_codec_announcement_is_relayed_to_the_destination_connect() {
+        let obs = Value::object([
+            ("app", Value::String("live".into())),
+            (
+                "fourCcList",
+                Value::StrictArray(vec![
+                    Value::String("hvc1".into()),
+                    Value::String("Opus".into()),
+                    Value::String("vvc1".into()),
+                ]),
+            ),
+            ("capsEx", Value::Number(15.0)),
+        ]);
+        let mut caps = EnhancedCaps::from_connect(Some(&obs));
+        assert!(caps.announces(b"hvc1") && !caps.announces(b"av01"));
+        // Reconnect and Multitrack are not relayed: this engine handles neither.
+        assert_eq!(caps.caps_ex, 0x0c);
+        caps.add(*b"av01", FOURCC_CAN_FORWARD);
+        let fields = caps.connect_fields();
+        assert_eq!(
+            fields[0],
+            (
+                "fourCcList".to_owned(),
+                Value::StrictArray(vec![
+                    Value::String("hvc1".into()),
+                    Value::String("av01".into())
+                ])
+            )
+        );
+        assert!(fields.iter().all(|(name, _)| name != "videoFourCcInfoMap"));
+        let v2 = Value::object([(
+            "videoFourCcInfoMap",
+            Value::object([("*", Value::Number(4.0)), ("hvc1", Value::Number(3.0))]),
+        )]);
+        let caps = EnhancedCaps::from_connect(Some(&v2));
+        assert!(ENHANCED_VIDEO_FOURCCS.iter().all(|f| caps.announces(f)));
+        let map = caps
+            .connect_fields()
+            .into_iter()
+            .find(|(name, _)| name == "videoFourCcInfoMap")
+            .unwrap()
+            .1;
+        assert_eq!(map.get("hvc1"), Some(&Value::Number(3.0)));
+        assert_eq!(map.get("av01"), Some(&Value::Number(4.0)));
+        // A legacy H.264 publisher keeps the former connect untouched.
+        let legacy = EnhancedCaps::from_connect(Some(&Value::object([(
+            "app",
+            Value::String("live".into()),
+        )])));
+        assert!(legacy.connect_fields().is_empty());
+    }
+    #[test]
+    fn hevc_reanchor_keeps_presentation_after_everything_already_sent() {
+        // Same F1 guarantee as AVC, the CTS now read from an ExHeader.
+        let mut state = Playback::new();
+        state.cursor = Some(100);
+        state.last_output = 8000;
+        state.last_by_type.insert(rtmp::VIDEO, 8000);
+        state.last_video_pts = Some(8134);
+        let mut video = TrackCadence::default();
+        for source in [0, 33, 67, 100, 133, 167] {
+            video.observe(source);
+        }
+        let cadence = HashMap::from([(rtmp::VIDEO, video)]);
+        let keyframe = ex_video(1, 1, b"hvc1", &[0, 0, 67]);
+        let next = state.next_anchor(&cadence, composition_offset(rtmp::VIDEO, &keyframe.payload));
+        assert_eq!(next, 8100);
+        // AV1 (no CTS): one whole frame after the last presentation time.
+        let keyframe = ex_video(1, 1, b"av01", &[0x12]);
+        state.last_video_pts = Some(8000);
+        let next = state.next_anchor(&cadence, composition_offset(rtmp::VIDEO, &keyframe.payload));
+        assert_eq!(next, 8033);
+    }
     #[test]
     fn unsupported_codec_and_enhanced_headers_are_explicit_errors() {
         let message = |kind, payload: Vec<u8>| Message {
@@ -2239,7 +2806,15 @@ mod tests {
         assert!(classify(&message(rtmp::AUDIO, vec![0x2f, 0])).is_err());
         assert_eq!(
             classify(&message(rtmp::VIDEO, vec![0x17, 1, 0, 0, 0])).unwrap(),
-            (false, true)
+            KEY
+        );
+        assert_eq!(
+            classify(&message(rtmp::VIDEO, vec![0x17, 0, 0, 0, 0])).unwrap(),
+            MediaClass::Config
+        );
+        assert_eq!(
+            classify(&message(rtmp::AUDIO, vec![0xaf, 1, 0])).unwrap(),
+            INTER
         );
     }
     #[test]
@@ -2372,9 +2947,10 @@ mod tests {
             enabled: true,
             include_in_group: true,
         };
-        let mut upstream = connect_upstream(&route, "test-key?temporary=1")
-            .await
-            .unwrap();
+        let mut upstream =
+            connect_upstream(&route, "test-key?temporary=1", &EnhancedCaps::default())
+                .await
+                .unwrap();
         assert_eq!(upstream.stream_id, 7);
         write(
             &mut upstream.writer,
@@ -2646,6 +3222,7 @@ mod tests {
             writer: ChunkWriter::new(write_half),
             stream_id: 1,
             ack: rtmp::AckTracker::new(ACK_WINDOW),
+            announced: EnhancedCaps::default(),
         };
         let (_commands, mut receiver) = command_channel();
         let mut state = Playback::new();
@@ -2677,7 +3254,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             result,
-            Err(PlaybackFailure::Upstream(Fault(UPSTREAM_TRANSPORT_FAILED)))
+            Err(PlaybackFailure::Upstream(fault)) if fault == Fault(UPSTREAM_TRANSPORT_FAILED)
         ));
         assert!(state.cursor.is_none());
         assert!(
@@ -2689,8 +3266,8 @@ mod tests {
     #[test]
     fn upstream_rejections_are_distinct_from_transport_failures() {
         let rejected = upstream_status_fault("error", "NetStream.Publish.BadName").unwrap();
-        assert_eq!(rejected.0, UPSTREAM_REJECTED);
-        assert_ne!(rejected.0, UPSTREAM_TRANSPORT_FAILED);
+        assert_eq!(rejected.message, UPSTREAM_REJECTED);
+        assert_ne!(rejected.message, UPSTREAM_TRANSPORT_FAILED);
         assert!(upstream_status_fault("status", "NetStream.Publish.Start").is_none());
     }
 
@@ -2728,7 +3305,11 @@ mod tests {
             enabled: true,
             include_in_group: true,
         };
-        let _ = timeout(Duration::from_secs(3), connect_upstream(&route, "k")).await;
+        let _ = timeout(
+            Duration::from_secs(3),
+            connect_upstream(&route, "k", &EnhancedCaps::default()),
+        )
+        .await;
         timeout(Duration::from_secs(1), accepted)
             .await
             .unwrap()

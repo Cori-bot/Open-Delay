@@ -43,6 +43,14 @@ Les préférences de ports peuvent différer des ports effectivement liés tant 
 
 `effective_delay_ms` mesure le délai volontaire réellement appliqué ; `actual_latency_ms` par route mesure séparément l'écart entre source reçue et média envoyé. Une consigne n'est jamais un acquittement de bascule. L'interface rejette les réponses de forme invalide et masque un overlay dont l'état ne peut plus être rafraîchi.
 
+### Codecs acceptés (`diagnostics.capabilities`)
+
+`capabilities` vaut `{h264_aac:true, enhanced_rtmp:true, enhanced_video:["avc1","hvc1","av01","vp09"], updates:"desktop_only"}`. Le média est relayé tel quel, sans transcodage :
+
+- vidéo H.264 FLV classique et Enhanced RTMP v1/v2 (Veovera) mono-piste : `avc1` (H.264), `hvc1` (HEVC), `av01` (AV1), `vp09` (VP9) ; ModEx (dont `TimestampOffsetNano`) analysé et relayé intact ; `Metadata` (colorInfo HDR) conservé et renvoyé à chaque reprise ; `SequenceEnd` relayé dans l'ordre ;
+- audio : AAC uniquement.
+
+Le `connect` d'OBS (`fourCcList`, `videoFourCcInfoMap`, `capsEx`) est relayé à la plateforme, restreint aux codecs ci-dessus et à `capsEx` ModEx/TimestampNanoOffset ; un codec non déclaré est déduit de la séquence de démarrage reçue. Sont refusés avec un message explicite (erreur de route) : FourCC non listé (cité dans le message), vidéo multipiste (`Multitrack`), `MPEG2TSSequenceStart`, audio Enhanced (ExHeader : Opus, AC-3…), messages RTMP agrégés et changement de configuration codec en cours de session.
 
 ## Overlay piloté (0.2)
 

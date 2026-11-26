@@ -20,9 +20,11 @@ parser.add_argument('--service', type=Path, default=Path('target/debug/open-dela
 parser.add_argument('--mode', choices=['instant', 'overlay'], default='instant')
 parser.add_argument('--bframes', type=int, default=0,
     help='B-frames between references in the fixture (x264 -bf); 2 mirrors OBS/x264 main/high')
+parser.add_argument('--codec', choices=['h264', 'hevc', 'av1'], default='h264',
+    help='Fixture video codec; hevc/av1 are published as Enhanced RTMP (hvc1/av01)')
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
-run = root / '.local/media-tests' / (args.mode + (f'-bf{args.bframes}' if args.bframes else '') + '-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
+run = root / '.local/media-tests' / (args.mode + ('' if args.codec == 'h264' else '-' + args.codec) + (f'-bf{args.bframes}' if args.bframes else '') + '-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
 run.mkdir(parents=True)
 ffmpeg = str(args.ffmpeg.resolve())
 ffprobe = str(args.ffmpeg.resolve().with_name('ffprobe.exe' if os.name == 'nt' else 'ffprobe'))
@@ -118,6 +120,10 @@ def analyze(reference, capture):
         'decode_exit': decoded.returncode, 'decode_error_bytes': len(decoded.stderr)}
     (run / 'analysis.json').write_text(json.dumps(result, indent=2))
     (run / 'mappings.json').write_text(json.dumps(mappings))
+    codecs=subprocess.run([ffprobe,'-v','error','-select_streams','v','-show_entries','stream=codec_name','-of','json',str(capture)],capture_output=True,check=True,creationflags=flags)
+    result['capture_video_codec']=[item['codec_name'] for item in json.loads(codecs.stdout)['streams']]
+    (run / 'analysis.json').write_text(json.dumps(result, indent=2))
+    assert result['capture_video_codec']==[args.codec], result
     assert video and audio, 'No uniquely matched A/V packets'
     assert unmatched == 0 and regressions == 0 and decoded.returncode == 0 and not decoded.stderr, result
     assert non_increasing == 0 and not duplicate_pts, result
@@ -128,13 +134,26 @@ def analyze(reference, capture):
     assert cut_offsets and max(cut_offsets)<.08, 'A/V cut boundaries differ by more than 80ms'
     return result
 
+# FLV carries HEVC/AV1 as Enhanced RTMP (ExHeader + FourCC); the RTMP client
+# announces them in its connect (fourCcList) like OBS 30+.
+VIDEO_ENCODERS = {
+    'h264': ['-c:v', 'libx264', '-preset', 'ultrafast', '-bf', str(args.bframes)],
+    # Closed GOP (IDR keyframes) like OBS hardware HEVC encoders: x265 defaults
+    # to open GOP, whose RASL frames cannot decode after a cut at a CRA keyframe.
+    'hevc': ['-c:v', 'libx265', '-preset', 'ultrafast', '-bf', str(args.bframes), '-x265-params', 'log-level=error:open-gop=0'],
+    # AV1 has no B-frame reordering at the container level (PTS == DTS).
+    'av1': ['-c:v', 'libsvtav1', '-preset', '12', '-pix_fmt', 'yuv420p'],
+}
+ENHANCED = {'h264': [], 'hevc': ['-rtmp_enhanced_codecs', 'hvc1'], 'av1': ['-rtmp_enhanced_codecs', 'av01']}
+assert not (args.codec == 'av1' and args.bframes), 'AV1 fixture has no B-frame reordering'
+
 try:
     fixture = run / 'reference.flv'
     # Video frame count is a visible source clock; chirps make audio payloads non-periodic.
     drawtext = "drawtext=fontfile='C\\:/Windows/Fonts/consola.ttf':text='%{n}':x=20:y=20:fontsize=32:fontcolor=white:box=1:boxcolor=black@0.7" if os.name == 'nt' else "drawtext=text='%{n}':x=20:y=20:fontsize=32:fontcolor=white"
     generated = subprocess.run([ffmpeg, '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30',
         '-f', 'lavfi', '-i', 'aevalsrc=0.12*sin(2*PI*(260*t+13*t*t))|0.12*sin(2*PI*(390*t+19*t*t)):s=48000',
-        '-t', '27', '-vf', drawtext, '-c:v', 'libx264', '-preset', 'ultrafast', '-b:v', '1500k', '-g', '30', '-bf', str(args.bframes),
+        '-t', '27', '-vf', drawtext, *VIDEO_ENCODERS[args.codec], '-b:v', '1500k', '-g', '30',
         '-c:a', 'aac', '-b:a', '128k', '-f', 'flv', str(fixture)], capture_output=True, creationflags=flags)
     (run / 'fixture.log').write_bytes(generated.stderr)
     assert generated.returncode == 0, generated.stderr.decode(errors='replace')
@@ -166,7 +185,7 @@ try:
         f'rtmp://127.0.0.1:{sink_port}/test/test', '-map', '0', '-c', 'copy', '-f', 'flv', str(run / 'capture.flv')])
     time.sleep(.4)
     publisher = spawn('publisher', [ffmpeg, '-hide_banner', '-loglevel', 'warning', '-re', '-i', str(fixture),
-        '-map', '0', '-c', 'copy', '-f', 'flv', f"rtmp://127.0.0.1:{runtime['rtmp_port']}/test/test"])
+        '-map', '0', '-c', 'copy', '-f', 'flv', *ENHANCED[args.codec], f"rtmp://127.0.0.1:{runtime['rtmp_port']}/test/test"])
     start, done, events = time.monotonic(), set(), []
     schedule = [(8,'delay3',{'action':'set_delay','delay_ms':3000}), (13,'delay5',{'action':'set_delay','delay_ms':5000}),
         (21,'live',{'action':'go_live'})] if args.mode == 'instant' else [
