@@ -1,6 +1,8 @@
 //! Engine fault injection with a local fake upstream: ports 0, temporary data,
 //! never a real platform.
-use open_delay_core::{Config, Controller, DiskHistory, RouteStatus};
+use open_delay_core::{
+    Action, Command, CommandResult, Config, Controller, DiskHistory, RouteStatus,
+};
 use open_delay_rtmp::{
     self as rtmp,
     amf0::{self, Value},
@@ -458,4 +460,530 @@ async fn platform_rejection_is_reported_distinctly_from_transport_failure() {
         .unwrap()
         .unwrap();
     platform.abort();
+}
+
+// ---------------------------------------------------------------------------
+// R13 / K1: publisher (OBS) reconnect while a delay is active.
+// ---------------------------------------------------------------------------
+
+/// Embedded source tags carry the publisher session in their high bits so the
+/// fake platform can tell which session a delivered frame came from.
+const SESSION_SPAN: u64 = 1 << 32;
+const FRAME_MS: u32 = 100;
+
+fn tagged_keyframe(session: u64, timestamp: u32) -> Message {
+    let mut payload = vec![0x17, 1, 0, 0, 0];
+    payload.extend_from_slice(&(session * SESSION_SPAN + u64::from(timestamp)).to_be_bytes());
+    media(rtmp::VIDEO, timestamp, payload)
+}
+
+/// One coded frame received by the fake platform.
+#[derive(Debug, Clone, Copy)]
+struct Delivered {
+    connection: u64,
+    session: u64,
+    source: u64,
+    /// Source lag behind the latest frame the same publisher session has sent.
+    lag: Option<u64>,
+    at: Instant,
+}
+
+/// Fake platform accepting every (re)connection. `open` gates the
+/// publication confirmation of new connections.
+struct Platform {
+    delivered: Arc<Mutex<Vec<Delivered>>>,
+    connections: Arc<AtomicU64>,
+    task: JoinHandle<()>,
+}
+impl Platform {
+    fn start(listener: TcpListener, latest: Arc<AtomicU64>, open: watch::Receiver<bool>) -> Self {
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(AtomicU64::new(0));
+        let (log, count) = (delivered.clone(), connections.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let connection = count.fetch_add(1, Ordering::SeqCst) + 1;
+                let (log, latest, mut open) = (log.clone(), latest.clone(), open.clone());
+                tokio::spawn(async move {
+                    if rtmp::server_handshake(&mut socket).await.is_err() {
+                        return;
+                    }
+                    let (read, write_half) = socket.into_split();
+                    let mut reader = ChunkReader::new(read);
+                    let mut writer = ChunkWriter::new(write_half);
+                    loop {
+                        let Ok(message) = reader.read_message().await else {
+                            return;
+                        };
+                        if !matches!(message.type_id, rtmp::COMMAND_AMF0 | rtmp::COMMAND_AMF3) {
+                            continue;
+                        }
+                        let Ok(command) = amf0::command(&message) else {
+                            continue;
+                        };
+                        let reply = match command.name.as_str() {
+                            "connect" => rtmp::connect_result(command.transaction_id).unwrap(),
+                            "createStream" => {
+                                rtmp::create_stream_result(command.transaction_id, 1).unwrap()
+                            }
+                            "publish" => {
+                                if open.wait_for(|open| *open).await.is_err() {
+                                    return;
+                                }
+                                rtmp::on_status(
+                                    message.stream_id,
+                                    "NetStream.Publish.Start",
+                                    "Ready",
+                                )
+                                .unwrap()
+                            }
+                            _ => continue,
+                        };
+                        let started = command.name == "publish";
+                        if writer.write_message(&reply).await.is_err() {
+                            return;
+                        }
+                        if started {
+                            break;
+                        }
+                    }
+                    while let Ok(message) = reader.read_message().await {
+                        if !is_coded_video(&message) {
+                            continue;
+                        }
+                        let tag = embedded_source(&message);
+                        let current = latest.load(Ordering::SeqCst);
+                        let session = tag / SESSION_SPAN;
+                        let source = tag % SESSION_SPAN;
+                        let lag = (current / SESSION_SPAN == session)
+                            .then(|| (current % SESSION_SPAN).saturating_sub(source));
+                        log.lock().unwrap().push(Delivered {
+                            connection,
+                            session,
+                            source,
+                            lag,
+                            at: Instant::now(),
+                        });
+                    }
+                });
+            }
+        });
+        Self {
+            delivered,
+            connections,
+            task,
+        }
+    }
+    fn session(&self, session: u64) -> Vec<Delivered> {
+        self.delivered
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|frame| frame.session == session)
+            .copied()
+            .collect()
+    }
+}
+
+/// OBS-like publisher sending one tagged keyframe every `FRAME_MS`, its
+/// timestamps restarting at zero for every session like a real encoder.
+struct Obs {
+    writer: Writer,
+    session: u64,
+    source: u32,
+    latest: Arc<AtomicU64>,
+}
+impl Obs {
+    async fn frame(&mut self) {
+        let frame = tagged_keyframe(self.session, self.source);
+        send(&mut self.writer, frame).await;
+        self.latest.store(
+            self.session * SESSION_SPAN + u64::from(self.source),
+            Ordering::SeqCst,
+        );
+        self.source += FRAME_MS;
+        tokio::time::sleep(Duration::from_millis(u64::from(FRAME_MS))).await;
+    }
+    async fn feed_for(&mut self, duration: Duration) {
+        let end = Instant::now() + duration;
+        while Instant::now() < end {
+            self.frame().await;
+        }
+    }
+    /// Feed until `done` holds for the route, recording every sampled status.
+    async fn feed_until(
+        &mut self,
+        service: &Service,
+        limit: Duration,
+        seen: &mut Vec<RouteStatus>,
+        done: impl Fn(&RouteStatus) -> bool,
+    ) -> RouteStatus {
+        let end = Instant::now() + limit;
+        loop {
+            let status = route_status(service);
+            seen.push(status.clone());
+            if done(&status) {
+                return status;
+            }
+            assert!(
+                Instant::now() < end,
+                "condition not reached; last status {status:?}"
+            );
+            self.frame().await;
+        }
+    }
+}
+
+struct Harness {
+    service: Service,
+    ingest: SocketAddr,
+    server: JoinHandle<()>,
+    platform: Platform,
+    latest: Arc<AtomicU64>,
+    open: watch::Sender<bool>,
+    _dir: tempfile::TempDir,
+}
+impl Harness {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let service = service(dir.path(), upstream.local_addr().unwrap());
+        let (ingest, server) = start_ingest(&service).await;
+        let latest = Arc::new(AtomicU64::new(0));
+        let (open, gate) = watch::channel(true);
+        let platform = Platform::start(upstream, latest.clone(), gate);
+        Self {
+            service,
+            ingest,
+            server,
+            platform,
+            latest,
+            open,
+            _dir: dir,
+        }
+    }
+    async fn publish(&self, session: u64) -> Obs {
+        let mut writer = publish(self.ingest).await;
+        send(&mut writer, video_config()).await;
+        Obs {
+            writer,
+            session,
+            source: 0,
+            latest: self.latest.clone(),
+        }
+    }
+    fn execute(&self, id: &str, action: Action) -> CommandResult {
+        self.service.controller.lock().unwrap().execute(Command {
+            id: id.into(),
+            route_ids: None,
+            action,
+        })
+    }
+    fn resume_target(&self) -> Option<u64> {
+        self.service
+            .controller
+            .lock()
+            .unwrap()
+            .resume_intent("custom")
+            .map(|intent| intent.target_ms)
+    }
+    /// Session 1 with `delay` applied and protecting the output.
+    async fn protected_session(&self, delay: u64) -> Obs {
+        let mut obs = self.publish(1).await;
+        obs.feed_for(Duration::from_millis(300)).await;
+        assert!(
+            self.execute("protect", Action::SetDelay { delay_ms: delay })
+                .success
+        );
+        obs.feed_until(&self.service, Duration::from_secs(10), &mut vec![], |r| {
+            r.effective_mode == "instant_delayed" && r.effective_delay_ms + 300 >= delay
+        })
+        .await;
+        obs
+    }
+    /// OBS drops its connection; the route must be released promptly.
+    async fn end(&self, obs: Obs) {
+        drop(obs.writer);
+        let end = Instant::now() + Duration::from_secs(3);
+        while route_status(&self.service).is_connected {
+            assert!(
+                Instant::now() < end,
+                "publisher session was not released within 3 s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    fn diagnostics(&self) -> Vec<String> {
+        self.service
+            .diagnostics
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.message.clone())
+            .collect()
+    }
+    async fn shutdown(self) {
+        self.service.shutdown.cancel();
+        timeout(Duration::from_secs(5), self.server)
+            .await
+            .expect("engine did not stop within 5 s")
+            .unwrap();
+        self.platform.task.abort();
+    }
+}
+
+/// While the delay is rebuilt the route says so and never claims protection
+/// or live output.
+fn assert_rebuilding(status: &RouteStatus) {
+    assert!(
+        matches!(
+            status.effective_mode.as_str(),
+            "building_delay" | "transitioning"
+        ),
+        "{status:?}"
+    );
+    assert_eq!(status.effective_delay_ms, 0, "{status:?}");
+    assert_eq!(
+        status.recovery_reason.as_deref(),
+        Some("publisher_reconnect"),
+        "{status:?}"
+    );
+}
+
+/// R13 (a): after OBS reconnects with a delay of N s, no frame of the new
+/// session reaches the platform less than N s behind the source, and the
+/// route goes through the rebuild before it is protected again.
+#[tokio::test]
+async fn r13_publisher_reconnect_never_outputs_below_the_active_delay() {
+    const DELAY: u64 = 2000;
+    let h = Harness::new().await;
+    let obs = h.protected_session(DELAY).await;
+    h.end(obs).await;
+    let reconnected = Instant::now();
+    let mut obs = h.publish(2).await;
+    let mut seen = vec![];
+    let protected = obs
+        .feed_until(&h.service, Duration::from_secs(12), &mut seen, |r| {
+            !r.resume_build && r.effective_mode == "instant_delayed"
+        })
+        .await;
+    obs.feed_for(Duration::from_millis(1000)).await;
+    assert!(seen.first().unwrap().resume_build, "{seen:?}");
+    for status in seen.iter().filter(|status| status.resume_build) {
+        assert_rebuilding(status);
+    }
+    assert!(seen.iter().all(|status| status.effective_mode != "live"));
+    assert_eq!(protected.recovery_reason, None);
+    assert!(protected.effective_delay_ms + 300 >= DELAY, "{protected:?}");
+    assert_eq!(protected.desired_delay_ms, DELAY);
+    assert_eq!(h.resume_target(), None);
+    let frames = h.platform.session(2);
+    assert!(!frames.is_empty(), "the rebuilt delay produced no output");
+    // The lag is measured against the last frame already sent, which can be
+    // up to one frame period older than the wall clock.
+    let margin = u64::from(FRAME_MS) + 50;
+    for frame in &frames {
+        let lag = frame.lag.expect("frame from a different session");
+        assert!(lag + margin >= DELAY, "frame sent {lag} ms behind source");
+    }
+    let first = frames[0].at.duration_since(reconnected);
+    assert!(
+        first + Duration::from_millis(margin) >= Duration::from_millis(DELAY),
+        "first frame {first:?} after the reconnect"
+    );
+    h.shutdown().await;
+}
+
+/// R13 (b): an explicit go-live during the rebuild switches to live output
+/// cleanly, abandons the intent and never resumes the delay afterwards.
+#[tokio::test]
+async fn r13_go_live_during_rebuild_goes_live_without_phantom_resume() {
+    const DELAY: u64 = 2000;
+    let h = Harness::new().await;
+    let obs = h.protected_session(DELAY).await;
+    h.end(obs).await;
+    let mut obs = h.publish(2).await;
+    obs.feed_for(Duration::from_millis(500)).await;
+    assert_rebuilding(&route_status(&h.service));
+    assert!(h.execute("live", Action::GoLive).success);
+    assert_eq!(h.resume_target(), None);
+    obs.feed_until(&h.service, Duration::from_secs(5), &mut vec![], |r| {
+        r.effective_mode == "live" && r.bytes_sent > 0
+    })
+    .await;
+    let went_live = h.platform.session(2).len();
+    assert!(went_live > 0, "go-live produced no output");
+    // Longer than the abandoned delay: nothing may rebuild it.
+    let mut after = vec![];
+    let end = Instant::now() + Duration::from_millis(DELAY + 1500);
+    while Instant::now() < end {
+        after.push(route_status(&h.service));
+        obs.frame().await;
+    }
+    for status in &after {
+        assert_eq!(status.effective_mode, "live", "{status:?}");
+        assert_eq!(status.desired_delay_ms, 0);
+        assert!(!status.resume_build);
+        assert_eq!(status.recovery_reason, None);
+    }
+    assert_eq!(h.resume_target(), None);
+    let frames = h.platform.session(2);
+    assert!(frames.len() > went_live + 10, "live output stalled");
+    let connection = frames[0].connection;
+    let mut previous = None;
+    for frame in &frames {
+        assert_eq!(frame.connection, connection, "destination reconnected");
+        let lag = frame.lag.unwrap();
+        assert!(lag <= 1000, "frame {lag} ms behind source after go-live");
+        assert!(previous < Some(frame.source), "source went backwards");
+        previous = Some(frame.source);
+    }
+    h.shutdown().await;
+}
+
+/// R13 (c): without an active delay a publisher reconnect stays a plain live
+/// restart.
+#[tokio::test]
+async fn r13_reconnect_without_delay_keeps_direct_output() {
+    let h = Harness::new().await;
+    let mut obs = h.publish(1).await;
+    obs.feed_until(&h.service, Duration::from_secs(5), &mut vec![], |r| {
+        r.bytes_sent > 0
+    })
+    .await;
+    h.end(obs).await;
+    assert_eq!(h.resume_target(), None);
+    let reconnected = Instant::now();
+    let mut obs = h.publish(2).await;
+    let mut seen = vec![];
+    let end = Instant::now() + Duration::from_secs(5);
+    while h.platform.session(2).is_empty() {
+        assert!(Instant::now() < end, "no live output after the reconnect");
+        seen.push(route_status(&h.service));
+        obs.frame().await;
+    }
+    obs.feed_for(Duration::from_millis(500)).await;
+    let first = h.platform.session(2)[0].at.duration_since(reconnected);
+    assert!(
+        first < Duration::from_millis(1500),
+        "live restart took {first:?}"
+    );
+    for frame in h.platform.session(2) {
+        assert!(frame.lag.unwrap() <= 1000, "{frame:?}");
+    }
+    for status in &seen {
+        assert!(!status.resume_build, "{status:?}");
+        assert_ne!(
+            status.recovery_reason.as_deref(),
+            Some("publisher_reconnect")
+        );
+        assert_eq!(status.desired_delay_ms, 0);
+    }
+    assert_eq!(route_status(&h.service).effective_mode, "live");
+    h.shutdown().await;
+}
+
+/// R13 (d): OBS stopping for good while the delay is being rebuilt must not
+/// leave the playback waiting for a command: the session is released at once
+/// and nothing reaches the platform.
+#[tokio::test]
+async fn r13_publisher_ending_during_rebuild_releases_the_session() {
+    const DELAY: u64 = 2000;
+    let h = Harness::new().await;
+    let obs = h.protected_session(DELAY).await;
+    h.end(obs).await;
+    let mut obs = h.publish(2).await;
+    obs.feed_for(Duration::from_millis(500)).await;
+    assert_rebuilding(&route_status(&h.service));
+    let connections = h.platform.connections.load(Ordering::SeqCst);
+    h.end(obs).await;
+    tokio::time::sleep(Duration::from_millis(DELAY)).await;
+    assert!(h.platform.session(2).is_empty());
+    assert_eq!(
+        h.platform.connections.load(Ordering::SeqCst),
+        connections,
+        "the destination was contacted without decodable delayed media"
+    );
+    let status = route_status(&h.service);
+    assert!(!status.is_connected);
+    assert!(!status.resume_build);
+    // The intent survives for the next session (contract K1).
+    assert_eq!(h.resume_target(), Some(DELAY));
+    let diagnostics = h.diagnostics();
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|message| message.contains("did not stop")),
+        "{diagnostics:?}"
+    );
+    h.shutdown().await;
+}
+
+/// R13: a delay change while the destination is still confirming the rebuilt
+/// transition drops that connection (AwaitingResume) and reconnects once for
+/// the new target, without a reconnect storm or any frame below the target.
+#[tokio::test]
+async fn r13_delay_change_while_destination_connects_rebuilds_the_new_target() {
+    const DELAY: u64 = 2000;
+    const NEW_DELAY: u64 = 3500;
+    let h = Harness::new().await;
+    let obs = h.protected_session(DELAY).await;
+    h.end(obs).await;
+    let before = h.platform.connections.load(Ordering::SeqCst);
+    h.open.send_replace(false);
+    let mut obs = h.publish(2).await;
+    let mut seen = vec![];
+    // The Seek for the restored delay is emitted and the engine is now
+    // waiting for the platform to confirm the publication.
+    obs.feed_until(&h.service, Duration::from_secs(8), &mut seen, |r| {
+        r.effective_mode == "transitioning"
+    })
+    .await;
+    let end = Instant::now() + Duration::from_secs(2);
+    while h.platform.connections.load(Ordering::SeqCst) == before {
+        assert!(Instant::now() < end, "engine never contacted the platform");
+        obs.frame().await;
+    }
+    assert!(
+        h.execute(
+            "longer",
+            Action::SetDelay {
+                delay_ms: NEW_DELAY
+            }
+        )
+        .success
+    );
+    h.open.send_replace(true);
+    let protected = obs
+        .feed_until(&h.service, Duration::from_secs(12), &mut seen, |r| {
+            !r.resume_build && r.effective_mode == "instant_delayed"
+        })
+        .await;
+    obs.feed_for(Duration::from_millis(800)).await;
+    assert!(
+        protected.effective_delay_ms + 300 >= NEW_DELAY,
+        "{protected:?}"
+    );
+    for status in seen.iter().filter(|status| status.resume_build) {
+        assert_rebuilding(status);
+    }
+    assert!(seen.iter().all(|status| status.effective_mode != "live"));
+    let frames = h.platform.session(2);
+    assert!(!frames.is_empty());
+    for frame in &frames {
+        let lag = frame.lag.unwrap();
+        assert!(
+            lag + u64::from(FRAME_MS) + 50 >= NEW_DELAY,
+            "frame sent {lag} ms behind source"
+        );
+    }
+    let reconnects = h.platform.connections.load(Ordering::SeqCst) - before;
+    assert!(
+        (2..=3).contains(&reconnects),
+        "{reconnects} destination connections for one delay change"
+    );
+    h.shutdown().await;
 }

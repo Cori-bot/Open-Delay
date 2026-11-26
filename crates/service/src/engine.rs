@@ -67,7 +67,7 @@ fn admit_route(
     controller: &Mutex<open_delay_core::Controller>,
     shutdown: &CancellationToken,
     route_id: &str,
-) -> EngineResult<u64> {
+) -> EngineResult<(u64, bool)> {
     let mut controller = controller
         .lock()
         .map_err(|_| Fault("Controller unavailable"))?;
@@ -76,9 +76,10 @@ fn admit_route(
     if shutdown.is_cancelled() {
         return Err(Fault("Local engine is stopping"));
     }
-    controller
+    let generation = controller
         .connect(route_id)
-        .map_err(|_| Fault("Route admission failed"))
+        .map_err(|_| Fault("Route admission failed"))?;
+    Ok((generation, controller.resume_intent(route_id).is_some()))
 }
 
 /// Minimal accept seam: transient accept failures must be testable without
@@ -405,7 +406,8 @@ async fn publisher(
             // Admission and replacement share the registry lock. A competing
             // publisher cannot increment generation before proving the same
             // ephemeral publish name as the currently active session.
-            let generation = admit_route(&service.controller, &service.shutdown, &route.id)?;
+            let (generation, restore_delay) =
+                admit_route(&service.controller, &service.shutdown, &route.id)?;
             if let Some(previous) = registry.insert(
                 route.id.clone(),
                 SessionHandle {
@@ -417,10 +419,10 @@ async fn publisher(
             ) {
                 previous.cancel.cancel();
             }
-            Some(generation)
+            Some((generation, restore_delay))
         }
     };
-    let Some(generation) = admission else {
+    let Some((generation, restore_delay)) = admission else {
         write(
             &mut writer,
             &rtmp::on_status(
@@ -445,6 +447,7 @@ async fn publisher(
         notify.clone(),
         commands_rx,
         cancel.clone(),
+        restore_delay,
     ));
     service.publish();
     let mut output_joined = false;
@@ -1163,6 +1166,7 @@ struct Playback {
     requested_delay: u64,
     last_output_source: Option<u64>,
     unapplied_revision: Option<u64>,
+    restoring_delay: bool,
 }
 impl Playback {
     fn new() -> Self {
@@ -1178,6 +1182,7 @@ impl Playback {
             requested_delay: 0,
             last_output_source: None,
             unapplied_revision: None,
+            restoring_delay: false,
         }
     }
     fn command(&mut self, action: TimelineAction, latest: u64) -> EngineResult<()> {
@@ -1224,6 +1229,30 @@ impl Playback {
         }
         anchor
     }
+
+    fn check_resume_transition(
+        &mut self,
+        service: &Service,
+        id: &str,
+        generation: u64,
+    ) -> EngineResult<bool> {
+        let revision = match self.pending {
+            Some(Pending::Seek { revision, .. } | Pending::Live { revision, .. }) => revision,
+            _ => return Ok(false),
+        };
+        if service
+            .controller
+            .lock()
+            .map_err(|_| Fault("Controller unavailable"))?
+            .transition_is_current(id, generation, revision)
+        {
+            Ok(true)
+        } else {
+            // A newer target may still be buffering and have no queued Seek yet.
+            self.pending = None;
+            Ok(false)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1236,12 +1265,43 @@ async fn playback(
     notify: Arc<Notify>,
     mut commands: CommandReceiver,
     cancel: CancellationToken,
+    restore_delay: bool,
 ) -> EngineResult<()> {
     let mut state = Playback::new();
+    if restore_delay {
+        state.restoring_delay = true;
+        state.pending = None;
+    }
     let mut retry = 0usize;
     loop {
         if cancel.is_cancelled() {
             return Ok(());
+        }
+        if state.restoring_delay {
+            // Leave the destination disconnected until the controller has
+            // enough decodable history or explicitly authorizes live output.
+            let mut action = next_command(&mut commands);
+            loop {
+                if let Some(action) = action.filter(|action| action.generation == generation) {
+                    let latest = media
+                        .lock()
+                        .map_err(|_| Fault("Media state unavailable"))?
+                        .latest_source;
+                    state.command(action, latest)?;
+                }
+                if state.check_resume_transition(&service, &route.id, generation)? {
+                    break;
+                }
+                action = tokio::select! {
+                    _ = cancel.cancelled() => return Ok(()),
+                    changed = commands.changed() => {
+                        if changed.is_err() {
+                            return Ok(());
+                        }
+                        commands.borrow_and_update().clone()
+                    }
+                };
+            }
         }
         let connection = tokio::select! {_ = cancel.cancelled()=>return Ok(()),result=connect_upstream(&route,&key)=>result};
         let mut upstream = match connection {
@@ -1272,6 +1332,7 @@ async fn playback(
         match result {
             Ok(()) => return Ok(()),
             Err(PlaybackFailure::Terminal(fault)) => return Err(fault),
+            Err(PlaybackFailure::AwaitingResume) => continue,
             Err(PlaybackFailure::Upstream(fault)) => {
                 if connected_at.elapsed() >= Duration::from_secs(30) {
                     retry = 0;
@@ -1354,6 +1415,7 @@ async fn wait_retry(cancel: &CancellationToken, retry: &mut usize) -> EngineResu
 enum PlaybackFailure {
     Terminal(Fault),
     Upstream(Fault),
+    AwaitingResume,
 }
 impl From<Fault> for PlaybackFailure {
     fn from(fault: Fault) -> Self {
@@ -1408,6 +1470,11 @@ async fn play_connected(
                 .filter(|action| action.generation == generation)
             {
                 state.command(action, latest)?;
+            }
+            if state.restoring_delay
+                && !state.check_resume_transition(service, &route.id, generation)?
+            {
+                return Err(PlaybackFailure::AwaitingResume);
             }
             let (selected, reanchor) =
                 select_packet(service, &route.id, generation, state, latest)?;
@@ -1482,6 +1549,11 @@ async fn play_connected(
                 stream_id: upstream.stream_id,
                 payload: Bytes::copy_from_slice(&stored.payload),
             };
+            if state.restoring_delay
+                && !state.check_resume_transition(service, &route.id, generation)?
+            {
+                return Err(PlaybackFailure::AwaitingResume);
+            }
             write(&mut upstream.writer, &message)
                 .await
                 .map_err(|_| PlaybackFailure::Upstream(Fault(UPSTREAM_TRANSPORT_FAILED)))?;
@@ -1521,6 +1593,7 @@ async fn play_connected(
                         .applied(&route.id, generation, revision, packet.timestamp_ms)
                         .is_ok()
                     {
+                        state.restoring_delay = false;
                         state.unapplied_revision = None;
                     }
                 }
@@ -1545,7 +1618,14 @@ fn select_packet(
     if let Some(pending) = &state.pending {
         let selected = match pending {
             Pending::Initial => history.seek_keyframe(id, generation, latest),
-            Pending::Seek { target, .. } => {
+            Pending::Seek {
+                target,
+                requested_delay,
+                ..
+            } => {
+                if state.restoring_delay && latest < *requested_delay {
+                    return Ok((None, false));
+                }
                 Some(history.seek_keyframe(id, generation, *target).ok_or(Fault(
                     "No retained keyframe can sustain the requested delay",
                 ))?)

@@ -581,6 +581,104 @@ fn k1_reconnect_while_building_keeps_intent_and_go_live_abandons_it() {
     assert_eq!(c.resume_intent("twitch"), None);
 }
 
+/// Reconnected session with a 15 s intent restored and its Seek emitted.
+fn rebuilt_seek(c: &mut Controller) -> (u64, TimelineAction) {
+    let g = c.connect("twitch").unwrap();
+    progress(c, g, 30_000, 0);
+    c.execute(command("d", Action::SetDelay { delay_ms: 15_000 }));
+    let seek = c.drain_actions().pop().unwrap();
+    c.applied("twitch", g, seek.revision, 15_000).unwrap();
+    c.disconnect("twitch", g).unwrap();
+    let g2 = c.connect("twitch").unwrap();
+    progress(c, g2, 16_000, 0);
+    let seek = c.drain_actions().pop().unwrap();
+    assert!(matches!(seek.kind, TimelineActionKind::Seek { .. }));
+    (g2, seek)
+}
+
+#[test]
+fn k1_transition_is_current_only_for_the_latest_connected_seek() {
+    let mut c = controller(Mode::Instant);
+    let (g2, seek) = rebuilt_seek(&mut c);
+    assert!(c.transition_is_current("twitch", g2, seek.revision));
+    assert!(!c.transition_is_current("twitch", g2 - 1, seek.revision));
+    assert!(!c.transition_is_current("twitch", g2, seek.revision + 1));
+    assert!(!c.transition_is_current("unknown", g2, seek.revision));
+    // A newer target supersedes the queued Seek before any history exists for it.
+    c.execute(command("longer", Action::SetDelay { delay_ms: 20_000 }));
+    assert!(!c.transition_is_current("twitch", g2, seek.revision));
+    let r = route(&c.snapshot(), "twitch").clone();
+    assert_eq!(r.effective_mode, "building_delay");
+    assert!(r.resume_build);
+    assert_eq!(c.resume_intent("twitch").unwrap().target_ms, 20_000);
+    c.disconnect("twitch", g2).unwrap();
+    assert!(!c.transition_is_current("twitch", g2, seek.revision + 1));
+}
+
+#[test]
+fn k1_applied_transition_is_no_longer_current() {
+    let mut c = controller(Mode::Instant);
+    let (g2, seek) = rebuilt_seek(&mut c);
+    c.applied("twitch", g2, seek.revision, 1_000).unwrap();
+    assert!(!c.transition_is_current("twitch", g2, seek.revision));
+}
+
+#[test]
+fn k1_zero_delay_during_rebuild_goes_live_and_drops_the_intent() {
+    let mut c = controller(Mode::Instant);
+    let g = c.connect("twitch").unwrap();
+    progress(&mut c, g, 30_000, 0);
+    c.execute(command("d", Action::SetDelay { delay_ms: 15_000 }));
+    let seek = c.drain_actions().pop().unwrap();
+    c.applied("twitch", g, seek.revision, 15_000).unwrap();
+    c.disconnect("twitch", g).unwrap();
+    let g2 = c.connect("twitch").unwrap();
+    progress(&mut c, g2, 2_000, 0);
+    assert!(
+        c.execute(command("zero", Action::SetDelay { delay_ms: 0 }))
+            .success
+    );
+    assert_eq!(c.resume_intent("twitch"), None);
+    let live = c.drain_actions().pop().unwrap();
+    assert!(matches!(live.kind, TimelineActionKind::Live));
+    assert!(c.transition_is_current("twitch", g2, live.revision));
+    c.applied("twitch", g2, live.revision, 2_000).unwrap();
+    let status = c.snapshot();
+    let r = route(&status, "twitch");
+    assert_eq!(r.effective_mode, "live");
+    assert_eq!(r.desired_delay_ms, 0);
+    assert!(!r.resume_build);
+    assert_eq!(r.recovery_reason, None);
+}
+
+#[test]
+fn k1_disabling_a_disconnected_route_discards_its_intent() {
+    let mut c = controller(Mode::Instant);
+    let g = c.connect("twitch").unwrap();
+    c.execute(command(
+        "prepare",
+        Action::PrepareDelay { delay_ms: 15_000 },
+    ));
+    c.disconnect("twitch", g).unwrap();
+    assert!(c.resume_intent("twitch").is_some());
+    let mut twitch = c
+        .config()
+        .routes
+        .iter()
+        .find(|r| r.id == "twitch")
+        .unwrap()
+        .clone();
+    twitch.enabled = false;
+    c.save_route(twitch.clone()).unwrap();
+    assert_eq!(c.resume_intent("twitch"), None);
+    twitch.enabled = true;
+    c.save_route(twitch).unwrap();
+    c.connect("twitch").unwrap();
+    let status = c.snapshot();
+    assert_eq!(route(&status, "twitch").desired_delay_ms, 0);
+    assert!(!route(&status, "twitch").resume_build);
+}
+
 #[test]
 fn k1_go_live_while_disconnected_abandons_group_intent() {
     let mut c = controller(Mode::Instant);

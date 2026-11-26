@@ -397,14 +397,6 @@ impl Controller {
     pub fn resume_intent(&self, id: &str) -> Option<ResumeIntent> {
         self.runtime.get(id).and_then(|s| s.resume)
     }
-    /// Drop a kept delay intent (e.g. the user explicitly wants live output).
-    pub fn clear_resume_intent(&mut self, id: &str) {
-        if let Some(s) = self.runtime.get_mut(id) {
-            if s.resume.take().is_some() {
-                self.sequence += 1;
-            }
-        }
-    }
     /// History the engine must keep for `id`: the user preference or any
     /// larger delay currently selected, applied, being built or resumed. The
     /// preference itself is never changed by delay commands.
@@ -599,6 +591,12 @@ impl Controller {
         s.resume = None;
         self.sequence += 1;
         Ok(())
+    }
+    /// Whether a queued transition still matches the connected source and its latest command.
+    pub fn transition_is_current(&self, id: &str, generation: u64, revision: u64) -> bool {
+        self.runtime.get(id).is_some_and(|s| {
+            s.connected && s.generation == generation && s.revision == revision && s.seeking
+        })
     }
     pub fn observed_output(
         &mut self,
@@ -890,7 +888,9 @@ impl Controller {
             }
             return Ok(());
         }
-        if s.recovering {
+        // A publisher rebuilding a delay may still need a fresh Seek after
+        // its first attempt to connect to the destination failed.
+        if s.recovering && s.resume.is_none() {
             return Ok(());
         }
         if let Some(p) = &s.pending {
