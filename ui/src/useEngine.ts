@@ -4,13 +4,15 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { parseCommandResult } from './validation';
 import { createCommandScheduler } from './commandScheduler';
-import { commandProblem, describeError, hotkeyBinding, mergeProblem, nextBackoff, routesNeedRefresh, shouldHandleHotkey } from './engineLogic';
+import { commandProblem, describeError, hotkeyBinding, joinProblems, mergeProblem, nativeProblems, nextBackoff, routesNeedRefresh, shouldHandleHotkey } from './engineLogic';
 import type { Problem } from './engineLogic';
 import type { Command, Preferences, RouteConfig, Status } from './types';
 export function useEngine() {
   const [status, setStatus] = useState<Status | null>(null);
   const [preferences, setPreferences] = useState<Preferences | null>(null);
   const [routes, setRoutes] = useState<RouteConfig[]>([]);
+  // Configuration revision the route list was read at (F3); null for older engines.
+  const [routesRevision, setRoutesRevision] = useState<string | null>(null);
   const [error, setError] = useState<Problem | null>(null);
   const [transportError, setTransportError] = useState<Problem | null>(null);
   const [nativeError, setNativeError] = useState<Problem | null>(null);
@@ -32,8 +34,8 @@ export function useEngine() {
     const request = ++routesRequest.current;
     const epoch = lifecycle.current;
     try {
-      const next = await api.routes(controller.signal);
-      if (mounted.current && lifecycle.current === epoch && request === routesRequest.current) setRoutes(next);
+      const next = await api.routeList(controller.signal);
+      if (mounted.current && lifecycle.current === epoch && request === routesRequest.current) { setRoutes(next.routes); setRoutesRevision(next.revision); }
     } catch (cause) {
       if (!controller.signal.aborted) console.warn('Open-Delay: route list refresh failed', cause);
     } finally {
@@ -59,9 +61,9 @@ export function useEngine() {
     refreshController.current?.abort();
     const controller = new AbortController(); refreshController.current = controller;
     try {
-      const [nextStatus, nextRoutes] = await Promise.all([api.status(controller.signal), api.routes(controller.signal)]);
+      const [nextStatus, nextRoutes] = await Promise.all([api.status(controller.signal), api.routeList(controller.signal)]);
       if (!mounted.current || controller.signal.aborted || lifecycle.current !== epoch || requestId !== refreshId.current) return;
-      if (routeRequest === routesRequest.current) setRoutes(nextRoutes);
+      if (routeRequest === routesRequest.current) { setRoutes(nextRoutes.routes); setRoutesRevision(nextRoutes.revision); }
       applyStatus(nextStatus);
     } catch (cause) {
       if (!controller.signal.aborted) throw cause;
@@ -135,19 +137,19 @@ export function useEngine() {
   const lastRouteCheck = useRef(-1);
   useEffect(() => {
     // A route saved or removed elsewhere (desktop, another dock) changes the engine status first.
-    if (!status || status.sequence === lastRouteCheck.current || !routesNeedRefresh(status, routes)) return;
+    if (!status || status.sequence === lastRouteCheck.current || !routesNeedRefresh(status, routes, routesRevision)) return;
     lastRouteCheck.current = status.sequence;
     void reloadRoutes();
-  }, [status, routes, reloadRoutes]);
+  }, [status, routes, routesRevision, reloadRoutes]);
   useEffect(() => {
     if (!isDesktop()) return;
     let stopped = false;
     const remove: (() => void)[] = [];
     let nativeRevision = 0;
     const desktopState = (value: unknown) => {
-      if (!value || typeof value !== 'object' || !('errors' in value) || !Array.isArray(value.errors) || !value.errors.every((entry: unknown) => typeof entry === 'string')) throw new Error('Invalid desktop status');
-      const message = value.errors.join(' · ');
-      if (!stopped) setNativeError(message ? { fr: message, en: message, severity: 2 } : null);
+      // Coded diagnostics are translated (U-I4); older desktop builds still send plain text.
+      const problem = joinProblems(nativeProblems(value));
+      if (!stopped) setNativeError(problem);
     };
     async function attach() {
       const statusRemove = await listen<unknown>('desktop-status', event => { nativeRevision++; try { desktopState(event.payload); } catch (cause) { if (!stopped) setNativeError(describeError(cause)); } });

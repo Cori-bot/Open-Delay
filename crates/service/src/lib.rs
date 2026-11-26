@@ -80,6 +80,17 @@ pub fn config_write_gate() -> &'static tokio::sync::Mutex<()> {
     &GATE
 }
 
+/// Content revision of a configuration section (64-bit FNV-1a of its JSON, hex).
+/// Equal contents always give the same revision, whichever path changed them
+/// (API edit, mode command, another client), so clients can detect stale copies.
+pub fn revision_of<T: serde::Serialize>(value: &T) -> String {
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+
 /// Why a configuration edit did not complete.
 #[derive(Debug)]
 pub enum EditError {
@@ -259,7 +270,15 @@ impl Service {
     /// Status JSON. A poisoned controller is recovered and flagged with
     /// `"degraded": CONTROLLER_POISONED`; `None` only if serialisation fails (logged).
     pub fn snapshot(&self) -> Option<serde_json::Value> {
-        let status = self.lock_controller().snapshot();
+        let (status, routes_revision, preferences_revision) = {
+            let controller = self.lock_controller();
+            let config = controller.config();
+            (
+                controller.snapshot(),
+                revision_of(&config.routes),
+                revision_of(&config.preferences),
+            )
+        };
         let mut value = match serde_json::to_value(status) {
             Ok(value) => value,
             Err(error) => {
@@ -268,6 +287,9 @@ impl Service {
             }
         };
         value["version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
+        // Clients compare these with the revision of what they loaded (F3, U-I3).
+        value["routes_revision"] = serde_json::json!(routes_revision);
+        value["preferences_revision"] = serde_json::json!(preferences_revision);
         value["endpoints"] = serde_json::json!({"api_base":format!("http://127.0.0.1:{}",self.api_port),"rtmp_port":self.rtmp_port});
         if let Some(reason) = self.degraded_reason() {
             value["degraded"] = serde_json::json!(reason);

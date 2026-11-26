@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError } from './api';
-import { bufferOptions, commandProblem, describeError, groupRoutes, hotkeyBinding, isChosenDelay, mergeProblem, nextBackoff, rebasePreferences, routeStateKey, routesNeedRefresh, shouldHandleHotkey, uniqueRouteIdentity } from './engineLogic';
+import { bufferOptions, commandProblem, describeError, groupRoutes, hotkeyBinding, isChosenDelay, mergeProblem, nativeProblems, nextBackoff, rebasePreferences, routeStateKey, routesNeedRefresh, shouldHandleHotkey, uniqueRouteIdentity } from './engineLogic';
 import { defaultPreferences } from './types';
 import type { RouteConfig, RouteStatus, Status } from './types';
 
@@ -32,6 +32,16 @@ describe('U-C1 group routes come from the live status', () => {
     expect(routesNeedRefresh(live, [config()])).toBe(false);
     expect(routesNeedRefresh(status([runtime()]), [config()])).toBe(false);
     expect(routesNeedRefresh(null, [config()])).toBe(false);
+  });
+  it('F3: reloads routes whose address changed elsewhere through the configuration revision', () => {
+    const live = { ...status([runtime({ enabled: true, include_in_group: true, name: 'Twitch', platform: 'twitch' })]), routes_revision: 'b' };
+    // Same name, platform and flags: only local_app or upstream_url changed in another session.
+    expect(routesNeedRefresh(live, [config()], 'a')).toBe(true);
+    expect(routesNeedRefresh(live, [config()], 'b')).toBe(false);
+    // A list loaded without a revision (older engine) is refreshed once a revision is known.
+    expect(routesNeedRefresh(live, [config()], null)).toBe(true);
+    // Older engines without a revision keep the field comparison.
+    expect(routesNeedRefresh(status([runtime()]), [config()], null)).toBe(false);
   });
 });
 
@@ -94,6 +104,24 @@ describe('U-I1 / U-I4 localized errors', () => {
     expect(partial?.fr).toMatch(/reconnexion/i);
     expect(partial?.en).toMatch(/reconnect/i);
     expect(commandProblem({ ...base, success: false, reason: 'stream_disconnected', message: 'No connected routes selected' })?.fr).toMatch(/connect/);
+  });
+  it('U-I3: explains a preferences conflict instead of a generic refusal', () => {
+    const conflict = describeError(new ApiError('Preferences changed since they were read', 409, 'preferences_conflict'));
+    expect(conflict.fr).toMatch(/modifiés ailleurs/);
+    expect(conflict.en).toMatch(/changed elsewhere/);
+  });
+  it('U-I4: translates coded desktop diagnostics and never shows them raw', () => {
+    const [shortcut, startup, unknown] = nativeProblems({ errors: ['raw'], problems: [{ code: 'shortcut_unavailable', message: 'Shortcut Ctrl+L: HotKey already registered', subject: 'Ctrl+L' }, { code: 'startup_registration_failed', message: 'Windows startup: access denied' }, { code: 'future_code', message: 'Something new' }] });
+    expect(shortcut.fr).toMatch(/Raccourci Ctrl\+L indisponible/);
+    expect(shortcut.en).toMatch(/Shortcut Ctrl\+L unavailable/);
+    expect(startup.fr).toMatch(/lancement avec Windows/);
+    expect(unknown.fr).toContain('Something new');
+    // A desktop build that predates codes still yields its text.
+    expect(nativeProblems({ errors: ['legacy text'] })[0].fr).toContain('legacy text');
+    expect(nativeProblems({ errors: [] })).toEqual([]);
+    const refused = describeError({ code: 'stream_active', message: 'Stop the stream before restarting the local engine' });
+    expect(refused.fr).toMatch(/Arrêtez le stream/);
+    expect(refused.en).toMatch(/Stop the stream/);
   });
   it('keeps the most serious problem of recent commands', () => {
     const transport = { fr: 'a', en: 'a', severity: 3 };

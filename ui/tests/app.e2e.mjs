@@ -308,5 +308,83 @@ try {
     }
     assert.deepEqual(errors,[]); await page.close();
   }
+  {
+    // Two sessions (desktop window + OBS dock) on one stateful engine with revisions (F3, U-I3).
+    console.log('Checking two clients editing the same engine');
+    const engine = { routes:[{...route}], prefs:structuredClone({...preferences,language:'fr',onboarding_complete:true,quit_on_close:false,lan_ingest:false,hotkeys:{...preferences.hotkeys,go_live:null,custom_delay_ms:60000}}), routesRev:1, prefsRev:1, sequence:100, raceOnNextDockRead:false, conflicts:0 };
+    const snapshot = () => ({...status,sequence:engine.sequence,is_connected:false,routes:engine.routes.map(item=>({...runtime,id:item.id,is_connected:false,transport_state:'disconnected',effective_mode:'live',desired_delay_ms:0,effective_delay_ms:0,enabled:item.enabled,include_in_group:item.include_in_group,name:item.name,platform:item.platform})),preferences:engine.prefs,routes_revision:`r${engine.routesRev}`,preferences_revision:`p${engine.prefsRev}`,endpoints:{...status.endpoints,api_base:origin}});
+    const json = (request, data, code = 200, headers = {}) => request.fulfill({status:code,contentType:'application/json',headers,body:JSON.stringify(data)});
+    const attach = async (page, who) => page.route('**/api/v1/**', async request => {
+      const url = new URL(request.request().url()); const method = request.request().method();
+      if (url.pathname.endsWith('/session')) return json(request, {token:'isolated-test'});
+      if (url.pathname.endsWith('/events')) return request.fulfill({status:503,body:'unavailable'});
+      if (url.pathname.endsWith('/status')) return json(request, snapshot());
+      if (url.pathname.endsWith('/overlay-control')) return json(request, {config:null,revision:0,source_recent:false,test:null});
+      if (url.pathname.endsWith('/routes')) {
+        if (method === 'POST') {
+          const saved = request.request().postDataJSON();
+          engine.routes = engine.routes.some(item => item.id === saved.id) ? engine.routes.map(item => item.id === saved.id ? saved : item) : [...engine.routes, saved];
+          engine.routesRev++; engine.sequence++;
+          return json(request, {success:true,routes:engine.routes,revision:`r${engine.routesRev}`});
+        }
+        return json(request, {routes:engine.routes,revision:`r${engine.routesRev}`});
+      }
+      if (url.pathname.endsWith('/preferences')) {
+        const etag = () => ({ETag:`"p${engine.prefsRev}"`});
+        if (method === 'POST') {
+          const expected = request.request().headers()['if-match'];
+          if (expected && expected !== `"p${engine.prefsRev}"`) { engine.conflicts++; return json(request, {success:false,reason:'preferences_conflict',revision:`p${engine.prefsRev}`,message:'stale'}, 409, etag()); }
+          engine.prefs = request.request().postDataJSON(); engine.prefsRev++; engine.sequence++;
+          return json(request, {success:true,restart_required:false,revision:`p${engine.prefsRev}`,preferences:engine.prefs}, 200, etag());
+        }
+        const read = json(request, engine.prefs, 200, etag());
+        if (who === 'dock' && engine.raceOnNextDockRead) {
+          // The desktop saves between the dock's read and its write.
+          engine.raceOnNextDockRead = false;
+          await read;
+          engine.prefs = {...engine.prefs,lan_ingest:true}; engine.prefsRev++; engine.sequence++;
+          return;
+        }
+        return read;
+      }
+      if (url.pathname.endsWith('/commands')) return json(request, {success:true,status:snapshot(),results:[]});
+      return json(request, {entries:[]});
+    });
+    const context = await browser.newContext({viewport:{width:1100,height:820},reducedMotion:'reduce'});
+    await context.addInitScript(()=>{ localStorage.setItem('open-delay.language','fr'); localStorage.setItem('open-delay.intro-v1','seen'); });
+    const desktop = await context.newPage(); const dock = await context.newPage(); const errors = [];
+    for (const [page, who] of [[desktop,'desktop'],[dock,'dock']]) { page.on('pageerror', e=>errors.push(`${who}: ${e.message}`)); await attach(page, who); await page.goto(`${origin}/?page=routes`); await page.locator('.route-server').first().waitFor(); }
+    // F3: only the address and local path change in the dock; the desktop must follow without a reload.
+    await dock.getByRole('button',{name:'Modifier la destination',exact:true}).first().click();
+    const dialog = dock.getByRole('dialog');
+    await dialog.getByLabel('Serveur de destination').fill('rtmps://b.rtmps.youtube.com/live2');
+    await dialog.getByLabel('Chemin RTMP local').fill('youtube-main');
+    await dialog.getByRole('button',{name:'Enregistrer',exact:true}).click();
+    await dialog.waitFor({state:'detached'});
+    await desktop.getByText('rtmps://b.rtmps.youtube.com/live2',{exact:true}).waitFor({timeout:5000});
+    await desktop.locator('.copy-field').filter({hasText:'/youtube-main'}).waitFor({timeout:5000});
+    // U-I3: both sessions save settings from the same stale revision; no change is lost.
+    for (const page of [desktop, dock]) { await page.goto(`${origin}/?page=settings`); await page.getByLabel('Durée du raccourci personnalisé',{exact:true}).waitFor(); }
+    await desktop.getByRole('checkbox',{name:/Quitter à la fermeture de la fenêtre/}).check({force:true});
+    await desktop.getByRole('button',{name:'Enregistrer les réglages',exact:true}).click();
+    await desktop.getByText('Réglages enregistrés.',{exact:true}).waitFor();
+    assert.equal(engine.prefs.quit_on_close, true);
+    await dock.getByLabel('Durée du raccourci personnalisé',{exact:true}).fill('75');
+    engine.raceOnNextDockRead = true;
+    await dock.getByRole('button',{name:'Enregistrer les réglages',exact:true}).click();
+    await dock.getByText('Réglages enregistrés.',{exact:true}).waitFor();
+    assert.equal(engine.conflicts, 1, 'The stale write was refused once, then reapplied');
+    assert.equal(engine.prefs.hotkeys.custom_delay_ms, 75000);
+    assert.equal(engine.prefs.quit_on_close, true, 'The desktop change survives the dock save');
+    assert.equal(engine.prefs.lan_ingest, true, 'The change saved during the dock write survives');
+    // Each session shows the other one's saved values.
+    const desktopDelay = desktop.getByLabel('Durée du raccourci personnalisé',{exact:true});
+    for (let tries = 0; await desktopDelay.inputValue() !== '75' && tries < 50; tries++) await desktop.waitForTimeout(100);
+    assert.equal(await desktopDelay.inputValue(), '75');
+    assert.equal(await dock.getByRole('checkbox',{name:/Quitter à la fermeture de la fenêtre/}).isChecked(), true);
+    assert.deepEqual(errors, []);
+    await context.close();
+    console.log('OK two clients: route address and settings stay in sync without overwriting');
+  }
 } finally { await browser?.close(); await server.close(); }
 

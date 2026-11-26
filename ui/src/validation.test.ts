@@ -27,5 +27,7 @@ describe('local protocol validation', () => {
     expect(parseStatus({ ...snapshot, routes: [route] }).routes[0].enabled).toBeUndefined();
     expect(() => parseStatus({ ...snapshot, routes: [{ ...enriched, include_in_group: 'yes' }] })).toThrow();
     expect(() => parseStatus({ ...snapshot, routes: [{ ...enriched, revision: -1 }] })).toThrow();
+    expect(parseStatus({ ...snapshot, routes: [], routes_revision: 'a1', preferences_revision: 'b2' }).routes_revision).toBe('a1');
+    expect(() => parseStatus({ ...snapshot, routes: [], preferences_revision: 3 })).toThrow();
   });
 });

@@ -172,7 +172,11 @@ fn cors(response: &mut Response, origin: Option<&str>) {
         );
         response.headers_mut().insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("Content-Type,X-OpenDelay-Token"),
+            HeaderValue::from_static("Content-Type,X-OpenDelay-Token,If-Match"),
+        );
+        response.headers_mut().insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("ETag"),
         );
     }
 }
@@ -415,32 +419,81 @@ fn edit_response(result: Result<Value, crate::EditError>) -> Response {
 }
 async fn routes(State(service): State<Service>) -> Response {
     let routes = service.lock_controller().config().routes.clone();
-    Json(json!({"routes": routes})).into_response()
+    let revision = crate::revision_of(&routes);
+    Json(json!({"routes": routes, "revision": revision})).into_response()
 }
 async fn upsert_route(State(service): State<Service>, Json(route): Json<Route>) -> Response {
     let result = service
         .edit_config(move |c| c.upsert_route(route.clone()).map_err(|e| e.to_string()))
         .await
-        .map(|(_, after)| json!({"success":true,"routes":after.routes}));
+        .map(|(_, after)| json!({"success":true,"revision":crate::revision_of(&after.routes),"routes":after.routes}));
     edit_response(result)
 }
 async fn remove_route(State(service): State<Service>, Path(id): Path<String>) -> Response {
     let result = service
         .edit_config(move |c| c.remove_route(&id).map_err(|e| e.to_string()))
         .await
-        .map(|(_, after)| json!({"success":true,"routes":after.routes}));
+        .map(|(_, after)| json!({"success":true,"revision":crate::revision_of(&after.routes),"routes":after.routes}));
     edit_response(result)
 }
+/// `ETag` value for a preferences revision (a strong, quoted entity tag).
+fn etag(revision: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!("\"{revision}\"")).unwrap_or(HeaderValue::from_static("\"\""))
+}
+/// `reason` of the 409 answered when a conditional preferences write is stale.
+const PREFERENCES_CONFLICT: &str = "preferences_conflict";
 async fn preferences(State(service): State<Service>) -> Response {
     let preferences = service.lock_controller().config().preferences.clone();
-    Json(preferences).into_response()
+    let revision = crate::revision_of(&preferences);
+    let mut response = Json(preferences).into_response();
+    response.headers_mut().insert(header::ETAG, etag(&revision));
+    response
+}
+/// The revision a client based its write on: `If-Match` first, then a `revision`
+/// field in the body. `None` (or `If-Match: *`) keeps the unconditional write that
+/// older clients and the Stream Deck plugin rely on.
+fn expected_revision(headers: &axum::http::HeaderMap, body: &Value) -> Option<String> {
+    let header = headers
+        .get(header::IF_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .trim()
+                .trim_start_matches("W/")
+                .trim_matches('"')
+                .to_owned()
+        });
+    header
+        .or_else(|| {
+            body.get("revision")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|revision| revision != "*" && !revision.is_empty())
 }
 async fn save_preferences(
     State(service): State<Service>,
-    Json(preferences): Json<Preferences>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
 ) -> Response {
+    let expected = expected_revision(&headers, &body);
+    let preferences: Preferences = match serde_json::from_value(body) {
+        Ok(preferences) => preferences,
+        Err(error) => {
+            return failure(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Invalid preferences: {error}"),
+            )
+        }
+    };
     let result = service
         .edit_config(move |c| {
+            // Checked inside the edit: the write gate makes check-and-save atomic.
+            if let Some(expected) = &expected {
+                if &crate::revision_of(&c.config().preferences) != expected {
+                    return Err(PREFERENCES_CONFLICT.into());
+                }
+            }
             c.update_preferences(preferences.clone())
                 .map_err(|e| e.to_string())
         })
@@ -452,9 +505,27 @@ async fn save_preferences(
                 || old.lan_ingest != new.lan_ingest
                 || old.disk_bytes != new.disk_bytes
                 || old.cache_bytes != new.cache_bytes;
-            json!({"success":true,"restart_required":restart,"preferences":after.preferences})
+            json!({"success":true,"restart_required":restart,"revision":crate::revision_of(new),"preferences":after.preferences})
         });
-    edit_response(result)
+    match result {
+        Err(crate::EditError::Rejected(reason)) if reason == PREFERENCES_CONFLICT => {
+            let current = crate::revision_of(&service.lock_controller().config().preferences);
+            let mut response = (
+                StatusCode::CONFLICT,
+                Json(json!({"success":false,"reason":PREFERENCES_CONFLICT,"revision":current,"message":"Preferences changed since they were read; reload them and retry"})),
+            )
+                .into_response();
+            response.headers_mut().insert(header::ETAG, etag(&current));
+            response
+        }
+        Ok(value) => {
+            let revision = value["revision"].as_str().unwrap_or_default().to_owned();
+            let mut response = Json(value).into_response();
+            response.headers_mut().insert(header::ETAG, etag(&revision));
+            response
+        }
+        other => edit_response(other),
+    }
 }
 async fn diagnostics(State(service): State<Service>) -> Response {
     let Some(status) = service.snapshot() else {

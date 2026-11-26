@@ -13,11 +13,44 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 
+/// A desktop diagnostic or command refusal. `code` is stable and translated by the
+/// window (U-I4); `message` is English detail kept for logs and older windows.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+struct NativeProblem {
+    code: &'static str,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<String>,
+}
+impl NativeProblem {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            subject: None,
+        }
+    }
+    fn shortcut(key: &str, error: impl std::fmt::Display) -> Self {
+        Self {
+            subject: Some(key.to_owned()),
+            ..Self::new("shortcut_unavailable", format!("Shortcut {key}: {error}"))
+        }
+    }
+    fn state_unavailable() -> Self {
+        Self::new("desktop_state_unavailable", "Desktop state unavailable")
+    }
+}
+/// `desktop-status` payload: coded `problems`, plus their text in `errors` for older windows.
+fn status_payload(problems: &[NativeProblem]) -> serde_json::Value {
+    let errors: Vec<_> = problems.iter().map(|problem| &problem.message).collect();
+    serde_json::json!({"errors": errors, "problems": problems})
+}
+
 #[derive(Clone, Serialize)]
 struct ServiceInfo {
     api_base: String,
     error: Option<String>,
-    native_errors: Vec<String>,
+    native_errors: Vec<NativeProblem>,
 }
 struct DesktopState {
     running: Mutex<Option<RunningService>>,
@@ -40,26 +73,33 @@ impl ServiceInfo {
         self.error = Some(error.to_owned());
     }
 
-    fn errors(&self) -> Vec<String> {
+    fn errors(&self) -> Vec<NativeProblem> {
         let mut errors = self.native_errors.clone();
-        errors.extend(self.error.clone());
+        errors.extend(
+            self.error
+                .as_ref()
+                .map(|error| NativeProblem::new("engine_unavailable", error)),
+        );
         errors
     }
 }
 
 #[tauri::command]
-fn service_info(state: State<'_, DesktopState>) -> Result<ServiceInfo, String> {
+fn service_info(state: State<'_, DesktopState>) -> Result<ServiceInfo, NativeProblem> {
     state
         .info
         .lock()
         .map(|s| s.clone())
-        .map_err(|_| "Desktop state unavailable".into())
+        .map_err(|_| NativeProblem::state_unavailable())
 }
 
 #[tauri::command]
-fn desktop_status(state: State<'_, DesktopState>) -> Result<serde_json::Value, String> {
-    let info = state.info.lock().map_err(|_| "Desktop state unavailable")?;
-    Ok(serde_json::json!({"errors": info.errors()}))
+fn desktop_status(state: State<'_, DesktopState>) -> Result<serde_json::Value, NativeProblem> {
+    let info = state
+        .info
+        .lock()
+        .map_err(|_| NativeProblem::state_unavailable())?;
+    Ok(status_payload(&info.errors()))
 }
 
 #[tauri::command]
@@ -67,29 +107,35 @@ async fn retry_service(
     app: tauri::AppHandle,
     api_port: u16,
     rtmp_port: u16,
-) -> Result<ServiceInfo, String> {
+) -> Result<ServiceInfo, NativeProblem> {
     let state = app.state::<DesktopState>();
     let _lifecycle = state.lifecycle.lock().await;
     if app.state::<updates::UpdaterState>().is_installing() {
-        return Err("An update installation is in progress".into());
+        return Err(NativeProblem::new(
+            "update_in_progress",
+            "An update installation is in progress",
+        ));
     }
     let previous = {
         let mut guard = state
             .running
             .lock()
-            .map_err(|_| "Desktop state unavailable")?;
+            .map_err(|_| NativeProblem::state_unavailable())?;
         if let Some(running) = guard.as_ref() {
             if running
                 .service
                 .controller
                 .lock()
-                .map_err(|_| "Controller unavailable")?
+                .map_err(|_| NativeProblem::state_unavailable())?
                 .snapshot()
                 .routes
                 .iter()
                 .any(|route| route.is_connected)
             {
-                return Err("Stop the stream before restarting the local engine".into());
+                return Err(NativeProblem::new(
+                    "stream_active",
+                    "Stop the stream before restarting the local engine",
+                ));
             }
         }
         guard.take()
@@ -109,7 +155,7 @@ async fn retry_service(
         Err(error) => {
             // The previous engine is already stopped: never keep advertising its address.
             mark_engine_down(&app, &error);
-            return Err(error);
+            return Err(NativeProblem::new("engine_unavailable", error));
         }
     };
     watch_engine(&app, &running.service);
@@ -128,8 +174,11 @@ async fn retry_service(
     *state
         .running
         .lock()
-        .map_err(|_| "Desktop state unavailable")? = Some(running);
-    *state.info.lock().map_err(|_| "Desktop state unavailable")? = info.clone();
+        .map_err(|_| NativeProblem::state_unavailable())? = Some(running);
+    *state
+        .info
+        .lock()
+        .map_err(|_| NativeProblem::state_unavailable())? = info.clone();
     emit_desktop_status(&app, &info.native_errors);
     Ok(info)
 }
@@ -331,10 +380,13 @@ async fn dispatch_native_commands(
     }
 }
 
-fn apply_native(app: &tauri::AppHandle, prefs: &Preferences) -> Vec<String> {
+fn apply_native(app: &tauri::AppHandle, prefs: &Preferences) -> Vec<NativeProblem> {
     let mut errors = Vec::new();
     if let Err(error) = app.global_shortcut().unregister_all() {
-        errors.push(format!("Cannot unregister old shortcuts: {error}"));
+        errors.push(NativeProblem::new(
+            "shortcut_reset_failed",
+            format!("Cannot unregister old shortcuts: {error}"),
+        ));
         return errors;
     }
     let actions = [
@@ -369,7 +421,7 @@ fn apply_native(app: &tauri::AppHandle, prefs: &Preferences) -> Vec<String> {
                     }
                 });
             if let Err(error) = result {
-                errors.push(format!("Shortcut {key}: {error}"));
+                errors.push(NativeProblem::shortcut(key, error));
             }
         }
     }
@@ -379,13 +431,16 @@ fn apply_native(app: &tauri::AppHandle, prefs: &Preferences) -> Vec<String> {
         app.autolaunch().disable()
     };
     if let Err(error) = startup {
-        errors.push(format!("Windows startup: {error}"));
+        errors.push(NativeProblem::new(
+            "startup_registration_failed",
+            format!("Windows startup: {error}"),
+        ));
     }
     errors
 }
 
-fn emit_desktop_status(app: &tauri::AppHandle, errors: &[String]) {
-    if let Err(error) = app.emit("desktop-status", serde_json::json!({"errors": errors})) {
+fn emit_desktop_status(app: &tauri::AppHandle, errors: &[NativeProblem]) {
+    if let Err(error) = app.emit("desktop-status", status_payload(errors)) {
         eprintln!("Cannot notify native settings status: {error}");
     }
 }
@@ -394,24 +449,29 @@ fn apply_engine_preferences(
     app: &tauri::AppHandle,
     service: &Service,
     prefs: &Preferences,
-) -> Vec<String> {
+) -> Vec<NativeProblem> {
     let mut errors = apply_native(app, prefs);
-    errors.extend(service.configuration_warning());
+    errors.extend(
+        service
+            .configuration_warning()
+            .map(|warning| NativeProblem::new("configuration_recovered", warning)),
+    );
     errors
 }
 
 #[tauri::command]
-fn apply_desktop_preferences(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    let service = service(&app).ok_or("Local engine unavailable")?;
+fn apply_desktop_preferences(app: tauri::AppHandle) -> Result<serde_json::Value, NativeProblem> {
+    let service = service(&app)
+        .ok_or_else(|| NativeProblem::new("engine_unavailable", "Local engine unavailable"))?;
     let prefs = service.lock_controller().config().preferences.clone();
     let errors = apply_engine_preferences(&app, &service, &prefs);
     app.state::<DesktopState>()
         .info
         .lock()
-        .map_err(|_| "Desktop state unavailable")?
+        .map_err(|_| NativeProblem::state_unavailable())?
         .native_errors = errors.clone();
     emit_desktop_status(&app, &errors);
-    Ok(serde_json::json!({"errors":errors}))
+    Ok(status_payload(&errors))
 }
 
 fn request_quit(app: &tauri::AppHandle) {
@@ -595,12 +655,43 @@ mod tests {
         let mut info = ServiceInfo {
             api_base: "http://127.0.0.1:34000".into(),
             error: None,
-            native_errors: vec!["shortcut unavailable".into()],
+            native_errors: vec![NativeProblem::shortcut(
+                "Ctrl+L",
+                "HotKey already registered",
+            )],
         };
         info.mark_down("restart failed");
         assert!(info.api_base.is_empty());
         assert_eq!(info.error.as_deref(), Some("restart failed"));
-        assert_eq!(info.errors(), ["shortcut unavailable", "restart failed"]);
+        let codes: Vec<_> = info.errors().iter().map(|problem| problem.code).collect();
+        assert_eq!(codes, ["shortcut_unavailable", "engine_unavailable"]);
+    }
+
+    #[test]
+    fn desktop_diagnostics_carry_a_stable_code_and_the_legacy_text() {
+        let problems = [
+            NativeProblem::shortcut("Ctrl+L", "HotKey already registered"),
+            NativeProblem::new(
+                "stream_active",
+                "Stop the stream before restarting the local engine",
+            ),
+        ];
+        let payload = status_payload(&problems);
+        assert_eq!(payload["problems"][0]["code"], "shortcut_unavailable");
+        assert_eq!(payload["problems"][0]["subject"], "Ctrl+L");
+        assert_eq!(payload["problems"][1]["code"], "stream_active");
+        assert!(payload["problems"][1].get("subject").is_none());
+        // Older windows only read `errors`: keep the English text there.
+        assert_eq!(
+            payload["errors"][0],
+            "Shortcut Ctrl+L: HotKey already registered"
+        );
+        let refused = serde_json::to_value(&problems[1]).unwrap();
+        assert_eq!(refused["code"], "stream_active");
+        assert_eq!(
+            refused["message"],
+            "Stop the stream before restarting the local engine"
+        );
     }
 
     fn result(command: Action) -> CommandResult {

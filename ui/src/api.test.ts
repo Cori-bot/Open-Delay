@@ -43,6 +43,43 @@ describe('engine API', () => {
     const { api } = await import('./api');
     await expect(api.status()).rejects.toThrow('Invalid status response');
   });
+  it('F3: reads the route list with its configuration revision', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(response({ token: 'test' })).mockResolvedValueOnce(response({ routes: [], revision: 'abc' })));
+    const { api } = await import('./api');
+    expect(await api.routeList()).toEqual({ routes: [], revision: 'abc' });
+  });
+  it('U-I3: writes preferences conditionally and reapplies the edit after a conflict', async () => {
+    const etag = (value: unknown, tag: string) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json', ETag: `"${tag}"` } });
+    const elsewhere = { ...defaultPreferences, buffer_ms: 30000 };
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response({ token: 'test' }))
+      .mockResolvedValueOnce(etag(defaultPreferences, 'r1'))
+      .mockResolvedValueOnce(response({ success: false, reason: 'preferences_conflict', revision: 'r2', message: 'stale' }, 409))
+      .mockResolvedValueOnce(etag(elsewhere, 'r2'))
+      .mockResolvedValueOnce(response({ success: true, restart_required: false, revision: 'r3', preferences: { ...elsewhere, language: 'en' } }));
+    vi.stubGlobal('fetch', fetcher);
+    const { editPreferences } = await import('./api');
+    const saved = await editPreferences(current => ({ ...current, language: 'en' }));
+    expect(saved.preferences).toEqual({ ...elsewhere, language: 'en' });
+    const posts = fetcher.mock.calls.filter(call => call[1]?.method === 'POST');
+    expect(posts.map(call => call[1].headers['If-Match'])).toEqual(['"r1"', '"r2"']);
+    // The retry keeps the value changed elsewhere and only reapplies the edited field.
+    expect(JSON.parse(posts[1][1].body)).toEqual({ ...elsewhere, language: 'en' });
+  });
+  it('U-I3: stops after repeated conflicts with a coded error, and stays unconditional for engines without a revision', async () => {
+    const conflict = () => response({ success: false, reason: 'preferences_conflict', message: 'stale' }, 409);
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'test' }));
+    for (let attempt = 0; attempt < 3; attempt++) fetcher.mockResolvedValueOnce(new Response(JSON.stringify(defaultPreferences), { headers: { ETag: `"r${attempt}"` } })).mockResolvedValueOnce(conflict());
+    vi.stubGlobal('fetch', fetcher);
+    const { editPreferences } = await import('./api');
+    await expect(editPreferences(current => current)).rejects.toMatchObject({ status: 409, reason: 'preferences_conflict' });
+    vi.resetModules();
+    const legacy = vi.fn().mockResolvedValueOnce(response({ token: 'test' })).mockResolvedValueOnce(response(defaultPreferences)).mockResolvedValueOnce(response({ success: true, restart_required: false, preferences: defaultPreferences }));
+    vi.stubGlobal('fetch', legacy);
+    const fresh = await import('./api');
+    await fresh.editPreferences(current => current);
+    expect(legacy.mock.calls[2][1].headers['If-Match']).toBeUndefined();
+  });
   it('does not deliver structurally invalid SSE events to React', async () => {
     const stream = new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('event: status\ndata: {"sequence":2}\n\n')); controller.close(); } });
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(response({ token: 'test' })).mockResolvedValueOnce(new Response(stream)));

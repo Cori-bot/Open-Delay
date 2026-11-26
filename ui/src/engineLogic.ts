@@ -15,9 +15,15 @@ export function groupRoutes(status: Status | null, routes: RouteConfig[]): Route
   });
 }
 
-/** True when the configured route list is stale compared with what the engine reports. */
-export function routesNeedRefresh(status: Status | null, routes: RouteConfig[]): boolean {
+/**
+ * True when the configured route list is stale compared with what the engine reports.
+ * The configuration revision also covers fields the status omits (`local_app`,
+ * `upstream_url`) when another session edits a route (F3); older engines without a
+ * revision fall back to comparing the fields the status carries.
+ */
+export function routesNeedRefresh(status: Status | null, routes: RouteConfig[], revision: string | null = null): boolean {
   if (!status) return false;
+  if (status.routes_revision !== undefined) return status.routes_revision !== revision;
   if (status.routes.length !== routes.length) return true;
   return status.routes.some(route => {
     const config = routes.find(item => item.id === route.id);
@@ -57,11 +63,14 @@ export function describeError(cause: unknown, options: { command?: boolean } = {
     ? problem('Résultat incertain : le moteur n’a pas répondu à temps. Vérifiez le délai effectif.', 'Uncertain result: the engine did not answer in time. Check the effective delay.', 3)
     : problem('Le moteur local ne répond pas.', 'The local engine is not responding.', 3);
   if (name === 'AbortError') return problem('Requête annulée.', 'Request cancelled.', 1);
+  const native = nativeProblem(cause);
+  if (native) return native;
   if (cause instanceof TypeError) return problem('Moteur injoignable. Vérifiez qu’Open-Delay est lancé.', 'Engine unavailable. Check that Open-Delay is running.', 3);
   const reason = cause instanceof Error && 'reason' in cause && typeof cause.reason === 'string' ? cause.reason : undefined;
   if (reason === 'config_not_saved') return problem('La commande a été traitée, mais la configuration n’a pas pu être enregistrée.', 'The engine processed the command, but could not save the configuration.', 3);
   const status = cause instanceof Error && 'status' in cause && typeof cause.status === 'number' ? cause.status : undefined;
   if (status !== undefined) {
+    if (reason === 'preferences_conflict') return problem('Les réglages ont été modifiés ailleurs pendant l’enregistrement. Ils ont été rechargés : vérifiez-les puis enregistrez de nouveau.', 'Settings were changed elsewhere while saving. They have been reloaded: check them and save again.');
     const known = reason && Object.hasOwn(reasons, reason) ? reasons[reason] : undefined;
     if (known) return problem(`Requête refusée : ${known.fr}.`, `Request refused: ${known.en}.`);
     const extra = detail(message);
@@ -90,6 +99,39 @@ const reasons: Record<string, Message> = {
   command_id_conflict: { fr: 'commande en double', en: 'duplicate command' },
   invalid_command_id: { fr: 'commande invalide', en: 'invalid command' },
 };
+type NativeCode = { code: string; message: string; subject?: string };
+function isNativeCode(value: unknown): value is NativeCode {
+  if (!value || typeof value !== 'object' || value instanceof Error) return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.code === 'string' && typeof record.message === 'string' && (record.subject === undefined || record.subject === null || typeof record.subject === 'string');
+}
+/** Desktop (Tauri) diagnostics carry a stable `code`; the English `message` is only shown as a detail for unknown codes. */
+const nativeTexts: Record<string, (subject: string, message: string) => Message> = {
+  shortcut_unavailable: subject => ({ fr: `Raccourci ${subject} indisponible : il est peut-être déjà utilisé par une autre application.`, en: `Shortcut ${subject} unavailable: another application may already use it.` }),
+  shortcut_reset_failed: () => ({ fr: 'Impossible de réinitialiser les raccourcis globaux. Redémarrez Open-Delay.', en: 'Cannot reset global shortcuts. Restart Open-Delay.' }),
+  startup_registration_failed: () => ({ fr: 'Impossible de modifier le lancement avec Windows.', en: 'Cannot change the start with Windows setting.' }),
+  configuration_recovered: (_, message) => ({ fr: `La configuration enregistrée était invalide ; des valeurs sûres ont été restaurées (${message}).`, en: `The saved configuration was invalid; safe values were restored (${message}).` }),
+  engine_unavailable: (_, message) => ({ fr: `Le moteur local n’a pas pu démarrer (${message}).`, en: `The local engine could not start (${message}).` }),
+  stream_active: () => ({ fr: 'Arrêtez le stream avant de redémarrer le moteur local.', en: 'Stop the stream before restarting the local engine.' }),
+  update_in_progress: () => ({ fr: 'Une mise à jour est en cours d’installation. Réessayez ensuite.', en: 'An update is being installed. Try again afterwards.' }),
+  desktop_state_unavailable: () => ({ fr: 'État de l’application indisponible. Redémarrez Open-Delay.', en: 'Application state unavailable. Restart Open-Delay.' }),
+};
+export function nativeProblem(value: unknown): Problem | null {
+  if (!isNativeCode(value)) return null;
+  const text = Object.hasOwn(nativeTexts, value.code) ? nativeTexts[value.code](value.subject ?? '', value.message) : { fr: `Erreur de l’application de bureau (${value.message}).`, en: `Desktop application error (${value.message}).` };
+  return problem(text.fr, text.en);
+}
+/** Problems from a `desktop-status` payload: coded `problems` first, plain `errors` from older desktop builds otherwise. */
+export function nativeProblems(value: unknown): Problem[] {
+  if (!value || typeof value !== 'object') throw new Error('Invalid desktop status');
+  const record = value as Record<string, unknown>;
+  if (Array.isArray(record.problems) && record.problems.every(isNativeCode)) return record.problems.map(entry => nativeProblem(entry) as Problem);
+  if (Array.isArray(record.errors) && record.errors.every(entry => typeof entry === 'string')) return record.errors.map(entry => problem(entry, entry));
+  throw new Error('Invalid desktop status');
+}
+export function joinProblems(problems: Problem[]): Problem | null {
+  return problems.length ? problem(problems.map(item => item.fr).join(' · '), problems.map(item => item.en).join(' · '), Math.max(...problems.map(item => item.severity))) : null;
+}
 const reasonText = (reason: string | null | undefined): Message => reason && Object.hasOwn(reasons, reason) ? reasons[reason] : { fr: 'refusée', en: 'refused' };
 /** A refused command always yields a readable message, including each refusing output. */
 export function commandProblem(result: CommandResult): Problem | null {

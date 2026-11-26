@@ -233,7 +233,7 @@ function Settings({ engine, t, onDirtyChange }: { engine: Engine; t: Translate; 
       } else {
         await engine.refresh();
       }
-      setNotice(failures.length ? failures.join(' · ') : result.restart_required && !isDesktop()
+      setNotice(failures.length ? failures.map(item => t(item.fr, item.en)).join(' · ') : result.restart_required && !isDesktop()
         ? t('Réglages enregistrés. Redémarrez le moteur pour appliquer le réseau et le stockage.', 'Settings saved. Restart the engine to apply network and storage changes.')
         : t('Réglages enregistrés.', 'Settings saved.'));
     } catch (cause) {

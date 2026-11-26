@@ -735,3 +735,122 @@ async fn served_pages_carry_a_content_security_policy() {
         );
     }
 }
+
+async fn json_body(response: axum::response::Response) -> serde_json::Value {
+    serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+}
+
+#[tokio::test]
+async fn preferences_writes_are_conditional_on_their_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let read = app
+        .clone()
+        .oneshot(
+            request("/api/v1/preferences")
+                .header("X-OpenDelay-Token", "test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read.status(), StatusCode::OK);
+    let etag = read.headers()["ETag"].to_str().unwrap().to_owned();
+    let mut preferences = json_body(read).await;
+    let revision = service.snapshot().unwrap()["preferences_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(etag, format!("\"{revision}\""));
+
+    let post = |body: serde_json::Value, if_match: Option<&str>| {
+        let mut builder = request("/api/v1/preferences")
+            .method("POST")
+            .header("X-OpenDelay-Token", "test-token")
+            .header("Content-Type", "application/json");
+        if let Some(value) = if_match {
+            builder = builder.header("If-Match", value);
+        }
+        app.clone()
+            .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+    };
+    // First client saves with the revision it read: accepted, new revision returned.
+    preferences["language"] = "en".into();
+    let saved = post(preferences.clone(), Some(&etag)).await.unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved_etag = saved.headers()["ETag"].to_str().unwrap().to_owned();
+    let saved = json_body(saved).await;
+    assert_ne!(saved["revision"], revision.as_str());
+    assert_eq!(
+        saved_etag,
+        format!("\"{}\"", saved["revision"].as_str().unwrap())
+    );
+    // Second client still holds the old revision: refused, nothing overwritten.
+    preferences["language"] = "fr".into();
+    preferences["buffer_ms"] = 30000.into();
+    let stale = post(preferences.clone(), Some(&etag)).await.unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let stale = json_body(stale).await;
+    assert_eq!(stale["reason"], "preferences_conflict");
+    assert_eq!(stale["revision"], saved["revision"]);
+    let mut body_revision = preferences.clone();
+    body_revision["revision"] = revision.as_str().into();
+    let stale = post(body_revision, None).await.unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let current = service.lock_controller().config().preferences.clone();
+    assert_eq!(current.language, "en");
+    assert_ne!(current.buffer_ms, 30000);
+    // Clients without a revision (Stream Deck, older docks) keep working.
+    let legacy = post(preferences, None).await.unwrap();
+    assert_eq!(legacy.status(), StatusCode::OK);
+    assert_eq!(
+        service.lock_controller().config().preferences.buffer_ms,
+        30000
+    );
+}
+
+#[tokio::test]
+async fn route_list_and_status_share_a_configuration_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let list = |app: axum::Router| async move {
+        json_body(
+            app.oneshot(
+                request("/api/v1/routes")
+                    .header("X-OpenDelay-Token", "test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await
+    };
+    let before = list(app.clone()).await;
+    let revision = service.snapshot().unwrap()["routes_revision"].clone();
+    assert!(revision.is_string());
+    assert_eq!(before["revision"], revision);
+    let mut route = before["routes"][0].clone();
+    // Only the address changes: name, platform and flags stay identical (F3).
+    route["upstream_url"] = "rtmps://changed.example/app".into();
+    let saved = app
+        .clone()
+        .oneshot(
+            request("/api/v1/routes")
+                .method("POST")
+                .header("X-OpenDelay-Token", "test-token")
+                .header("Content-Type", "application/json")
+                .body(Body::from(route.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved = json_body(saved).await;
+    let after = service.snapshot().unwrap()["routes_revision"].clone();
+    assert_ne!(after, revision);
+    assert_eq!(saved["revision"], after);
+    assert_eq!(list(app).await["revision"], after);
+}

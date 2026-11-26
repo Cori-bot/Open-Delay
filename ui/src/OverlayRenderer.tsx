@@ -27,7 +27,14 @@ export function OverlayPage() {
   const [control, setControl] = useState<OverlayControl | null>(null);
   const config = managed && control?.config ? control.config : urlConfig;
   const [status, setStatus] = useState<OverlayStatus | null>(null);
-  const [popup, setPopup] = useState(false);
+  // Each mode change shows the popup under a new id; its own effect hides it 3.5 s later,
+  // so restarting the status loop (language change, F4) never cancels the hide timer.
+  const [popup, setPopup] = useState(0);
+  useEffect(() => {
+    if (!popup) return;
+    const fade = setTimeout(() => setPopup(current => current === popup ? 0 : current), 3500);
+    return () => clearTimeout(fade);
+  }, [popup]);
   const previous = useRef<string | null>(null);
   useEffect(() => {
     if (!control?.test) return;
@@ -37,7 +44,7 @@ export function OverlayPage() {
   }, [control?.test]);
   useEffect(() => {
     document.documentElement.lang = config.lang; document.body.classList.add('transparent');
-    let cancelled = false; let timer: ReturnType<typeof setTimeout>; let fade: ReturnType<typeof setTimeout>; let failing = false;
+    let cancelled = false; let timer: ReturnType<typeof setTimeout>; let failing = false;
     const controller = new AbortController();
     async function tick() {
       try {
@@ -50,8 +57,8 @@ export function OverlayPage() {
           failing = false; setDisconnected(false);
           setStatus(next);
           setControl(nextControl);
-          if (next.overlay_hidden) { previous.current = null; setPopup(false); }
-          else if (next.mode !== 'instant' && previous.current !== null && previous.current !== next.effective_mode) { setPopup(true); clearTimeout(fade); fade = setTimeout(() => setPopup(false), 3500); }
+          if (next.overlay_hidden) { previous.current = null; setPopup(0); }
+          else if (next.mode !== 'instant' && previous.current !== null && previous.current !== next.effective_mode) setPopup(current => current + 1);
           previous.current = next.overlay_hidden ? null : next.effective_mode;
         }
       } catch (cause) {
@@ -59,17 +66,17 @@ export function OverlayPage() {
           // Hidden on air on purpose, but never silent: log once per outage with its cause.
           if (!failing) console.warn('Open-Delay overlay: engine status unavailable, overlay hidden', cause);
           failing = true; setDisconnected(true);
-          setStatus(null); setControl(null); previous.current = null; setPopup(false);
+          setStatus(null); setControl(null); previous.current = null; setPopup(0);
         }
       }
       if (!cancelled) timer = setTimeout(tick, 500);
     }
     void tick();
-    return () => { cancelled = true; controller.abort(); clearTimeout(timer); clearTimeout(fade); document.body.classList.remove('transparent'); };
+    return () => { cancelled = true; controller.abort(); clearTimeout(timer); document.body.classList.remove('transparent'); };
   }, [config.lang, managed, viewer]);
   if (preview && disconnected) return <div className="overlay-disconnected" role="status">{config.lang === 'fr' ? 'Overlay déconnecté du moteur' : 'Overlay disconnected from the engine'}</div>;
   if (managed && control?.config && control.test) return <OverlayVisual key={control.test.id} config={config} state={control.test.state} delay={control.test.delay_ms} popup={true}/>;
   const presentation = overlayPresentation(status, config);
   if (!presentation.visible) return null;
-  return <OverlayVisual config={config} state={presentation.state} delay={presentation.delay} popup={popup}/>;
+  return <OverlayVisual config={config} state={presentation.state} delay={presentation.delay} popup={popup > 0}/>;
 }

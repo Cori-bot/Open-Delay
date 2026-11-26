@@ -31,6 +31,13 @@ export function parseRoutes(value: unknown): RouteConfig[] {
   const routes = Array.isArray(value) ? value : object(value) ? value.routes : undefined;
   return Array.isArray(routes) && routes.length <= 32 && routes.every(isRouteConfig) ? routes : invalid('routes');
 }
+const revision = (value: unknown) => value === undefined || text(value) && value.length <= 64;
+/** Routes with the configuration revision they were read at (absent on older engines). */
+export function parseRouteList(value: unknown): { routes: RouteConfig[]; revision: string | null } {
+  const routes = parseRoutes(value);
+  const found = object(value) ? value.revision : undefined;
+  return revision(found) ? { routes, revision: typeof found === 'string' ? found : null } : invalid('routes');
+}
 function isRouteStatus(value: unknown): value is RouteStatus {
   if (!object(value) || !object(value.buffer)) return false;
   return text(value.id) && typeof value.is_connected === 'boolean' && number(value.generation)
@@ -55,7 +62,7 @@ export function parseStatus(value: unknown): Status {
     || typeof value.is_connected !== 'boolean' || !number(value.desired_delay_ms) || !number(value.effective_delay_ms)
     || typeof value.transition_in_progress !== 'boolean' || typeof value.overlay_hidden !== 'boolean'
     || !Array.isArray(value.routes) || value.routes.length > 32 || !value.routes.every(isRouteStatus)
-    || !isPreferences(value.preferences) || value.endpoints !== undefined && !isEndpoints(value.endpoints)) return invalid('status');
+    || !isPreferences(value.preferences) || !revision(value.routes_revision) || !revision(value.preferences_revision) || value.endpoints !== undefined && !isEndpoints(value.endpoints)) return invalid('status');
   return value as Status;
 }
 export function parseCommandResult(value: unknown): CommandResult {
@@ -66,7 +73,7 @@ export function parseCommandResult(value: unknown): CommandResult {
   return { ...value, status } as CommandResult;
 }
 export function parseSavedPreferences(value: unknown): { success: boolean; restart_required: boolean; preferences: Preferences } {
-  if (!object(value) || value.success !== true || typeof value.restart_required !== 'boolean') return invalid('saved preferences');
+  if (!object(value) || value.success !== true || typeof value.restart_required !== 'boolean' || !revision(value.revision)) return invalid('saved preferences');
   return { success: true, restart_required: value.restart_required, preferences: parsePreferences(value.preferences) };
 }
 export function parseDiagnostics(value: unknown): { entries: { at: string; level: string; message: string }[] } {

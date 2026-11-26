@@ -111,6 +111,23 @@ try {
   await page.waitForTimeout(1800);
   assert.match(await page.getByRole('alert').innerText(),/Save rejected/);
   await page.getByRole('button',{name:'Apply to source',exact:true}).click();
+  console.log('Checking popup expiry across a language change (F4)');
+  await page.getByRole('button',{name:'Apply to source',exact:true}).waitFor();
+  for(let tries=0;control.config?.text!=='RETRY SAVE' && tries<100;tries++) await new Promise(resolve=>setTimeout(resolve,30));
+  control.test=null; Object.assign(status,{mode:'overlay',is_connected:true,effective_mode:'live',effective_delay_ms:0});
+  const popupSource=await context.newPage(); popupSource.on('pageerror',e=>errors.push(e.message));
+  await popupSource.goto(`${origin}/overlay?managed=true`);
+  await popupSource.locator('.overlay-badge').waitFor(); await popupSource.waitForTimeout(700);
+  Object.assign(status,{effective_mode:'delayed',effective_delay_ms:15000});
+  await popupSource.locator('.overlay-popup').waitFor(); const shownAt=Date.now();
+  await popupSource.waitForTimeout(1000);
+  control.config={...control.config,lang:control.config.lang==='en'?'fr':'en'};
+  await popupSource.waitForFunction(lang=>document.documentElement.lang===lang,control.config.lang);
+  await popupSource.waitForTimeout(Math.max(0,4200-(Date.now()-shownAt)));
+  assert.equal(await popupSource.locator('.overlay-popup').count(),0,'The popup still hides 3.5 s after it appeared when the language changes meanwhile');
+  assert.equal(await popupSource.locator('.overlay-badge').count(),1);
+  await popupSource.close();
+  Object.assign(status,{mode:'instant',is_connected:false,effective_mode:'live',effective_delay_ms:0});
   // First launch presentation, immediate skip, then real setup wizard.
   prefs.onboarding_complete=false;
   await page.goto(`${origin}/?page=dashboard`);
