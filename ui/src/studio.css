@@ -183,6 +183,9 @@ code, pre { font-family: ui-monospace, Consolas, monospace; }
 .section-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin: 32px 0 13px; }
 .section-heading h2 { font-size: 17px; letter-spacing: -.015em; }
 .destination-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+.destination-cell { position: relative; display: grid; min-width: 0; }
+.destination-cell.has-warnings > .destination-card { padding-bottom: 50px; }
+.destination-cell > .route-warnings-badge { position: absolute; left: 17px; bottom: 14px; margin: 0; max-width: calc(100% - 34px); }
 .destination-card, .empty-destination { min-width: 0; min-height: 118px; padding: 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text); text-align: left; }
 .destination-card:hover, .empty-destination:hover { border-color: #99999c; background: #1d1d1f; }
 .destination-top { display: flex; align-items: center; gap: 11px; min-width: 0; }

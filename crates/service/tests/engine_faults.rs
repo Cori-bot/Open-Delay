@@ -2575,3 +2575,77 @@ async fn aggregate_sub_messages_are_relayed_and_malformed_ones_refused() {
         .unwrap();
     platform.abort();
 }
+
+/// One AVC frame (key or inter) tagged with its source time for the fake
+/// platform, on the session of `obs`.
+async fn gop_frame(obs: &mut Obs, keyframe: bool) {
+    let mut frame = tagged_keyframe(obs.session, obs.source);
+    if !keyframe {
+        let mut payload = frame.payload.to_vec();
+        payload[0] = 0x27;
+        frame.payload = payload.into();
+    }
+    send(&mut obs.writer, frame).await;
+    obs.source += FRAME_MS;
+    tokio::time::sleep(Duration::from_millis(2)).await;
+}
+/// `intervals` GOPs of `gop_ms`, one frame every `FRAME_MS`.
+async fn feed_gops(obs: &mut Obs, gop_ms: u32, intervals: u32) {
+    for _ in 0..intervals {
+        for index in 0..gop_ms / FRAME_MS {
+            gop_frame(obs, index == 0).await;
+        }
+    }
+    // Close the last interval with its keyframe.
+    gop_frame(obs, true).await;
+}
+async fn wait_status(
+    service: &Service,
+    what: &str,
+    done: impl Fn(&RouteStatus) -> bool,
+) -> RouteStatus {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = route_status(service);
+        if done(&status) {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "{what}; last status {status:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// C-3/K5: a 5 s GOP sent by OBS is diagnosed live on the route, then the
+/// warning disappears once the encoder is back to 2 s, and never outlives
+/// the session.
+#[tokio::test]
+async fn c3_live_keyframe_interval_warning_follows_the_encoder_gop() {
+    let harness = Harness::new().await;
+    let mut obs = harness.publish(1).await;
+    feed_gops(&mut obs, 5000, 3).await;
+    let status = wait_status(&harness.service, "no keyframe_interval warning", |r| {
+        r.warnings.iter().any(|w| w.code == "keyframe_interval")
+    })
+    .await;
+    let gop = status
+        .warnings
+        .iter()
+        .find(|w| w.code == "keyframe_interval")
+        .unwrap();
+    assert_eq!(gop.params["interval_ms"], 5000);
+    // The diagnostic never changes the delay state.
+    assert_eq!(status.effective_mode, "live");
+    feed_gops(&mut obs, 2000, 3).await;
+    wait_status(&harness.service, "warning did not clear at 2 s GOP", |r| {
+        r.is_connected && r.warnings.is_empty()
+    })
+    .await;
+    feed_gops(&mut obs, 5000, 1).await;
+    wait_status(&harness.service, "warning not raised again", |r| {
+        !r.warnings.is_empty()
+    })
+    .await;
+    harness.end(obs).await;
+    assert!(route_status(&harness.service).warnings.is_empty());
+    harness.shutdown().await;
+}

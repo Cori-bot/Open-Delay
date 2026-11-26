@@ -56,6 +56,30 @@ pub struct BufferStatus {
     pub capacity_reason: Option<String>,
     pub size_bytes: u64,
 }
+/// How urgently a stream diagnostic should be acted on (contract K5).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum WarningSeverity {
+    /// Compatible, worth knowing.
+    Info,
+    /// The platform may degrade the stream or ignore the setting.
+    Warning,
+    /// The platform is expected to refuse or break the stream.
+    Error,
+}
+
+/// One live diagnostic of the encoder settings measured on a route's
+/// incoming stream (contract K5). `code` and `params` are stable and
+/// translated by clients; `detail` is an English summary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouteWarning {
+    pub code: String,
+    pub severity: WarningSeverity,
+    pub detail: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteStatus {
     pub id: String,
@@ -91,6 +115,10 @@ pub struct RouteStatus {
     /// Aggregated per-route state: `"recovering"` when retrying, otherwise
     /// `effective_mode`.
     pub state: String,
+    /// Live encoder diagnostics of the connected session (contract K5);
+    /// always empty for a disconnected route. Independent of the delay state.
+    #[serde(default)]
+    pub warnings: Vec<RouteWarning>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
@@ -166,6 +194,7 @@ struct Runtime {
     capacity_reason: Option<&'static str>,
     stored_entries: u64,
     resume: Option<ResumeIntent>,
+    warnings: Vec<RouteWarning>,
 }
 #[derive(Debug, Clone)]
 struct Pending {
@@ -316,6 +345,11 @@ impl Controller {
                         effective_mode
                     }
                     .into(),
+                    warnings: if s.connected {
+                        s.warnings.clone()
+                    } else {
+                        Vec::new()
+                    },
                 }
             })
             .collect();
@@ -521,6 +555,23 @@ impl Controller {
         s.recovering = recovering;
         self.sequence += 1;
         Ok(())
+    }
+    /// Replaces the stream diagnostics of the session `generation` (contract
+    /// K5). Returns whether they changed: an unchanged list does not bump the
+    /// status sequence, so no status event is published for it.
+    pub fn set_warnings(
+        &mut self,
+        id: &str,
+        generation: u64,
+        warnings: Vec<RouteWarning>,
+    ) -> Result<bool, CoreError> {
+        let s = self.session(id, generation)?;
+        if s.warnings == warnings {
+            return Ok(false);
+        }
+        s.warnings = warnings;
+        self.sequence += 1;
+        Ok(true)
     }
     pub fn progress(
         &mut self,

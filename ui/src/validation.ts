@@ -38,6 +38,12 @@ export function parseRouteList(value: unknown): { routes: RouteConfig[]; revisio
   const found = object(value) ? value.revision : undefined;
   return revision(found) ? { routes, revision: typeof found === 'string' ? found : null } : invalid('routes');
 }
+/** C-3: optional on older engines; when present every diagnostic must be well formed. */
+function isRouteWarnings(value: unknown): boolean {
+  return value === undefined || Array.isArray(value) && value.length <= 32 && value.every(item => object(item)
+    && text(item.code) && item.code.length <= 64 && text(item.severity) && item.severity.length <= 16
+    && optionalText(item.detail) && (item.params === undefined || object(item.params)));
+}
 function isRouteStatus(value: unknown): value is RouteStatus {
   if (!object(value) || !object(value.buffer)) return false;
   return text(value.id) && typeof value.is_connected === 'boolean' && number(value.generation)
@@ -47,7 +53,8 @@ function isRouteStatus(value: unknown): value is RouteStatus {
     && typeof value.buffer.ready === 'boolean' && typeof value.buffer.degraded === 'boolean' && optionalText(value.error)
     // K4 fields are optional so an older engine stays readable, but must be well-typed when present.
     && optionalBoolean(value.enabled) && optionalBoolean(value.include_in_group) && optionalText(value.name)
-    && optionalText(value.platform) && optionalText(value.recovery) && (value.revision === undefined || number(value.revision));
+    && optionalText(value.platform) && optionalText(value.recovery) && (value.revision === undefined || number(value.revision))
+    && isRouteWarnings(value.warnings);
 }
 function isEndpoints(value: unknown): boolean {
   if (!object(value) || !text(value.api_base) || !port(value.rtmp_port) || value.rtmp_port === 0) return false;

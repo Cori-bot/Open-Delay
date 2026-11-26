@@ -1,5 +1,6 @@
 //! Local control service and independently implemented RTMP forwarding engine.
 pub mod api;
+pub mod diagnostics;
 pub mod engine;
 pub mod overlay;
 

@@ -55,6 +55,25 @@ Les préférences de ports peuvent différer des ports effectivement liés tant 
 
 Le `connect` de l'éditeur (`fourCcList`, `videoFourCcInfoMap`, `audioFourCcInfoMap`, `capsEx`) est relayé à la plateforme, restreint aux codecs ci-dessus et à `capsEx` Multitrack/ModEx/TimestampNanoOffset ; un codec non déclaré est déduit des séquences de démarrage reçues (toutes pistes) et `capsEx` Multitrack d'un message multipiste reçu (OBS n'annonce rien dans son `connect`). Un codec apparu après la connexion à la plateforme provoque une reconnexion qui l'annonce. `capsEx` Reconnect n'est jamais relayé : le moteur n'exécute pas `NetConnection.Connect.ReconnectRequest` ; une plateforme en maintenance coupe la connexion et la reconnexion habituelle (délai protégé) prend le relais. Sont refusés avec un message explicite (erreur de route) : FourCC non listé (cité dans le message), `AvMultitrackType` réservé, `MPEG2TSSequenceStart`, audio FLV autre qu'AAC.
 
+### Diagnostic du flux OBS (`routes[].warnings`)
+
+Chaque `RouteStatus` porte `warnings` : liste des diagnostics mesurés en direct sur le flux reçu de la route, recalculés à chaque relevé de progression (100 ms). Toujours vide pour une route déconnectée ; elle disparaît à la déconnexion et repart de zéro à chaque session. Un changement de la liste incrémente `sequence` (donc un événement SSE) ; une liste inchangée n'en produit aucun. Les avertissements n'agissent jamais sur le délai, l'état (`state`, `effective_mode`) ni les commandes. Un client antérieur peut ignorer le champ ; un client doit tolérer son absence (moteurs antérieurs) et des codes ou sévérités inconnus.
+
+Élément : `{code, severity, detail, params}`. `severity` vaut `info` (compatible, à savoir), `warning` (la plateforme peut dégrader ou ignorer le réglage) ou `error` (refus ou coupure probable). `detail` est un résumé anglais ; l'interface traduit à partir de `code` et `params`. Tri : plus grave d'abord.
+
+| `code` | Déclencheur | `params` |
+|---|---|---|
+| `keyframe_interval` | Plus grand des 3 derniers intervalles entre keyframes de la piste vidéo de référence (ou attente en cours) > recommandé + 100 ms → `warning`, > maximum + 100 ms → `error` ; intervalles irréguliers (écart > 1 s et ×1,5) → `info`. Route `custom` : `info` seulement au-delà de 4 s (granularité du délai et des bascules) | `interval_ms`, `recommended_ms`, `max_ms`, `irregular` |
+| `b_frames` | Décalage de composition (CTS) non nul vu en vidéo, vers une plateforme qui demande un réglage faible latence (Kick) → `info` | — |
+| `codec_unsupported_by_platform` | Codec vu (vidéo ou audio, toutes pistes) absent de la liste de la plateforme → `error` (`warning` si la liste n'est pas officielle : TikTok). Ignoré en session multipiste (Enhanced Broadcasting, réglages négociés avec la plateforme) | `track` (`video`/`audio`), `codec` (FourCC : `hvc1`, `av01`, `Opus`…) |
+| `resolution_platform_limit` | `onMetaData` width×height au-delà de la limite (orientation libre) → `warning` | `width`, `height`, `max_width`, `max_height` |
+| `fps_platform_limit` | `onMetaData` framerate > maximum → `warning` | `fps`, `max_fps` |
+| `bitrate_platform_limit` | `videodatarate` annoncé > maximum, sinon débit vidéo mesuré (moyenne glissante 5 s, horloge source) > 1,1 × maximum → `warning` | `kbps`, `max_kbps`, `source` (`declared`/`measured`) |
+| `bitrate_spike` | Débit total mesuré sur 5 s > 1,5 × `videodatarate + audiodatarate` annoncés ; affiché 10 s après le dernier dépassement → `warning` (toutes plateformes) | `peak_kbps`, `declared_kbps` |
+| `audio_sample_rate` | `audiosamplerate` annoncé hors 44,1/48 kHz → `info` | `sample_rate` |
+
+Les limites par plateforme (`twitch`, `youtube`, `kick`, `tiktok`, `restream` ; `custom` et plateformes inconnues : aucune limite de plateforme) sont une table datée dans `crates/service/src/diagnostics.rs` (`PLATFORM_LIMITS`, `LIMITS_REVIEWED`), avec leurs sources.
+
 ## Overlay piloté (0.2)
 
 - `GET /api/v1/overlay-control` : configuration, révision, activité récente de la source et test courant ; token requis.

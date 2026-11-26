@@ -970,3 +970,67 @@ fn sec7_stream_key_in_server_path_is_refused() {
         assert!(Config::validate_route(&r).is_ok(), "{good}");
     }
 }
+
+fn warning(code: &str, severity: WarningSeverity) -> RouteWarning {
+    RouteWarning {
+        code: code.into(),
+        severity,
+        detail: format!("{code} detail"),
+        params: [("interval_ms".to_string(), serde_json::json!(5000))]
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// C-3/K5: stream diagnostics are published only when they change, never for
+/// a disconnected route nor by a superseded session.
+#[test]
+fn c3_route_warnings_publish_only_on_change_and_vanish_on_disconnect() {
+    let mut c = controller(Mode::Instant);
+    let generation = c.connect("twitch").unwrap();
+    assert!(c.snapshot().routes[0].warnings.is_empty());
+    let warnings = vec![warning("keyframe_interval", WarningSeverity::Warning)];
+    let before = c.snapshot().sequence;
+    assert!(c
+        .set_warnings("twitch", generation, warnings.clone())
+        .unwrap());
+    let published = c.snapshot();
+    assert_eq!(published.sequence, before + 1);
+    assert_eq!(published.routes[0].warnings, warnings);
+    // Unchanged: no new status sequence, so no SSE event.
+    assert!(!c
+        .set_warnings("twitch", generation, warnings.clone())
+        .unwrap());
+    assert_eq!(c.snapshot().sequence, before + 1);
+    // A superseded session cannot write.
+    assert!(matches!(
+        c.set_warnings("twitch", generation + 1, vec![]),
+        Err(CoreError::StaleSession)
+    ));
+    // Cleared once the stream is fixed.
+    assert!(c.set_warnings("twitch", generation, vec![]).unwrap());
+    assert!(c.snapshot().routes[0].warnings.is_empty());
+    c.set_warnings("twitch", generation, warnings.clone())
+        .unwrap();
+    c.disconnect("twitch", generation).unwrap();
+    assert!(c.snapshot().routes[0].warnings.is_empty());
+    assert!(c
+        .set_warnings("twitch", generation, warnings.clone())
+        .is_err());
+    let next = c.connect("twitch").unwrap();
+    assert!(c.snapshot().routes[0].warnings.is_empty());
+    c.set_warnings("twitch", next, warnings).unwrap();
+    let json = serde_json::to_value(&c.snapshot().routes[0]).unwrap();
+    assert_eq!(json["warnings"][0]["code"], "keyframe_interval");
+    assert_eq!(json["warnings"][0]["severity"], "warning");
+    assert_eq!(json["warnings"][0]["params"]["interval_ms"], 5000);
+}
+
+/// Older engines omit `warnings`: clients deserialize it as empty.
+#[test]
+fn c3_route_status_without_warnings_deserializes_as_empty() {
+    let mut value = serde_json::to_value(&controller(Mode::Instant).snapshot().routes[0]).unwrap();
+    value.as_object_mut().unwrap().remove("warnings");
+    let status: RouteStatus = serde_json::from_value(value).unwrap();
+    assert!(status.warnings.is_empty());
+}

@@ -8,7 +8,7 @@ const pages = ['dashboard','routes','overlay','streamdeck','setup','help','setti
 const preferences = { language:'fr', mode:'instant', buffer_ms:60000, disk_bytes:2147483648, cache_bytes:67108864, api_port:49154, rtmp_port:49155, lan_ingest:false, startup:false, quit_on_close:false, onboarding_complete:true, hotkeys:{start_delay:null,go_live:null,toggle_overlay:null,custom_delay:null,custom_delay_ms:60000} };
 const route = {id:'youtube',name:'YouTube',platform:'youtube',local_app:'youtube',upstream_url:'rtmp://a.rtmp.youtube.com/live2',enabled:true,include_in_group:true};
 let configuredRoutes = [route];
-const runtime = {id:'youtube',is_connected:true,generation:1,transport_state:'connected',effective_mode:'instant_delayed',desired_delay_ms:30000,effective_delay_ms:30000,buffer:{fill_ms:60000,target_ms:60000,ready:true,degraded:false,size_bytes:5000000},bytes_received:10000000,bytes_sent:9000000,error:null};
+const runtime = {id:'youtube',is_connected:true,generation:1,transport_state:'connected',effective_mode:'instant_delayed',desired_delay_ms:30000,effective_delay_ms:30000,buffer:{fill_ms:60000,target_ms:60000,ready:true,degraded:false,size_bytes:5000000},bytes_received:10000000,bytes_sent:9000000,error:null,warnings:[{code:'keyframe_interval',severity:'error',detail:'Keyframe interval up to 6000 ms',params:{interval_ms:6000,recommended_ms:2000,max_ms:4000,irregular:false}},{code:'bitrate_spike',severity:'warning',detail:'Spike',params:{peak_kbps:9000,declared_kbps:6000}}]};
 const status = {sequence:1,version:'0.1.0',mode:'instant',effective_mode:'instant_delayed',is_connected:true,desired_delay_ms:30000,effective_delay_ms:30000,transition_in_progress:false,overlay_hidden:false,routes:[runtime],preferences,endpoints:{api_base:'http://127.0.0.1:49154',rtmp_port:49155}};
 try {
   await server.listen(); const address=server.httpServer.address(); const origin=`http://127.0.0.1:${address.port}`;
@@ -64,6 +64,27 @@ try {
       assert.equal(await page.locator('main h1').count(),1,`${lang}/${width}/${current}: heading`);
       const overflow=await page.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth);
       assert.ok(overflow<=1,`${lang}/${width}/${current}: horizontal overflow ${overflow}px`);
+      if (current === 'dashboard' || current === 'routes') {
+        // C-3: the live OBS diagnostic badge is visible, labelled apart from the delay state.
+        const badge = page.locator('.route-warnings-badge').first();
+        assert.ok(await badge.isVisible(), `${lang}/${width}/${current}: warning badge`);
+        assert.match(await badge.innerText(), lang === 'fr' ? /Réglages OBS/ : /OBS settings/);
+        assert.match(await page.locator('.state-pill').first().innerText(), lang === 'fr' ? /DÉLAI ACTIF/ : /DELAY ACTIVE/, `${lang}/${width}/${current}: delay state kept`);
+        const box = await badge.boundingBox();
+        assert.ok(box && box.x >= 0 && box.x + box.width <= width + 1, `${lang}/${width}/${current}: badge inside viewport`);
+        if (width === 1440 || width === 320) {
+          await badge.click();
+          const popup = page.locator('.route-warnings-popup');
+          await popup.waitFor({ state: 'visible', timeout: 3000 });
+          const detail = await popup.innerText();
+          assert.match(detail, lang === 'fr' ? /Paramètres → Sortie → Intervalle d’images clés = 2/ : /Settings → Output → Keyframe Interval = 2/);
+          assert.match(detail, lang === 'fr' ? /Refus probable/i : /Likely refused/i);
+          const popupBox = await popup.boundingBox();
+          assert.ok(popupBox && popupBox.x >= 0 && popupBox.x + popupBox.width <= width + 1, `${lang}/${width}/${current}: popup inside viewport`);
+          await page.keyboard.press('Escape');
+          await popup.waitFor({ state: 'hidden', timeout: 3000 });
+        }
+      }
       if (lang === 'en' && width === 320 && current === 'dashboard') {
         const presets = await page.locator('.presets button').evaluateAll(buttons => buttons.map(button => {
           const bounds = button.getBoundingClientRect();

@@ -468,6 +468,8 @@ struct SessionMedia {
     publisher_closed: bool,
     cadence: HashMap<TrackKey, TrackCadence>,
     output_sequence: Option<u64>,
+    /// Live encoder diagnostics (contract K5).
+    probe: crate::diagnostics::StreamProbe,
 }
 impl SessionMedia {
     /// Contexts valid at history `sequence` (per key, the latest ingested
@@ -1007,6 +1009,9 @@ fn append_media(
     let keyframe = {
         let mut shared = media.lock().map_err(|_| Fault("Media state unavailable"))?;
         shared.multitrack |= header.multitrack;
+        if header.multitrack {
+            shared.probe.observe_multitrack();
+        }
         match header.class {
             MediaClass::Config | MediaClass::Context => {
                 if message.payload.len() > MAX_CONTEXT_BYTES {
@@ -1047,11 +1052,13 @@ fn append_media(
         shared.bytes_received = received;
         // Seek and anchor keyframes are those of the reference video track;
         // one message holds a single FrameType for all of its tracks.
-        message.type_id == rtmp::VIDEO
+        let keyframe = message.type_id == rtmp::VIDEO
             && header.class == MediaClass::Coded { keyframe: true }
             && shared
                 .reference_video
-                .is_some_and(|reference| header.tracks.iter().any(|t| t.id == reference))
+                .is_some_and(|reference| header.tracks.iter().any(|t| t.id == reference));
+        observe_probe(&mut shared, &header, message, timestamp, keyframe);
+        keyframe
     };
     // History "configuration": an audio/video message that is not coded media.
     // It is replayed in order but is never a keyframe nor a timing reference.
@@ -1086,6 +1093,39 @@ fn append_media(
         }
     }
     Ok(())
+}
+
+/// Feeds the K5 stream probe with one classified message (O(1) per track).
+fn observe_probe(
+    shared: &mut SessionMedia,
+    header: &MediaHeader,
+    message: &Message,
+    source_ms: u64,
+    reference_keyframe: bool,
+) {
+    let coded = matches!(header.class, MediaClass::Coded { .. });
+    if message.type_id == rtmp::DATA_AMF0 && header.slot == Slot::Data {
+        shared.probe.observe_metadata(&message.payload);
+        return;
+    }
+    let decoder_config = header.class == MediaClass::Config && header.slot == Slot::Decoder;
+    if !(coded || decoder_config) {
+        return;
+    }
+    let reference = shared.reference_video;
+    let bytes = message.payload.len() / header.tracks.len().max(1);
+    for track in &header.tracks {
+        shared.probe.observe(&crate::diagnostics::Sample {
+            video: message.type_id == rtmp::VIDEO,
+            track: track.id,
+            fourcc: track.fourcc,
+            coded,
+            reference_keyframe: reference_keyframe && reference == Some(track.id),
+            cts_ms: track.cts,
+            source_ms,
+            bytes,
+        });
+    }
 }
 
 /// Coded media of this codec needs a prior SequenceStart. Opus, MP3, AC-3
@@ -1658,9 +1698,16 @@ fn report_progress(
     if !has_media {
         return Ok(());
     }
-    let (retention, protection) = {
+    let (retention, protection, platform) = {
         let controller = service.lock_controller();
         let retention = controller.config().preferences.buffer_ms;
+        let platform = controller
+            .config()
+            .routes
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.platform.clone())
+            .unwrap_or_default();
         let protection = controller
             .snapshot()
             .routes
@@ -1677,7 +1724,7 @@ fn report_progress(
                     .map(|source| latest.saturating_sub(source))
                     .unwrap_or(0),
             );
-        (retention, protection)
+        (retention, protection, platform)
     };
     let (oldest, size, entries, entry_capacity, first_sequence) = {
         let mut history = service.history.index()?;
@@ -1704,12 +1751,13 @@ fn report_progress(
             history.oldest(id, generation).map(|p| p.sequence),
         )
     };
-    if let Some(first) = first_sequence {
-        media
-            .lock()
-            .map_err(|_| Fault("Media state unavailable"))?
-            .prune_contexts(first);
-    }
+    let warnings = {
+        let mut shared = media.lock().map_err(|_| Fault("Media state unavailable"))?;
+        if let Some(first) = first_sequence {
+            shared.prune_contexts(first);
+        }
+        shared.probe.report(&platform)
+    };
     let mut controller = service.lock_controller();
     // Delay admission budgets packets against the real shared bound.
     controller.set_entry_capacity(entry_capacity);
@@ -1732,6 +1780,10 @@ fn report_progress(
             .observed_output(id, generation, source)
             .map_err(|_| Fault("Route session was superseded"))?;
     }
+    // K5: bumps the status sequence only when the diagnostics change.
+    controller
+        .set_warnings(id, generation, warnings)
+        .map_err(|_| Fault("Route session was superseded"))?;
     drop(controller);
     service.publish();
     Ok(())
