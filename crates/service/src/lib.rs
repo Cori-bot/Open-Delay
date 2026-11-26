@@ -4,7 +4,7 @@ pub mod engine;
 pub mod overlay;
 
 use fs2::FileExt;
-use open_delay_core::{Action, Command, CommandResult, Config, Controller, DiskHistory};
+use open_delay_core::{Action, Command, CommandResult, Config, Controller};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -27,7 +27,7 @@ pub struct DiagnosticEntry {
 #[derive(Clone)]
 pub struct Service {
     pub controller: Arc<Mutex<Controller>>,
-    pub history: Arc<Mutex<DiskHistory>>,
+    pub history: Arc<engine::History>,
     pub token: Arc<String>,
     pub config_path: Arc<PathBuf>,
     pub ui_dir: Arc<PathBuf>,
@@ -345,11 +345,14 @@ async fn start_with_config(
     config.save(&config_path)?;
     drop(config_gate);
     let history = engine::open_history(&data_dir, &config)?;
+    let mut controller = Controller::new(config)?;
+    // Delay admission must use the real packet bound of the shared history.
+    controller.set_entry_capacity(history.entry_capacity());
     let (events, _) = broadcast::channel(32);
     let (wake, _) = watch::channel(0);
     let service = Service {
-        controller: Arc::new(Mutex::new(Controller::new(config)?)),
-        history: Arc::new(Mutex::new(history)),
+        controller: Arc::new(Mutex::new(controller)),
+        history: Arc::new(engine::History::new(history)?),
         token: Arc::new(uuid::Uuid::new_v4().to_string()),
         config_path: Arc::new(config_path),
         ui_dir: Arc::new(ui_dir),

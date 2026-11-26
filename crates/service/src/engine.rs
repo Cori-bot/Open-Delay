@@ -3,7 +3,8 @@
 use crate::{Error, Service};
 use bytes::Bytes;
 use open_delay_core::{
-    Config, DiskHistory, MediaProgress, PacketMeta, Route, TimelineAction, TimelineActionKind,
+    Config, DiskHistory, HistoryError, HistoryReader, HistoryWriter, MediaProgress, PacketMeta,
+    PendingWrite, Route, TimelineAction, TimelineActionKind,
 };
 use open_delay_rtmp::{
     self as rtmp,
@@ -14,7 +15,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{
@@ -53,6 +57,179 @@ pub fn open_history(directory: &Path, config: &Config) -> Result<DiskHistory, Er
         config.preferences.disk_bytes,
         config.preferences.cache_bytes,
     )?)
+}
+
+/// Payload bytes that may wait for the history disk, all routes together
+/// (about 85 s of a 6 Mb/s stream). Beyond it the disk is not keeping up.
+const WRITE_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+const HISTORY_QUEUE_FULL: &str =
+    "History disk is too slow: the write queue is full; route stopped rather than dropping media";
+const HISTORY_WRITE_FAILED: &str = "History disk write failed; restart the engine";
+const HISTORY_ENTRY_LIMIT: &str =
+    "History packet capacity reached; lower the buffer duration or the encoder packet rate";
+const HISTORY_STORAGE_FAILED: &str = "History storage failed or capacity is insufficient";
+const MEDIA_EXPIRED: &str = "Selected media expired; delay protection stopped";
+
+/// Hidden test seam: runs on the history writer thread before each disk
+/// write (e.g. to simulate a slow disk for one route).
+#[doc(hidden)]
+pub type WriteHook = Box<dyn Fn(&PacketMeta) + Send + Sync>;
+
+/// Shared media history. The index lock only guards metadata: payloads are
+/// written by one dedicated thread fed by a bounded queue (in ring order) and
+/// read through a separate handle on the blocking pool, so a slow disk never
+/// holds the lock or a runtime worker shared by every route.
+pub struct History {
+    queue: mpsc::Sender<PendingWrite>,
+    queued_bytes: Arc<AtomicUsize>,
+    queue_limit: usize,
+    failed: Arc<AtomicBool>,
+    reader: HistoryReader,
+    index: Arc<Mutex<DiskHistory>>,
+}
+impl History {
+    pub fn new(disk: DiskHistory) -> Result<Self, Error> {
+        Self::with_writer(disk, WRITE_QUEUE_BYTES, None)
+    }
+    /// `queue_bytes` bounds the payload waiting for the disk.
+    #[doc(hidden)]
+    pub fn with_writer(
+        disk: DiskHistory,
+        queue_bytes: usize,
+        hook: Option<WriteHook>,
+    ) -> Result<Self, Error> {
+        let writer = disk.writer()?;
+        let reader = disk.reader()?;
+        let index = Arc::new(Mutex::new(disk));
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let (queue, pending) = mpsc::channel();
+        let worker = HistoryWorker {
+            writer,
+            hook,
+            index: index.clone(),
+            queued_bytes: queued_bytes.clone(),
+            failed: failed.clone(),
+        };
+        std::thread::Builder::new()
+            .name("open-delay-history-writer".into())
+            .spawn(move || worker.run(pending))?;
+        Ok(Self {
+            queue,
+            queued_bytes,
+            queue_limit: queue_bytes,
+            failed,
+            reader,
+            index,
+        })
+    }
+    /// Metadata only: never hold it across disk I/O or an `.await`.
+    fn index(&self) -> EngineResult<std::sync::MutexGuard<'_, DiskHistory>> {
+        self.index.lock().map_err(|_| Fault("History unavailable"))
+    }
+    /// Index the packet and queue its write. Never waits for the disk: a
+    /// failed disk or a full queue is an explicit error for this route.
+    fn append(
+        &self,
+        id: &str,
+        generation: u64,
+        timestamp: u64,
+        message: &Message,
+        keyframe: bool,
+        configuration: bool,
+    ) -> EngineResult<()> {
+        if self.failed.load(Ordering::SeqCst) {
+            return Err(Fault(HISTORY_WRITE_FAILED));
+        }
+        let size = message.payload.len();
+        // Reserve room first so a refused packet leaves no trace in the index.
+        self.queued_bytes
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |queued| {
+                queued
+                    .checked_add(size)
+                    .filter(|total| *total <= self.queue_limit)
+            })
+            .map_err(|_| Fault(HISTORY_QUEUE_FULL))?;
+        let release = |fault| {
+            self.queued_bytes.fetch_sub(size, Ordering::SeqCst);
+            fault
+        };
+        let mut index = self.index().map_err(release)?;
+        let pending = index
+            .begin_append(
+                id,
+                generation,
+                timestamp,
+                message.type_id,
+                message.csid,
+                message.stream_id,
+                Arc::from(&message.payload[..]),
+                keyframe,
+                configuration,
+            )
+            .map_err(|error| {
+                release(Fault(match error {
+                    HistoryError::EntryLimit => HISTORY_ENTRY_LIMIT,
+                    _ => HISTORY_STORAGE_FAILED,
+                }))
+            })?;
+        // Sent under the index lock, so writes reach the disk in ring order.
+        // The payload stays readable from memory until it is written.
+        self.queue.send(pending).map_err(|_| {
+            self.failed.store(true, Ordering::SeqCst);
+            Fault(HISTORY_WRITE_FAILED)
+        })
+    }
+    async fn read(&self, sequence: u64) -> EngineResult<Arc<[u8]>> {
+        let (meta, cached) = self
+            .index()?
+            .lookup(sequence)
+            .map_err(|_| Fault(MEDIA_EXPIRED))?;
+        if let Some(payload) = cached {
+            return Ok(payload);
+        }
+        let (reader, target) = (self.reader.clone(), meta.clone());
+        let bytes = tokio::task::spawn_blocking(move || reader.read(&target))
+            .await
+            .map_err(|_| Fault("History read was interrupted"))?
+            .map_err(|_| Fault("History disk read failed"))?;
+        // Bytes read while the packet was being overwritten are refused here.
+        Ok(self
+            .index()?
+            .commit_read(&meta, bytes)
+            .map_err(|_| Fault(MEDIA_EXPIRED))?
+            .payload)
+    }
+}
+
+struct HistoryWorker {
+    writer: HistoryWriter,
+    hook: Option<WriteHook>,
+    index: Arc<Mutex<DiskHistory>>,
+    queued_bytes: Arc<AtomicUsize>,
+    failed: Arc<AtomicBool>,
+}
+impl HistoryWorker {
+    /// Ends when the `History` (the only sender) is dropped.
+    fn run(self, pending: mpsc::Receiver<PendingWrite>) {
+        for write in pending {
+            if let Some(hook) = &self.hook {
+                hook(&write.meta);
+            }
+            if self.writer.write(&write).is_ok() {
+                // A poisoned index already stops every route explicitly.
+                if let Ok(mut index) = self.index.lock() {
+                    index.finish_append(&write);
+                }
+            } else {
+                // The payload stays in memory (still readable); new media is
+                // refused with an explicit error instead of being lost.
+                self.failed.store(true, Ordering::SeqCst);
+            }
+            self.queued_bytes
+                .fetch_sub(write.meta.size, Ordering::SeqCst);
+        }
+    }
 }
 
 struct SessionHandle {
@@ -544,7 +721,7 @@ async fn publisher(
             ),
         );
     }
-    if let Ok(mut history) = service.history.lock() {
+    if let Ok(mut history) = service.history.index() {
         history.remove_route(&route.id, generation);
     } else {
         service.record(
@@ -700,21 +877,7 @@ fn append_media(
     }
     service
         .history
-        .lock()
-        .map_err(|_| Fault("History unavailable"))?
-        .append(
-            id,
-            generation,
-            timestamp,
-            message.type_id,
-            message.csid,
-            message.stream_id,
-            &message.payload,
-            keyframe,
-            configuration,
-        )
-        .map_err(|_| Fault("History storage failed or capacity is insufficient"))?;
-    Ok(())
+        .append(id, generation, timestamp, message, keyframe, configuration)
 }
 
 fn classify(message: &Message) -> EngineResult<(bool, bool)> {
@@ -792,11 +955,8 @@ fn report_progress(
             );
         (retention, protection)
     };
-    let (oldest, size) = {
-        let mut history = service
-            .history
-            .lock()
-            .map_err(|_| Fault("History unavailable"))?;
+    let (oldest, size, entries, entry_capacity) = {
+        let mut history = service.history.index()?;
         // Keep the keyframe before the configured/protected window, plus one
         // second of scheduler headroom. Never prune the current output cursor
         // while a fresh live keyframe or an upstream reconnect is pending.
@@ -815,14 +975,18 @@ fn report_progress(
         (
             oldest.map(|p| p.timestamp_ms).unwrap_or(latest),
             history.route_bytes(id, generation),
+            history.entry_count_for(id, generation) as u64,
+            history.entry_capacity(),
         )
     };
     let mut controller = service
         .controller
         .lock()
         .map_err(|_| Fault("Controller unavailable"))?;
+    // Delay admission budgets packets against the real shared bound.
+    controller.set_entry_capacity(entry_capacity);
     controller
-        .progress(
+        .progress_with_entries(
             id,
             generation,
             MediaProgress {
@@ -832,6 +996,7 @@ fn report_progress(
                 bytes_sent: sent,
                 stored_bytes: size,
             },
+            entries,
         )
         .map_err(|_| Fault("Route session was superseded"))?;
     if let Some(source) = output {
@@ -1532,12 +1697,7 @@ async fn play_connected(
             if !reanchor && deadline > Instant::now() {
                 break;
             }
-            let stored = service
-                .history
-                .lock()
-                .map_err(|_| Fault("History unavailable"))?
-                .read(packet.sequence)
-                .map_err(|_| Fault("Selected media expired; delay protection stopped"))?;
+            let payload = service.history.read(packet.sequence).await?;
             let timestamp = state
                 .anchor_output
                 .saturating_add(delta)
@@ -1547,7 +1707,7 @@ async fn play_connected(
                 timestamp: timestamp as u32,
                 type_id: packet.type_id,
                 stream_id: upstream.stream_id,
-                payload: Bytes::copy_from_slice(&stored.payload),
+                payload: Bytes::copy_from_slice(&payload),
             };
             if state.restoring_delay
                 && !state.check_resume_transition(service, &route.id, generation)?
@@ -1611,10 +1771,7 @@ fn select_packet(
     state: &Playback,
     latest: u64,
 ) -> EngineResult<(Option<PacketMeta>, bool)> {
-    let history = service
-        .history
-        .lock()
-        .map_err(|_| Fault("History unavailable"))?;
+    let history = service.history.index()?;
     if let Some(pending) = &state.pending {
         let selected = match pending {
             Pending::Initial => history.seek_keyframe(id, generation, latest),
@@ -1727,9 +1884,13 @@ mod tests {
         let (wake, _) = tokio::sync::watch::channel(0);
         let service = Service {
             controller: Arc::new(Mutex::new(controller)),
-            history: Arc::new(Mutex::new(
-                DiskHistory::new(directory.path().join("history.ring"), 1024 * 1024, 1024).unwrap(),
-            )),
+            history: Arc::new(
+                History::new(
+                    DiskHistory::new(directory.path().join("history.ring"), 1024 * 1024, 1024)
+                        .unwrap(),
+                )
+                .unwrap(),
+            ),
             token: Arc::new("local-test".into()),
             config_path: Arc::new(directory.path().join("config.json")),
             ui_dir: Arc::new(directory.path().into()),
@@ -2075,9 +2236,13 @@ mod tests {
             controller: Arc::new(Mutex::new(
                 open_delay_core::Controller::new(config).unwrap(),
             )),
-            history: Arc::new(Mutex::new(
-                DiskHistory::new(directory.join("history.ring"), 8 * 1024 * 1024, 4096).unwrap(),
-            )),
+            history: Arc::new(
+                History::new(
+                    DiskHistory::new(directory.join("history.ring"), 8 * 1024 * 1024, 4096)
+                        .unwrap(),
+                )
+                .unwrap(),
+            ),
             token: Arc::new("local-test".into()),
             config_path: Arc::new(directory.join("config.json")),
             ui_dir: Arc::new(directory.into()),
@@ -2106,7 +2271,7 @@ mod tests {
 
     /// Append a decodable AVC session: configuration plus one keyframe per timestamp.
     fn seed_keyframes(service: &Service, generation: u64, timestamps: &[u64]) {
-        let mut history = service.history.lock().unwrap();
+        let mut history = service.history.index().unwrap();
         history
             .append(
                 "custom",

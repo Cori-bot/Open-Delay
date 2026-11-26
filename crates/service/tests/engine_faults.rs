@@ -32,21 +32,36 @@ type Reader = ChunkReader<OwnedReadHalf>;
 type Writer = ChunkWriter<OwnedWriteHalf>;
 
 fn service(dir: &std::path::Path, upstream: SocketAddr) -> Service {
+    let history = DiskHistory::new(dir.join("faults.ring"), 64 * 1024 * 1024, 1024 * 1024).unwrap();
+    service_with(
+        dir,
+        upstream,
+        &["custom"],
+        engine::History::new(history).unwrap(),
+    )
+}
+
+/// `routes` are enabled and all publish to the same fake platform.
+fn service_with(
+    dir: &std::path::Path,
+    upstream: SocketAddr,
+    routes: &[&str],
+    history: engine::History,
+) -> Service {
     let mut config = Config::initial();
-    let route = config
+    for route in config
         .routes
         .iter_mut()
-        .find(|route| route.id == "custom")
-        .unwrap();
-    route.enabled = true;
-    route.upstream_url = format!("rtmp://{upstream}/live");
+        .filter(|route| routes.contains(&route.id.as_str()))
+    {
+        route.enabled = true;
+        route.upstream_url = format!("rtmp://{upstream}/live");
+    }
     let (events, _) = broadcast::channel(64);
     let (wake, _) = watch::channel(0);
     Service {
         controller: Arc::new(Mutex::new(Controller::new(config).unwrap())),
-        history: Arc::new(Mutex::new(
-            DiskHistory::new(dir.join("faults.ring"), 64 * 1024 * 1024, 1024 * 1024).unwrap(),
-        )),
+        history: Arc::new(history),
         token: Arc::new("test-token".into()),
         config_path: Arc::new(dir.join("config.json")),
         ui_dir: Arc::new(dir.into()),
@@ -72,6 +87,9 @@ async fn start_ingest(service: &Service) -> (SocketAddr, JoinHandle<()>) {
 }
 
 fn route_status(service: &Service) -> RouteStatus {
+    status_of(service, "custom")
+}
+fn status_of(service: &Service, id: &str) -> RouteStatus {
     service
         .controller
         .lock()
@@ -79,7 +97,7 @@ fn route_status(service: &Service) -> RouteStatus {
         .snapshot()
         .routes
         .into_iter()
-        .find(|route| route.id == "custom")
+        .find(|route| route.id == id)
         .unwrap()
 }
 
@@ -135,6 +153,9 @@ fn is_coded_video(message: &Message) -> bool {
 
 /// OBS-like publisher on the local ingest; the reader is drained in background.
 async fn publish(ingest: SocketAddr) -> Writer {
+    publish_app(ingest, "custom").await
+}
+async fn publish_app(ingest: SocketAddr, app: &str) -> Writer {
     let mut socket = TcpStream::connect(ingest).await.unwrap();
     rtmp::client_handshake(&mut socket).await.unwrap();
     let (read, write_half) = socket.into_split();
@@ -146,7 +167,7 @@ async fn publish(ingest: SocketAddr) -> Writer {
             "connect",
             1.0,
             0,
-            vec![Value::object([("app", Value::String("custom".into()))])],
+            vec![Value::object([("app", Value::String(app.into()))])],
         )
         .unwrap(),
     )
@@ -986,4 +1007,213 @@ async fn r13_delay_change_while_destination_connects_rebuilds_the_new_target() {
         "{reconnects} destination connections for one delay change"
     );
     h.shutdown().await;
+}
+
+/// Platform, ingest and the service for the R4/R5 history tests.
+async fn history_harness(
+    dir: &std::path::Path,
+    routes: &[&str],
+    history: engine::History,
+) -> (
+    Service,
+    SocketAddr,
+    JoinHandle<()>,
+    Platform,
+    Arc<AtomicU64>,
+) {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = service_with(dir, upstream.local_addr().unwrap(), routes, history);
+    let (ingest, server) = start_ingest(&service).await;
+    let latest = Arc::new(AtomicU64::new(0));
+    let (_, open) = watch::channel(true);
+    let platform = Platform::start(upstream, latest.clone(), open);
+    (service, ingest, server, platform, latest)
+}
+
+/// R5: the engine reports the real packet occupancy, so a delay the shared
+/// history cannot hold is refused up front instead of being accepted and
+/// later failing (refused append or expired playback cursor).
+#[tokio::test]
+async fn r5_delay_beyond_the_history_entry_capacity_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut disk = DiskHistory::new(dir.path().join("r5.ring"), 64 * 1024 * 1024, 0).unwrap();
+    // ~10 packets/s here: 200 entries hold ~20 s, never 60 s.
+    disk.set_entry_capacity(200).unwrap();
+    let (service, ingest, server, platform, latest) =
+        history_harness(dir.path(), &["custom"], engine::History::new(disk).unwrap()).await;
+    let mut writer = publish(ingest).await;
+    send(&mut writer, video_config()).await;
+    let mut obs = Obs {
+        writer,
+        session: 1,
+        source: 0,
+        latest,
+    };
+    obs.feed_for(Duration::from_millis(1600)).await;
+    let result = service.controller.lock().unwrap().execute(Command {
+        id: "too-long".into(),
+        route_ids: None,
+        action: Action::SetDelay { delay_ms: 60_000 },
+    });
+    assert!(!result.success, "{result:?}");
+    assert_eq!(
+        result.results[0].reason.as_deref(),
+        Some("entry_budget"),
+        "{result:?}"
+    );
+    obs.feed_for(Duration::from_millis(500)).await;
+    let status = route_status(&service);
+    // Nothing was prepared: the output stays live and the route healthy.
+    assert!(status.is_connected, "{status:?}");
+    assert_eq!(status.desired_delay_ms, 0, "{status:?}");
+    assert_eq!(status.effective_mode, "live", "{status:?}");
+    assert!(status.error.is_none(), "{status:?}");
+    service.shutdown.cancel();
+    drop(obs);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+    platform.task.abort();
+}
+
+/// R4 (a): a slow history disk for route "custom" must not stall the ingest
+/// or the output of route "kick".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_slow_history_disk_on_one_route_does_not_stall_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = DiskHistory::new(dir.path().join("r4.ring"), 64 * 1024 * 1024, 0).unwrap();
+    let hook: engine::WriteHook = Box::new(|meta| {
+        if meta.route_id == "custom" {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+    let history = engine::History::with_writer(disk, 64 * 1024 * 1024, Some(hook)).unwrap();
+    let (service, ingest, server, platform, latest) =
+        history_harness(dir.path(), &["custom", "kick"], history).await;
+    let mut slow = publish_app(ingest, "custom").await;
+    send(&mut slow, video_config()).await;
+    let mut fast = publish_app(ingest, "kick").await;
+    send(&mut fast, video_config()).await;
+    // Route "custom" keeps publishing (and keeps its history writes slow).
+    let slow_task = tokio::spawn(async move {
+        let mut source = 0;
+        loop {
+            if timeout(
+                Duration::from_secs(10),
+                slow.write_message(&tagged_keyframe(1, source)),
+            )
+            .await
+            .map_or(true, |written| written.is_err())
+            {
+                return;
+            }
+            source += FRAME_MS;
+            tokio::time::sleep(Duration::from_millis(u64::from(FRAME_MS))).await;
+        }
+    });
+    const FRAMES: u32 = 30;
+    let mut worst_send = Duration::ZERO;
+    for index in 0..FRAMES {
+        let source = index * FRAME_MS;
+        let started = Instant::now();
+        send(&mut fast, tagged_keyframe(2, source)).await;
+        worst_send = worst_send.max(started.elapsed());
+        latest.store(2 * SESSION_SPAN + u64::from(source), Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(u64::from(FRAME_MS))).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let frames = platform.session(2);
+    let mut worst_gap = Duration::ZERO;
+    for pair in frames.windows(2) {
+        worst_gap = worst_gap.max(pair[1].at - pair[0].at);
+    }
+    let worst_lag = frames.iter().filter_map(|frame| frame.lag).max();
+    slow_task.abort();
+    assert!(
+        worst_send < Duration::from_millis(200),
+        "route kick ingest blocked for {worst_send:?}"
+    );
+    assert!(
+        frames.len() as u32 + 3 >= FRAMES,
+        "route kick delivered {} of {FRAMES} frames",
+        frames.len()
+    );
+    assert!(
+        worst_gap < Duration::from_millis(400),
+        "route kick output stalled for {worst_gap:?}"
+    );
+    assert!(
+        worst_lag.is_some_and(|lag| lag <= 400),
+        "route kick output lagged {worst_lag:?} ms"
+    );
+    assert!(status_of(&service, "custom").is_connected);
+    assert!(status_of(&service, "kick").is_connected);
+    service.shutdown.cancel();
+    drop(fast);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+    platform.task.abort();
+}
+
+/// R4 (b): when the disk cannot keep up and the bounded write queue is
+/// full, the route stops with an explicit error: never a blocked ingest,
+/// never silently dropped media.
+#[tokio::test]
+async fn r4_full_history_write_queue_stops_the_route_explicitly() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = DiskHistory::new(dir.path().join("r4b.ring"), 64 * 1024 * 1024, 0).unwrap();
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stuck = released.clone();
+    let hook: engine::WriteHook = Box::new(move |_| {
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while !stuck.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let history = engine::History::with_writer(disk, 16 * 1024, Some(hook)).unwrap();
+    let (service, ingest, server, platform, _) =
+        history_harness(dir.path(), &["custom"], history).await;
+    let mut writer = publish(ingest).await;
+    send(&mut writer, video_config()).await;
+    let started = Instant::now();
+    let mut source = 0;
+    let status = loop {
+        let status = route_status(&service);
+        if !status.is_connected || started.elapsed() > Duration::from_secs(5) {
+            break status;
+        }
+        // A stopped route closes the socket; later writes may fail.
+        let _ = timeout(
+            Duration::from_secs(1),
+            writer.write_message(&keyframe(source, 4 * 1024)),
+        )
+        .await;
+        source += FRAME_MS;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    released.store(true, Ordering::SeqCst);
+    assert!(!status.is_connected, "route kept running: {status:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the full queue was detected only after {:?}",
+        started.elapsed()
+    );
+    let error = status.error.clone().unwrap_or_default();
+    assert!(error.contains("write queue is full"), "{status:?}");
+    assert!(service
+        .diagnostics
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.level == "error" && entry.message.contains("write queue is full")));
+    service.shutdown.cancel();
+    drop(writer);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+    platform.task.abort();
 }

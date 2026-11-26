@@ -24,9 +24,12 @@ fn local_service(dir: &std::path::Path) -> Service {
     let (wake, _) = watch::channel(0);
     Service {
         controller: Arc::new(Mutex::new(Controller::new(config).unwrap())),
-        history: Arc::new(Mutex::new(
-            DiskHistory::new(dir.join("test.ring"), 1024 * 1024, 4096).unwrap(),
-        )),
+        history: Arc::new(
+            open_delay_service::engine::History::new(
+                DiskHistory::new(dir.join("test.ring"), 1024 * 1024, 4096).unwrap(),
+            )
+            .unwrap(),
+        ),
         token: Arc::new("test-token".into()),
         config_path: Arc::new(dir.join("config.json")),
         ui_dir: Arc::new(dir.into()),

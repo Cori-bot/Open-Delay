@@ -3,7 +3,7 @@
 //! `reference` is a verbatim snapshot of the linear-scan implementation that
 //! shipped before the audit (2026-11). The differential test replays random
 //! operation sequences against both and requires identical observable results.
-use open_delay_core::{DiskHistory, EntryLimitPolicy, EvictionStats, HistoryError, PacketMeta};
+use open_delay_core::{DiskHistory, HistoryError, PacketMeta};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -468,8 +468,9 @@ fn replay(seed: u64, capacity: u64, cache: usize, max_entries: Option<usize>, st
     let mut old =
         reference::DiskHistory::new(directory.path().join("old"), capacity, cache).unwrap();
     if let Some(limit) = max_entries {
+        // The reference evicts for the entry bound; the new ring refuses
+        // instead (checked below) and otherwise must stay identical.
         new.set_entry_capacity(limit).unwrap();
-        new.set_entry_limit_policy(EntryLimitPolicy::EvictOldest);
         old.set_max_entries(limit);
     }
     let mut rng = Lcg(seed);
@@ -505,6 +506,11 @@ fn replay(seed: u64, capacity: u64, cache: usize, max_entries: Option<usize>, st
                     keyframe,
                     configuration,
                 );
+                if let Err(HistoryError::EntryLimit) = a {
+                    let limit = max_entries.expect("entry limit only when bounded");
+                    assert!(new.packet_count() >= limit, "refused below limit {step}");
+                    continue;
+                }
                 let b = old.append(
                     route,
                     generation,
@@ -727,48 +733,6 @@ fn entry_capacity_is_exposed_and_configurable() {
 }
 
 #[test]
-fn entry_limit_eviction_is_reported_per_route() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut h = DiskHistory::new(directory.path().join("ring"), 1024, 0).unwrap();
-    h.set_entry_capacity(2).unwrap();
-    h.set_entry_limit_policy(EntryLimitPolicy::EvictOldest);
-    let first = put(&mut h, "a", 1, 0);
-    put(&mut h, "b", 1, 0);
-    assert_eq!(h.evictions_for("a", 1), EvictionStats::default());
-    put(&mut h, "b", 1, 10);
-    // "a" lost a packet it still retained: detectable, not silent.
-    assert_eq!(
-        h.evictions_for("a", 1),
-        EvictionStats {
-            entry_limit: 1,
-            overwritten: 0
-        }
-    );
-    assert_eq!(h.evictions_for("b", 1), EvictionStats::default());
-    assert!(matches!(h.read(first.sequence), Err(HistoryError::Expired)));
-    // Survives the route becoming empty, cleared by remove_route.
-    assert_eq!(h.entry_count_for("a", 1), 0);
-    assert_eq!(h.evictions_for("a", 1).entry_limit, 1);
-    h.remove_route("a", 1);
-    assert_eq!(h.evictions_for("a", 1), EvictionStats::default());
-    // Deliberate releases are not evictions.
-    h.retain_from("b", 1, u64::MAX);
-    assert_eq!(h.evictions_for("b", 1), EvictionStats::default());
-}
-
-#[test]
-fn ring_overwrite_eviction_is_reported_per_route() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut h = DiskHistory::new(directory.path().join("ring"), 8, 0).unwrap();
-    h.set_entry_capacity(2).unwrap();
-    put(&mut h, "a", 1, 0);
-    put(&mut h, "b", 1, 0);
-    put(&mut h, "b", 1, 10);
-    assert_eq!(h.evictions_for("a", 1).overwritten, 1);
-    assert_eq!(h.evictions_for("b", 1).overwritten, 0);
-}
-
-#[test]
 fn default_entry_limit_refuses_append_without_evicting() {
     let directory = tempfile::tempdir().unwrap();
     let mut h = DiskHistory::new(directory.path().join("ring"), 1024, 0).unwrap();
@@ -781,7 +745,6 @@ fn default_entry_limit_refuses_append_without_evicting() {
     ));
     assert_eq!(h.packet_count(), 2);
     assert_eq!(&*h.read(a.sequence).unwrap().payload, b"xxxx");
-    assert_eq!(h.evictions_for("a", 1), EvictionStats::default());
     // Releasing room makes appends succeed again.
     h.retain_from("a", 1, a.sequence + 1);
     put(&mut h, "a", 1, 20);
@@ -806,7 +769,6 @@ fn reader_reads_outside_the_index_and_commit_detects_expiry() {
     put(&mut h, "a", 1, 20);
     put(&mut h, "a", 1, 30); // wraps over a
     put(&mut h, "a", 1, 40); // then over b
-    assert!(!h.is_live(b.sequence));
     assert!(matches!(
         h.commit_read(&meta_b, stale),
         Err(HistoryError::Expired)

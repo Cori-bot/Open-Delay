@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -22,7 +22,9 @@ pub enum HistoryError {
     InvalidCapacity,
     #[error("Media sequence counter exhausted")]
     SequenceExhausted,
-    /// Only returned under [`EntryLimitPolicy::Reject`].
+    /// The append would exceed [`DiskHistory::entry_capacity`] and the ring
+    /// overwrite cannot make room. The ring is left unchanged: retained
+    /// packets are never evicted to satisfy the entry bound.
     #[error("History packet entry limit reached")]
     EntryLimit,
 }
@@ -51,35 +53,6 @@ pub struct StoredPacket {
 /// Retained packet metadata and its payload when already available in memory.
 pub type HistoryLookup = (PacketMeta, Option<Arc<[u8]>>);
 
-/// What happens when an append would exceed [`DiskHistory::entry_capacity`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum EntryLimitPolicy {
-    /// Drop the globally oldest entry (historical behaviour). Counted in
-    /// [`EvictionStats::entry_limit`] for the owning route.
-    EvictOldest,
-    /// Refuse the append with [`HistoryError::EntryLimit`] if natural ring
-    /// overwrites cannot make enough room. A refusal leaves the ring unchanged.
-    #[default]
-    Reject,
-}
-
-/// Entries of one route/generation dropped while still retained (not released
-/// through `retain_from`/`remove_route`). A growth after the playback cursor
-/// is created means the cursor will expire.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct EvictionStats {
-    /// Dropped because the global entry count reached `entry_capacity`.
-    pub entry_limit: u64,
-    /// Dropped because the ring file wrapped over their bytes.
-    pub overwritten: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Eviction {
-    EntryLimit,
-    Overwritten,
-}
-
 /// Per route/generation index. Every container is in ascending sequence order;
 /// entries only ever leave a route as a prefix (global front eviction or
 /// `retain_from`) or all at once (`remove_route`).
@@ -91,7 +64,6 @@ struct RouteIndex {
     keyframes_ordered: bool,
     configurations: HashMap<u8, VecDeque<u64>>,
     bytes: u64,
-    evictions: EvictionStats,
 }
 impl Default for RouteIndex {
     fn default() -> Self {
@@ -101,7 +73,6 @@ impl Default for RouteIndex {
             keyframes_ordered: true,
             configurations: HashMap::new(),
             bytes: 0,
-            evictions: EvictionStats::default(),
         }
     }
 }
@@ -153,15 +124,10 @@ pub struct PendingWrite {
     pub meta: PacketMeta,
     payload: Arc<[u8]>,
 }
-impl PendingWrite {
-    pub fn payload(&self) -> &Arc<[u8]> {
-        &self.payload
-    }
-}
 
 /// Independent read handle on the ring file. Cloneable; does not touch the index.
-/// Bytes it returns are only valid if [`DiskHistory::commit_read`] (or
-/// [`DiskHistory::is_live`]) confirms the packet is still retained afterwards.
+/// Bytes it returns are only valid if [`DiskHistory::commit_read`] confirms
+/// the packet is still retained afterwards.
 #[derive(Clone)]
 pub struct HistoryReader {
     file: Arc<File>,
@@ -200,7 +166,6 @@ pub struct DiskHistory {
     entries: BTreeMap<u64, PacketMeta>,
     routes: HashMap<String, HashMap<u64, RouteIndex>>,
     max_entries: usize,
-    entry_limit_policy: EntryLimitPolicy,
     regions: BTreeMap<u64, (u64, usize)>,
     cache: HashMap<u64, Arc<[u8]>>,
     /// Insertion order of cached sequences; may hold stale (released) sequences,
@@ -241,7 +206,6 @@ impl DiskHistory {
             entries: BTreeMap::new(),
             routes: HashMap::new(),
             max_entries: DEFAULT_ENTRY_CAPACITY,
-            entry_limit_policy: EntryLimitPolicy::default(),
             regions: BTreeMap::new(),
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
@@ -250,6 +214,9 @@ impl DiskHistory {
             pending: HashMap::new(),
         })
     }
+    /// Synchronous [`Self::begin_append`] + write + [`Self::finish_append`]
+    /// on the owned handle. Blocks on disk I/O: never call it under a lock
+    /// shared with latency-sensitive work.
     #[allow(clippy::too_many_arguments)]
     pub fn append(
         &mut self,
@@ -263,28 +230,24 @@ impl DiskHistory {
         keyframe: bool,
         configuration: bool,
     ) -> Result<PacketMeta, HistoryError> {
-        let (sequence, offset) = self.reserve(payload.len())?;
-        let file = self
-            .file
-            .as_mut()
-            .ok_or_else(|| std::io::Error::other("History is closed"))?;
-        file.seek(SeekFrom::Start(offset))?;
-        file.write_all(payload)?;
-        let meta = self.index(
-            sequence,
-            offset,
+        let pending = self.begin_append(
             route_id,
             generation,
             timestamp_ms,
             type_id,
             csid,
             stream_id,
-            payload.len(),
+            Arc::from(payload),
             keyframe,
             configuration,
-        );
-        self.insert_cache(sequence, Arc::from(payload));
-        Ok(meta)
+        )?;
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("History is closed"))?;
+        write_all_at(file, &pending.payload, pending.meta.offset)?;
+        self.finish_append(&pending);
+        Ok(pending.meta)
     }
     /// Index a packet without file I/O. The payload stays readable from memory
     /// until [`Self::finish_append`]. Reserve room in the writer queue before
@@ -325,6 +288,8 @@ impl DiskHistory {
     pub fn finish_append(&mut self, pending: &PendingWrite) {
         self.pending.remove(&pending.meta.sequence);
     }
+    /// Synchronous [`Self::lookup`] + read + [`Self::commit_read`] on the
+    /// owned handle. Blocks on disk I/O for uncached packets.
     pub fn read(&mut self, sequence: u64) -> Result<StoredPacket, HistoryError> {
         let (meta, cached) = self.lookup(sequence)?;
         if let Some(payload) = cached {
@@ -333,13 +298,10 @@ impl DiskHistory {
         let mut bytes = vec![0; meta.size];
         let file = self
             .file
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| std::io::Error::other("History is closed"))?;
-        file.seek(SeekFrom::Start(meta.offset))?;
-        file.read_exact(&mut bytes)?;
-        let payload: Arc<[u8]> = bytes.into();
-        self.insert_cache(sequence, payload.clone());
-        Ok(StoredPacket { meta, payload })
+        read_exact_at(file, &mut bytes, meta.offset)?;
+        self.commit_read(&meta, bytes.into())
     }
     /// Metadata plus the in-memory payload when one is available (cache or a
     /// pending write). No file I/O; meant to be called under a short lock.
@@ -355,9 +317,6 @@ impl DiskHistory {
             .or_else(|| self.pending.get(&sequence))
             .cloned();
         Ok((meta, payload))
-    }
-    pub fn is_live(&self, sequence: u64) -> bool {
-        self.entries.contains_key(&sequence)
     }
     /// Validate bytes read through a [`HistoryReader`] outside the lock: fails
     /// with `Expired` if the packet was released or overwritten meanwhile.
@@ -466,29 +425,18 @@ impl DiskHistory {
         self.route(route_id, generation)
             .map_or(0, |r| r.sequences.len())
     }
-    /// Entries of this route/generation evicted while still retained. Kept
-    /// until `remove_route`, even after the route has no entries left.
-    pub fn evictions_for(&self, route_id: &str, generation: u64) -> EvictionStats {
-        self.route(route_id, generation)
-            .map_or_else(EvictionStats::default, |r| r.evictions)
-    }
     /// Maximum number of retained packet entries across all routes.
     pub fn entry_capacity(&self) -> usize {
         self.max_entries
     }
-    /// Takes effect on the next append according to the entry limit policy.
+    /// Takes effect on the next append; appends beyond it are refused with
+    /// [`HistoryError::EntryLimit`].
     pub fn set_entry_capacity(&mut self, entries: usize) -> Result<(), HistoryError> {
         if entries == 0 {
             return Err(HistoryError::InvalidCapacity);
         }
         self.max_entries = entries;
         Ok(())
-    }
-    pub fn entry_limit_policy(&self) -> EntryLimitPolicy {
-        self.entry_limit_policy
-    }
-    pub fn set_entry_limit_policy(&mut self, policy: EntryLimitPolicy) {
-        self.entry_limit_policy = policy;
     }
     pub fn remove_route(&mut self, route_id: &str, generation: u64) {
         let Some(index) = self
@@ -573,8 +521,8 @@ impl DiskHistory {
     fn route(&self, route_id: &str, generation: u64) -> Option<&RouteIndex> {
         self.routes.get(route_id)?.get(&generation)
     }
-    /// Choose the next ring offset and evict whatever it overwrites (and, under
-    /// `EvictOldest`, whatever exceeds the entry limit).
+    /// Choose the next ring offset and evict whatever it overwrites. Refuses
+    /// (without evicting) an append the entry bound cannot accommodate.
     fn reserve(&mut self, len: usize) -> Result<(u64, u64), HistoryError> {
         if len == 0 || len as u64 > self.capacity {
             return Err(HistoryError::PacketTooLarge);
@@ -601,9 +549,7 @@ impl DiskHistory {
                 overwritten = Some(overwritten.map_or(*sequence, |last| last.max(*sequence)));
             }
         }
-        if self.entry_limit_policy == EntryLimitPolicy::Reject
-            && self.entries.len() >= self.max_entries
-        {
+        if self.entries.len() >= self.max_entries {
             let needed = self.entries.len() - self.max_entries + 1;
             if overwritten
                 .is_none_or(|last| self.entries.range(..=last).take(needed).count() < needed)
@@ -611,13 +557,14 @@ impl DiskHistory {
                 return Err(HistoryError::EntryLimit);
             }
         }
-        while let Some(&front) = self.entries.keys().next() {
-            if overwritten.is_some_and(|last| front <= last) {
-                self.evict_front(Eviction::Overwritten);
-            } else if self.entries.len() >= self.max_entries {
-                self.evict_front(Eviction::EntryLimit);
-            } else {
-                break;
+        if let Some(last) = overwritten {
+            while self
+                .entries
+                .keys()
+                .next()
+                .is_some_and(|&front| front <= last)
+            {
+                self.evict_front();
             }
         }
         Ok((sequence, start))
@@ -662,7 +609,7 @@ impl DiskHistory {
         self.entries.insert(sequence, meta.clone());
         meta
     }
-    fn evict_front(&mut self, reason: Eviction) {
+    fn evict_front(&mut self) {
         if let Some((_, p)) = self.entries.pop_first() {
             if let Some(index) = self
                 .routes
@@ -670,10 +617,6 @@ impl DiskHistory {
                 .and_then(|by_generation| by_generation.get_mut(&p.generation))
             {
                 index.pop_front(&p);
-                match reason {
-                    Eviction::EntryLimit => index.evictions.entry_limit += 1,
-                    Eviction::Overwritten => index.evictions.overwritten += 1,
-                }
             }
             self.release(&p);
         }
