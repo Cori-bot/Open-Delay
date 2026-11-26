@@ -17,6 +17,7 @@ export function createPlugin({
   const contexts = new Map();
   const cursor = new StatusCursor();
   let lastStatus = null;
+  let statusEpoch = -1;
   let failing = false;
   let stopped = false;
   let feedAbort = null;
@@ -34,7 +35,8 @@ export function createPlugin({
   }
   function stateFor(context, entry) {
     if (failing) return ERR;
-    if (!lastStatus) return PENDING;
+    // A status from a previous engine instance is never shown as current (F2).
+    if (!lastStatus || statusEpoch !== client.epoch) return PENDING;
     if (entry.action === DUMP && !dumpSupported) return UNSUPPORTED;
     try {
       const state = buttonState(lastStatus, entry.settings);
@@ -52,7 +54,7 @@ export function createPlugin({
   function healthy() { failing = false; }
   function accept(status) {
     if (!cursor.accept(status, client.epoch)) return;
-    lastStatus = status;
+    lastStatus = status; statusEpoch = client.epoch;
     const capabilities = status.capabilities;
     if (capabilities && typeof capabilities === 'object' && !Array.isArray(capabilities)) {
       dumpSupported = capabilities.dump === true; capabilitiesEpoch = client.epoch;
@@ -94,7 +96,8 @@ export function createPlugin({
     if (!entry || entry.busy) return;
     entry.busy = true;
     try {
-      if (entry.action === DUMP && !dumpSupported && !(await checkCapabilities(true))) {
+      if (entry.action === DUMP && (!dumpSupported || capabilitiesEpoch !== client.epoch)
+          && !(await checkCapabilities(true))) {
         render(message.context, UNSUPPORTED);
         return;
       }

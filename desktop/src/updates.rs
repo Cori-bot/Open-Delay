@@ -1,5 +1,5 @@
 //! Signed updates stay native: the webview never supplies a package URL or bytes.
-use crate::{DesktopState, ServiceInfo};
+use crate::{DesktopState, NativeProblem, ServiceInfo};
 use serde::Serialize;
 use std::{
     sync::{
@@ -75,32 +75,48 @@ impl UpdaterState {
     pub fn is_installing(&self) -> bool {
         self.installing.load(Ordering::Acquire)
     }
-    fn snapshot(&self) -> Result<Snapshot, String> {
+    fn snapshot(&self) -> Result<Snapshot, NativeProblem> {
         self.inner
             .lock()
             .map(|inner| inner.snapshot.clone())
-            .map_err(|_| "Updater state unavailable".into())
+            .map_err(|_| state_unavailable())
     }
     fn change(
         &self,
         app: &tauri::AppHandle,
         edit: impl FnOnce(&mut Inner),
-    ) -> Result<Snapshot, String> {
+    ) -> Result<Snapshot, NativeProblem> {
         let snapshot = {
-            let mut inner = self.inner.lock().map_err(|_| "Updater state unavailable")?;
+            let mut inner = self.inner.lock().map_err(|_| state_unavailable())?;
             edit(&mut inner);
             inner.snapshot.clone()
         };
-        app.emit("update-status", &snapshot)
-            .map_err(|e| e.to_string())?;
+        app.emit("update-status", &snapshot).map_err(|e| {
+            NativeProblem::new(
+                "update_notification_failed",
+                format!("Cannot notify the update view: {e}"),
+            )
+        })?;
         Ok(snapshot)
     }
-    fn failure(&self, app: &tauri::AppHandle, error: impl ToString) -> Result<Snapshot, String> {
+    fn failure(
+        &self,
+        app: &tauri::AppHandle,
+        error: impl ToString,
+    ) -> Result<Snapshot, NativeProblem> {
         self.change(app, |inner| {
             inner.snapshot.phase = "error";
             inner.snapshot.error = Some(error.to_string());
         })
     }
+}
+/// Command refusals carry a stable code translated by the window (T6), like `NativeProblem`
+/// elsewhere in the shell. Failures of the update itself stay in `Snapshot::error`.
+fn state_unavailable() -> NativeProblem {
+    NativeProblem::new("updater_state_unavailable", "Updater state unavailable")
+}
+fn busy() -> NativeProblem {
+    NativeProblem::new("update_busy", "An update operation is already running")
 }
 fn secure_config(config: &tauri_plugin_updater::Config) -> bool {
     !config.pubkey.trim().is_empty()
@@ -147,16 +163,13 @@ impl Drop for Installing<'_> {
 }
 
 #[tauri::command]
-pub fn update_status(app: tauri::AppHandle) -> Result<Snapshot, String> {
+pub fn update_status(app: tauri::AppHandle) -> Result<Snapshot, NativeProblem> {
     app.state::<UpdaterState>().snapshot()
 }
 #[tauri::command]
-pub async fn check_update(app: tauri::AppHandle) -> Result<Snapshot, String> {
+pub async fn check_update(app: tauri::AppHandle) -> Result<Snapshot, NativeProblem> {
     let state = app.state::<UpdaterState>();
-    let _operation = state
-        .operation
-        .try_lock()
-        .map_err(|_| "An update operation is already running")?;
+    let _operation = state.operation.try_lock().map_err(|_| busy())?;
     let Some(settings) = state.settings.as_ref() else {
         return state.failure(&app, "Updates are not configured in this build");
     };
@@ -210,12 +223,9 @@ pub async fn check_update(app: tauri::AppHandle) -> Result<Snapshot, String> {
 }
 
 #[tauri::command]
-pub async fn install_update(app: tauri::AppHandle) -> Result<Snapshot, String> {
+pub async fn install_update(app: tauri::AppHandle) -> Result<Snapshot, NativeProblem> {
     let state = app.state::<UpdaterState>();
-    let _operation = state
-        .operation
-        .try_lock()
-        .map_err(|_| "An update operation is already running")?;
+    let _operation = state.operation.try_lock().map_err(|_| busy())?;
     if state.settings.is_none() {
         return state.failure(&app, "Updates are not configured in this build");
     }
@@ -225,7 +235,7 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<Snapshot, String> {
     let update = state
         .inner
         .lock()
-        .map_err(|_| "Updater state unavailable")?
+        .map_err(|_| state_unavailable())?
         .pending
         .clone();
     let Some(mut update) = update else {
@@ -271,13 +281,11 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<Snapshot, String> {
         let mut guard = desktop
             .running
             .lock()
-            .map_err(|_| "Desktop state unavailable")?;
+            .map_err(|_| NativeProblem::state_unavailable())?;
         if let Some(running) = guard.as_ref() {
-            let controller = running
-                .service
-                .controller
-                .lock()
-                .map_err(|_| "Controller unavailable")?;
+            let controller = running.service.controller.lock().map_err(|_| {
+                NativeProblem::new("controller_unavailable", "Controller unavailable")
+            })?;
             if active_output(&controller.snapshot()) {
                 return state.failure(&app, "A streaming output started during download. Stop every output and retry the installation");
             }
@@ -294,7 +302,7 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<Snapshot, String> {
         inner.snapshot.phase = "installing";
         inner.snapshot.downloaded = bytes.len() as u64;
     }) {
-        eprintln!("Cannot notify the update view: {error}");
+        eprintln!("{}", error.message);
     }
     if let Some(previous) = previous {
         previous.stop().await;
@@ -381,6 +389,17 @@ mod tests {
         let mut invalid = value;
         invalid["pubkey"] = "".into();
         assert!(!secure_config(&serde_json::from_value(invalid).unwrap()));
+    }
+    #[test]
+    fn update_command_refusals_are_coded_not_plain_text() {
+        for (problem, code) in [
+            (busy(), "update_busy"),
+            (state_unavailable(), "updater_state_unavailable"),
+        ] {
+            let value = serde_json::to_value(problem).unwrap();
+            assert_eq!(value["code"], code);
+            assert!(value["message"].as_str().is_some_and(|m| !m.is_empty()));
+        }
     }
     #[test]
     fn installation_flag_resets_after_a_failed_operation() {

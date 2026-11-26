@@ -115,6 +115,10 @@ const nativeTexts: Record<string, (subject: string, message: string) => Message>
   stream_active: () => ({ fr: 'Arrêtez le stream avant de redémarrer le moteur local.', en: 'Stop the stream before restarting the local engine.' }),
   update_in_progress: () => ({ fr: 'Une mise à jour est en cours d’installation. Réessayez ensuite.', en: 'An update is being installed. Try again afterwards.' }),
   desktop_state_unavailable: () => ({ fr: 'État de l’application indisponible. Redémarrez Open-Delay.', en: 'Application state unavailable. Restart Open-Delay.' }),
+  update_busy: () => ({ fr: 'Une opération de mise à jour est déjà en cours. Patientez.', en: 'An update operation is already running. Please wait.' }),
+  updater_state_unavailable: () => ({ fr: 'État des mises à jour indisponible. Redémarrez Open-Delay.', en: 'Updater state unavailable. Restart Open-Delay.' }),
+  update_notification_failed: () => ({ fr: 'Impossible d’informer la fenêtre de l’état de la mise à jour. Rouvrez la fenêtre.', en: 'Cannot notify the window of the update status. Reopen the window.' }),
+  controller_unavailable: () => ({ fr: 'État du moteur local indisponible. Redémarrez Open-Delay.', en: 'The local engine state is unavailable. Restart Open-Delay.' }),
 };
 export function nativeProblem(value: unknown): Problem | null {
   if (!isNativeCode(value)) return null;

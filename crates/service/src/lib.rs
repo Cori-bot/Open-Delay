@@ -101,6 +101,17 @@ pub enum EditError {
 }
 
 impl Service {
+    /// Public identity of this engine instance (F2): random per started `Service`, stable for
+    /// its lifetime, so clients can tell a restart on the same address and PID. Derived one-way
+    /// from the random session token, it reveals nothing about the token itself.
+    pub fn instance_id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(format!("open-delay-instance:{}", self.token).as_bytes());
+        digest[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
     /// Locks the controller, recovering from a poisoned mutex so live controls keep
     /// working. The degraded state is logged once and exposed by `snapshot()`.
     pub fn lock_controller(&self) -> MutexGuard<'_, Controller> {
@@ -287,6 +298,7 @@ impl Service {
             }
         };
         value["version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
+        value["instance_id"] = serde_json::json!(self.instance_id());
         // Clients compare these with the revision of what they loaded (F3, U-I3).
         value["routes_revision"] = serde_json::json!(routes_revision);
         value["preferences_revision"] = serde_json::json!(preferences_revision);

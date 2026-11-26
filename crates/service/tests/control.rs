@@ -854,3 +854,54 @@ async fn route_list_and_status_share_a_configuration_revision() {
     assert_eq!(saved["revision"], after);
     assert_eq!(list(app).await["revision"], after);
 }
+
+async fn instance_views(service: &Service) -> [String; 3] {
+    let host = format!("127.0.0.1:{}", service.api_port);
+    let origin = format!("http://{host}");
+    let get = |path: &str, session: bool| {
+        let mut req = Request::builder().uri(path).header("Host", &host);
+        if session {
+            req = req.header("Origin", &origin);
+        }
+        api::router(service.clone()).oneshot(req.body(Body::empty()).unwrap())
+    };
+    let health = json_body(get("/api/v1/health", false).await.unwrap()).await;
+    let session = json_body(get("/api/v1/session", true).await.unwrap()).await;
+    let status = service.snapshot().unwrap();
+    [health, session, status].map(|value| {
+        value["instance_id"]
+            .as_str()
+            .expect("instance_id is exposed")
+            .to_owned()
+    })
+}
+
+#[tokio::test]
+async fn engine_restart_on_the_same_port_exposes_a_new_instance_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::initial();
+    config.preferences.disk_bytes = 1024 * 1024;
+    let launch = |config: Config| {
+        start(
+            config,
+            dir.path().join("config.json"),
+            dir.path().into(),
+            PathBuf::from("nonexistent-ui"),
+        )
+    };
+    let first = launch(config.clone()).await.unwrap();
+    let [health, session, status] = instance_views(&first.service).await;
+    assert!(health.len() >= 16, "{health}");
+    assert_eq!(health, session, "stable within one Service");
+    assert_eq!(health, status, "status/SSE carry the same identity");
+    assert_eq!(instance_views(&first.service).await[0], health);
+    assert!(!health.contains(first.service.token.as_str()));
+    let port = first.api_addr.port();
+    first.stop().await;
+    config.preferences.api_port = port;
+    let second = launch(config).await.unwrap();
+    assert_eq!(second.api_addr.port(), port, "fixed port reused");
+    let [restarted, ..] = instance_views(&second.service).await;
+    assert_ne!(restarted, health, "a new Service is a new instance");
+    second.stop().await;
+}

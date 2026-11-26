@@ -123,6 +123,20 @@ describe('U-I1 / U-I4 localized errors', () => {
     expect(refused.fr).toMatch(/Arrêtez le stream/);
     expect(refused.en).toMatch(/Stop the stream/);
   });
+  it('T6: update command refusals are coded and translated, never shown raw', () => {
+    const cases: [string, RegExp, RegExp][] = [
+      ['update_busy', /déjà en cours/, /already running/],
+      ['updater_state_unavailable', /mises à jour indisponible/, /Updater state unavailable/],
+      ['update_notification_failed', /fenêtre/, /window/],
+      ['controller_unavailable', /moteur local/, /local engine/],
+    ];
+    for (const [code, fr, en] of cases) {
+      const problem = describeError({ code, message: 'raw english detail' });
+      expect(problem.fr).toMatch(fr);
+      expect(problem.en).toMatch(en);
+      expect(problem.fr).not.toContain('raw english detail');
+    }
+  });
   it('keeps the most serious problem of recent commands', () => {
     const transport = { fr: 'a', en: 'a', severity: 3 };
     const refusal = { fr: 'b', en: 'b', severity: 2 };

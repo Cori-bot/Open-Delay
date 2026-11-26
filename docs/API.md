@@ -4,13 +4,13 @@ Le port est attribué par l'OS, puis mémorisé. Lire `runtime.json` ou le `serv
 
 ## Authentification
 
-`GET /api/v1/session` avec `Origin` égal à l'origine locale de l'API retourne `{token}`. Un navigateur de même origine est également admis via `Sec-Fetch-Site: same-origin`. Le jeton va dans l'en-tête `X-OpenDelay-Token`, jamais une URL ou un fichier. Host est limité aux noms loopback et au port lié. Les origines étrangères et requêtes navigateur cross-site sont refusées. Les quotas publics et authentifiés sont séparés.
+`GET /api/v1/session` avec `Origin` égal à l'origine locale de l'API retourne `{token, instance_id}`. Un navigateur de même origine est également admis via `Sec-Fetch-Site: same-origin`. Le jeton va dans l'en-tête `X-OpenDelay-Token`, jamais une URL ou un fichier. Host est limité aux noms loopback et au port lié. Les origines étrangères et requêtes navigateur cross-site sont refusées. Les quotas publics et authentifiés sont séparés.
 
 ## Interfaces
 
 | Méthode | Chemin | Contrat |
 |---|---|---|
-| GET | `/api/v1/health` | Nom et version, public |
+| GET | `/api/v1/health` | Nom, version et `instance_id`, public |
 | GET | `/api/v1/status` | Instantané authentifié : séquence, préférences, routes, état et endpoints réellement liés |
 | GET | `/api/v1/events` | SSE authentifié `event: status`, instantané initial, séquences croissantes et keepalive ; fermeture à l'arrêt |
 | POST | `/api/v1/commands` | Commande identifiée, réponse `{success,reason,message,status,results}` |
@@ -26,6 +26,12 @@ Commande : `id` unique (1–128 caractères), `action`, `route_ids` facultatif ;
 Sans sélection explicite, les commandes média ciblent les routes connectées incluses dans le groupe. Chaque résultat de route est vérifiable séparément ; HTTP 200 n'implique pas `success:true`. Un retry avec le même identifiant/contenu ne rejoue pas l'action ; un identifiant réutilisé pour une autre action est refusé. Le cache des 1024 dernières commandes est borné et propre au lancement : ne pas rejouer automatiquement une commande ambiguë après redémarrage.
 
 Une route est `{id,name,platform,local_app,upstream_url,enabled,include_in_group}`. Aucun champ stream key. URL RTMP(S) de serveur sans credentials/query/fragment ; identité et chemin local uniques. Modification/suppression interdite pendant une session.
+
+### Identité d'instance
+
+`instance_id` (32 caractères hexadécimaux) identifie un moteur démarré : il change à chaque démarrage, y compris un redémarrage dans la même application, sur le même port et avec le même PID (`runtime.json` identique), et reste stable pendant toute la vie de ce moteur. Il est renvoyé par `health` (public, sans jeton), `session`, `status` et chaque événement SSE `status`. Il est dérivé à sens unique du jeton de session et ne permet pas de le retrouver.
+
+Un client mémorise l'`instance_id` de sa session. S'il voit une autre valeur, reçoit un `401`, ou si le flux SSE est fermé par le moteur, il abandonne le jeton, les capacités et l'état affiché (la séquence d'un nouveau moteur repart de zéro), ouvre une nouvelle session puis relit statut et capacités. Le plugin Stream Deck applique cette règle : il ne présente jamais un jeton refusé ou une session close à la nouvelle instance.
 
 ### Révisions de configuration
 
@@ -49,7 +55,7 @@ La source `/overlay?managed=true` reçoit styles et tests du moteur. Les URLs au
 
 ## Mises à jour natives
 
-Le service HTTP ne télécharge ni n’installe les mises à jour. Le shell Windows expose les commandes Tauri `update_status`, `check_update`, `install_update` et l’événement `update-status`. Aucun URL/paquet fourni par l’UI n’est accepté. La version candidate reste dans l’état natif après vérification du manifeste HTTPS ; le paquet est vérifié cryptographiquement avant installation. Toute route connectée bloque l’installation ; le contrôle est refait après téléchargement, avant l’arrêt propre du moteur.
+Le service HTTP ne télécharge ni n’installe les mises à jour. Le shell Windows expose les commandes Tauri `update_status`, `check_update`, `install_update` et l’événement `update-status`. Aucun URL/paquet fourni par l’UI n’est accepté. La version candidate reste dans l’état natif après vérification du manifeste HTTPS ; le paquet est vérifié cryptographiquement avant installation. Toute route connectée bloque l’installation ; le contrôle est refait après téléchargement, avant l’arrêt propre du moteur. Les échecs de la mise à jour elle-même restent dans le champ `error` de l'état ; les refus des commandes `update_status`, `check_update` et `install_update` sont des objets `{code, message}` (voir tableau ci-dessous). Si l'installation échoue, le moteur redémarre sur les mêmes ports avec un nouvel `instance_id`.
 
 `desktop_status` et `desktop-status` rendent visibles les erreurs de raccourcis/démarrage Windows. Leur charge utile est `{errors, problems}` : `problems` liste des diagnostics `{code, message, subject?}` dont le `code` est stable et traduit par l'interface ; `errors` garde le texte anglais pour les fenêtres antérieures. `apply_desktop_preferences` renvoie la même forme. Les commandes natives `service_info`, `desktop_status`, `retry_service` et `apply_desktop_preferences` rejettent avec un objet `{code, message}`.
 
@@ -62,4 +68,10 @@ Le service HTTP ne télécharge ni n’installe les mises à jour. Le shell Wind
 | `engine_unavailable` | Moteur local arrêté ou impossible à démarrer |
 | `stream_active` | Redémarrage du moteur refusé pendant un stream |
 | `update_in_progress` | Installation de mise à jour en cours |
-| `desktop_state_unavailable` | État natif inaccessible ; redémarrer l'application | Les résultats des raccourcis et du tray sont transmis par `command-result`, y compris les refus.
+| `desktop_state_unavailable` | État natif inaccessible ; redémarrer l'application |
+| `update_busy` | Une vérification ou installation de mise à jour est déjà en cours |
+| `updater_state_unavailable` | État du module de mise à jour inaccessible |
+| `update_notification_failed` | L'événement `update-status` n'a pas pu être émis vers la fenêtre |
+| `controller_unavailable` | État du moteur inaccessible pendant l'installation |
+
+Les résultats des raccourcis et du tray sont transmis par `command-result`, y compris les refus.

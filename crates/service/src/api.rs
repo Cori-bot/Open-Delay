@@ -192,8 +192,10 @@ pub fn router(service: Service) -> Router {
     Router::new()
         .route(
             "/api/v1/health",
-            get(|| async {
-                Json(json!({"name":"Open-Delay","version":env!("CARGO_PKG_VERSION")}))
+            get(|State(service): State<Service>| async move {
+                Json(
+                    json!({"name":"Open-Delay","version":env!("CARGO_PKG_VERSION"),"instance_id":service.instance_id()}),
+                )
             }),
         )
         .route("/api/v1/session", get(session))
@@ -221,7 +223,7 @@ pub fn router(service: Service) -> Router {
 }
 
 async fn session(State(service): State<Service>) -> Json<Value> {
-    Json(json!({"token": service.token.as_str()}))
+    Json(json!({"token": service.token.as_str(), "instance_id": service.instance_id()}))
 }
 async fn status(State(service): State<Service>) -> Response {
     match service.snapshot() {

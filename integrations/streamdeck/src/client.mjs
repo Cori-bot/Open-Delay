@@ -121,6 +121,21 @@ export class OpenDelayClient {
     this.sessionPromise = null;
     this.epoch = 0;
     this.pid = null;
+    this.instanceId = null;
+  }
+  // F2: forget everything tied to the current engine instance. The next request opens a new
+  // session, and the epoch bump resets the status cursor and the capability cache.
+  invalidate() {
+    this.epoch += 1; this.token = null; this.sessionPromise = null; this.instanceId = null;
+  }
+  // A restart on the same address and PID is only visible through `instance_id` (F2).
+  checkInstance(value, base, epoch) {
+    const instance = value?.instance_id ?? value?.status?.instance_id;
+    if (this.epoch !== epoch || this.base !== base) throw new EngineChangedError();
+    if (typeof instance === 'string' && this.instanceId && instance !== this.instanceId) {
+      this.invalidate();
+      throw new EngineChangedError();
+    }
   }
   async discover() {
     const text = await this.readFileImpl(this.discoveryPath, 'utf8');
@@ -129,7 +144,7 @@ export class OpenDelayClient {
     if (runtime?.name !== 'Open-Delay' || !Number.isInteger(runtime.pid) || runtime.pid < 1) throw new Error('Invalid discovery file');
     const base = localBase(runtime.api_base);
     if (base !== this.base || runtime.pid !== this.pid) {
-      this.epoch += 1; this.base = base; this.pid = runtime.pid; this.token = null; this.sessionPromise = null;
+      this.invalidate(); this.base = base; this.pid = runtime.pid;
     }
     return base;
   }
@@ -144,6 +159,7 @@ export class OpenDelayClient {
       if (typeof data?.token !== 'string' || data.token.length < 8 || data.token.length > 256) throw new Error('Invalid local session');
       if (this.base !== base || this.epoch !== epoch) throw new EngineChangedError();
       this.token = data.token;
+      this.instanceId = typeof data.instance_id === 'string' ? data.instance_id : null;
       return data.token;
     })().finally(() => { if (this.sessionPromise?.promise === promise) this.sessionPromise = null; });
     this.sessionPromise = { base, epoch, promise };
@@ -159,10 +175,11 @@ export class OpenDelayClient {
       headers: { Origin: base, 'X-OpenDelay-Token': token, 'Content-Type': 'application/json' },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
-    if (response.status === 401 && this.epoch === epoch && this.base === base) this.token = null;
+    // A refused token belongs to a previous instance: never present it again.
+    if (response.status === 401 && this.epoch === epoch && this.base === base) this.invalidate();
     if (!response.ok) throw new Error(`Local engine refused request (${response.status})`);
     const value = await response.json();
-    if (this.epoch !== epoch || this.base !== base) throw new EngineChangedError();
+    this.checkInstance(value, base, epoch);
     return value;
   }
   async capabilities() {
@@ -192,7 +209,7 @@ export class OpenDelayClient {
         method: 'GET', redirect: 'error', signal: controller.signal,
         headers: { Origin: base, 'X-OpenDelay-Token': token, Accept: 'text/event-stream' },
       });
-      if (response.status === 401 && this.epoch === epoch && this.base === base) this.token = null;
+      if (response.status === 401 && this.epoch === epoch && this.base === base) this.invalidate();
       if (!response.ok) throw new Error(`Local engine refused event stream (${response.status})`);
       if (!String(response.headers?.get?.('content-type') ?? '').includes('text/event-stream') || !response.body) {
         throw new Error('Event stream unavailable');
@@ -212,7 +229,7 @@ export class OpenDelayClient {
               let value;
               try { value = JSON.parse(data.join('\n')); } catch { throw new Error('Invalid event payload'); }
               if (!validStatus(value)) throw new Error('Invalid local status');
-              if (this.epoch !== epoch || this.base !== base) throw new EngineChangedError();
+              this.checkInstance(value, base, epoch);
               yield value;
             }
             event = ''; data = [];
@@ -225,6 +242,9 @@ export class OpenDelayClient {
           }
         }
       }
+      // The engine closes the stream when it stops: the next contact may be a restarted
+      // instance on the same address, so do not offer it this session's token.
+      if (this.epoch === epoch && this.base === base) this.invalidate();
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
