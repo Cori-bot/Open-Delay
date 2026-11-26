@@ -37,7 +37,17 @@ const MAX_CONTEXT_BYTES: usize = 1024 * 1024;
 /// Retained versions of one context (R17); older ones are pruned with the
 /// history they belong to.
 const MAX_CONTEXT_VERSIONS: usize = 32;
+/// SEC9: context bytes retained per session, all tracks and versions.
+const MAX_RETAINED_CONTEXT_BYTES: usize = 8 * 1024 * 1024;
+/// SEC9: distinct trackIds per message type and session (OBS: up to 5
+/// video renditions for Twitch Enhanced Broadcasting, up to 6 audio mixes).
+const MAX_TRACKS_PER_TYPE: usize = 16;
+const TOO_MANY_TRACKS: &str =
+    "Too many media tracks: at most 16 audio and 16 video tracks per route";
+const CONTEXT_BUDGET_EXCEEDED: &str =
+    "Codec context budget exceeded: at most 8 MiB of codec configuration and metadata per route";
 const MAX_PACKET_BYTES: usize = 8 * 1024 * 1024;
+const PACKET_BUDGET_EXCEEDED: &str = "Media packet exceeds the bounded packet budget";
 const ACK_WINDOW: u32 = 5_000_000;
 /// R21: concurrent publisher connections per peer class (handshake included).
 const LOOPBACK_PUBLISHERS: usize = 32;
@@ -455,6 +465,10 @@ struct SessionMedia {
     /// sequence it was ingested at, oldest first. A re-anchor replays the
     /// one valid at the resumption keyframe, never a later one.
     contexts: HashMap<ContextKey, VecDeque<(u64, Message)>>,
+    /// SEC9: payload bytes held by `contexts` (each entry counted).
+    context_bytes: usize,
+    /// SEC9: every (type, trackId) seen this session.
+    tracks: std::collections::HashSet<TrackKey>,
     /// Video track whose keyframes anchor seeks: the lowest trackId with a
     /// decoder configuration, i.e. the default track 0 whenever present.
     reference_video: Option<u8>,
@@ -490,9 +504,75 @@ impl SessionMedia {
     fn prune_contexts(&mut self, oldest: u64) {
         for list in self.contexts.values_mut() {
             while list.len() > 1 && list[1].0 <= oldest {
-                list.pop_front();
+                if let Some((_, gone)) = list.pop_front() {
+                    self.context_bytes -= gone.payload.len();
+                }
             }
         }
+    }
+    /// Bytes `retain_context` would add for this message (versions evicted
+    /// at `MAX_CONTEXT_VERSIONS` are not deducted: an upper bound).
+    fn context_growth(&self, message: &Message, header: &MediaHeader) -> usize {
+        header
+            .tracks
+            .iter()
+            .filter(|track| {
+                self.contexts
+                    .get(&(message.type_id, track.id, header.slot))
+                    .and_then(VecDeque::back)
+                    .is_none_or(|(_, last)| last.payload != message.payload)
+            })
+            .map(|_| message.payload.len())
+            .sum()
+    }
+    /// R17: keeps a new context version beside the previous ones with its
+    /// history position. SEC10: the payload is copied into its own buffer,
+    /// so a retained context never keeps alive the larger buffer it was
+    /// sliced from (an Aggregate, or a grown chunk assembly buffer).
+    fn retain_context(&mut self, sequence: u64, message: &Message, header: &MediaHeader) {
+        let mut owned: Option<Message> = None;
+        for track in &header.tracks {
+            let list = self
+                .contexts
+                .entry((message.type_id, track.id, header.slot))
+                .or_default();
+            if list
+                .back()
+                .is_some_and(|(_, last)| last.payload == message.payload)
+            {
+                continue;
+            }
+            let retained = owned
+                .get_or_insert_with(|| Message {
+                    payload: Bytes::copy_from_slice(&message.payload),
+                    ..message.clone()
+                })
+                .clone();
+            self.context_bytes += retained.payload.len();
+            list.push_back((sequence, retained));
+            // Bounded even if a publisher changes its configuration
+            // faster than the history window expires.
+            if list.len() > MAX_CONTEXT_VERSIONS {
+                if let Some((_, gone)) = list.pop_front() {
+                    self.context_bytes -= gone.payload.len();
+                }
+            }
+        }
+    }
+    /// SEC9: registers the tracks of a message; a new track beyond
+    /// `MAX_TRACKS_PER_TYPE` for its message type is refused.
+    fn admit_tracks(&mut self, type_id: u8, tracks: &[TrackInfo]) -> EngineResult<()> {
+        for track in tracks {
+            let key = (type_id, track.id);
+            if self.tracks.contains(&key) {
+                continue;
+            }
+            if self.tracks.iter().filter(|(t, _)| *t == type_id).count() >= MAX_TRACKS_PER_TYPE {
+                return Err(Fault(TOO_MANY_TRACKS));
+            }
+            self.tracks.insert(key);
+        }
+        Ok(())
     }
     /// A decoder configuration of `track` precedes history `sequence`.
     fn configured_before(&self, track: TrackKey, sequence: u64) -> bool {
@@ -991,7 +1071,7 @@ fn append_media(
     received: u64,
 ) -> EngineResult<()> {
     if message.payload.len() > MAX_PACKET_BYTES {
-        return Err(Fault("Media packet exceeds the bounded packet budget"));
+        return Err(Fault(PACKET_BUDGET_EXCEEDED));
     }
     if message.payload.is_empty() {
         return Err(Fault("Empty media message"));
@@ -1008,6 +1088,7 @@ fn append_media(
     };
     let keyframe = {
         let mut shared = media.lock().map_err(|_| Fault("Media state unavailable"))?;
+        shared.admit_tracks(message.type_id, &header.tracks)?;
         shared.multitrack |= header.multitrack;
         if header.multitrack {
             shared.probe.observe_multitrack();
@@ -1016,6 +1097,15 @@ fn append_media(
             MediaClass::Config | MediaClass::Context => {
                 if message.payload.len() > MAX_CONTEXT_BYTES {
                     return Err(Fault("Codec or metadata context exceeds 1 MiB"));
+                }
+                // Checked before the history append: a refused context
+                // leaves no trace.
+                if shared
+                    .context_bytes
+                    .saturating_add(shared.context_growth(message, &header))
+                    > MAX_RETAINED_CONTEXT_BYTES
+                {
+                    return Err(Fault(CONTEXT_BUDGET_EXCEEDED));
                 }
                 if message.type_id == rtmp::VIDEO && header.slot == Slot::Decoder {
                     if let Some(lowest) = header.tracks.iter().map(|track| track.id).min() {
@@ -1073,24 +1163,10 @@ fn append_media(
         // R17: a new configuration is kept beside the previous one with its
         // history position; it takes effect in source order (the encoder
         // sends it right before the keyframe that uses it).
-        let mut shared = media.lock().map_err(|_| Fault("Media state unavailable"))?;
-        for track in &header.tracks {
-            let list = shared
-                .contexts
-                .entry((message.type_id, track.id, header.slot))
-                .or_default();
-            if list
-                .back()
-                .is_none_or(|(_, last)| last.payload != message.payload)
-            {
-                list.push_back((sequence, message.clone()));
-                // Bounded even if a publisher changes its configuration
-                // faster than the history window expires.
-                if list.len() > MAX_CONTEXT_VERSIONS {
-                    list.pop_front();
-                }
-            }
-        }
+        media
+            .lock()
+            .map_err(|_| Fault("Media state unavailable"))?
+            .retain_context(sequence, message, &header);
     }
     Ok(())
 }
@@ -1139,9 +1215,13 @@ fn needs_decoder_config(type_id: u8, fourcc: Option<[u8; 4]>) -> bool {
 }
 
 /// Media messages of an ingested message: the FLV-tagged sub-messages of
-/// an Aggregate (type 22), otherwise the message itself.
+/// an Aggregate (type 22), otherwise the message itself. SEC10: the packet
+/// budget bounds the Aggregate itself, before it is split.
 fn media_messages(message: Message) -> EngineResult<Vec<Message>> {
     if message.type_id == rtmp::AGGREGATE {
+        if message.payload.len() > MAX_PACKET_BYTES {
+            return Err(Fault(PACKET_BUDGET_EXCEEDED));
+        }
         rtmp::split_aggregate(&message).map_err(|_| Fault("Malformed RTMP aggregate message"))
     } else {
         Ok(vec![message])
@@ -3568,6 +3648,152 @@ mod tests {
             media.lock().unwrap().contexts[&(rtmp::VIDEO, 0, Slot::Decoder)].len(),
             1
         );
+    }
+    /// One FLV tag of an Aggregate payload.
+    fn flv_tag(type_id: u8, timestamp: u32, body: &[u8]) -> Vec<u8> {
+        let size = body.len() as u32;
+        let mut tag = vec![type_id];
+        tag.extend_from_slice(&size.to_be_bytes()[1..]);
+        tag.extend_from_slice(&timestamp.to_be_bytes()[1..]);
+        tag.extend_from_slice(&[0, 0, 0, 0]);
+        tag.extend_from_slice(body);
+        tag.extend_from_slice(&(11 + size).to_be_bytes());
+        tag
+    }
+    /// SEC10: a context split out of a 4 MiB Aggregate keeps only its own
+    /// bytes alive, never the whole Aggregate buffer.
+    #[test]
+    fn context_from_an_aggregate_owns_only_its_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = fault_service(directory.path());
+        let media = Arc::new(Mutex::new(SessionMedia::default()));
+        let mut clock = SourceClock::default();
+        let mut payload = flv_tag(rtmp::VIDEO, 0, &[0x17, 0, 0, 0, 0, 1, 0x64]);
+        let mut frame = vec![0x17, 1, 0, 0, 0];
+        frame.resize(4 * 1024 * 1024, 0);
+        payload.extend(flv_tag(rtmp::VIDEO, 0, &frame));
+        let aggregate = Message {
+            type_id: rtmp::AGGREGATE,
+            ..media_message(rtmp::VIDEO, &payload)
+        };
+        let source = aggregate.payload.as_ptr_range();
+        let parts = media_messages(aggregate).unwrap();
+        append_media(&service, "custom", 1, &media, &mut clock, &parts[0], 0).unwrap();
+        drop(parts);
+        let shared = media.lock().unwrap();
+        let retained = &shared.contexts[&(rtmp::VIDEO, 0, Slot::Decoder)][0]
+            .1
+            .payload;
+        assert_eq!(retained.len(), 7);
+        assert!(
+            !source.contains(&retained.as_ptr()),
+            "the retained context still points into the Aggregate buffer"
+        );
+        assert_eq!(shared.context_bytes, 7);
+    }
+    /// SEC10: the packet budget bounds an Aggregate before it is split.
+    #[test]
+    fn aggregate_over_the_packet_budget_is_refused_before_splitting() {
+        let mut frame = vec![0x27, 1, 0, 0, 0];
+        frame.resize(MAX_PACKET_BYTES, 0);
+        let aggregate = Message {
+            type_id: rtmp::AGGREGATE,
+            ..media_message(rtmp::VIDEO, &flv_tag(rtmp::VIDEO, 0, &frame))
+        };
+        let error = media_messages(aggregate).unwrap_err();
+        assert!(error.message.contains("packet budget"), "{error}");
+    }
+    /// SEC9: a publisher cannot open an unbounded number of tracks.
+    #[test]
+    fn too_many_tracks_of_one_type_is_a_fault() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = fault_service(directory.path());
+        let media = Arc::new(Mutex::new(SessionMedia::default()));
+        let mut clock = SourceClock::default();
+        let config = |track: u8| {
+            media_message(
+                rtmp::VIDEO,
+                &[0x96, 0x00, b'h', b'v', b'c', b'1', track, 0xc1, track],
+            )
+        };
+        for track in 0..MAX_TRACKS_PER_TYPE as u8 {
+            append_media(&service, "custom", 1, &media, &mut clock, &config(track), 0)
+                .expect("OBS multitrack stays within the track budget");
+        }
+        // Audio has its own budget.
+        append_media(
+            &service,
+            "custom",
+            1,
+            &media,
+            &mut clock,
+            &media_message(rtmp::AUDIO, &[0xaf, 0, 0x12, 0x10]),
+            0,
+        )
+        .unwrap();
+        let error = append_media(
+            &service,
+            "custom",
+            1,
+            &media,
+            &mut clock,
+            &config(MAX_TRACKS_PER_TYPE as u8),
+            0,
+        )
+        .unwrap_err();
+        assert!(error.message.contains("Too many media tracks"), "{error}");
+    }
+    /// SEC9: retained context bytes are bounded per session.
+    #[test]
+    fn retained_context_byte_budget_is_a_fault() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = fault_service(directory.path());
+        let media = Arc::new(Mutex::new(SessionMedia::default()));
+        let mut clock = SourceClock::default();
+        let config = |version: u8| {
+            let mut payload = vec![0x17, 0, 0, 0, 0, 1, version];
+            payload.resize(MAX_CONTEXT_BYTES, version);
+            media_message(rtmp::VIDEO, &payload)
+        };
+        let fits = MAX_RETAINED_CONTEXT_BYTES / MAX_CONTEXT_BYTES;
+        for version in 0..fits as u8 {
+            append_media(
+                &service,
+                "custom",
+                1,
+                &media,
+                &mut clock,
+                &config(version),
+                0,
+            )
+            .expect("within the retained context budget");
+        }
+        // An identical resend is not retained again.
+        append_media(
+            &service,
+            "custom",
+            1,
+            &media,
+            &mut clock,
+            &config(fits as u8 - 1),
+            0,
+        )
+        .expect("an identical resend costs nothing");
+        let error =
+            append_media(&service, "custom", 1, &media, &mut clock, &config(0xee), 0).unwrap_err();
+        assert!(
+            error.message.contains("Codec context budget exceeded"),
+            "{error}"
+        );
+        assert_eq!(
+            media.lock().unwrap().context_bytes,
+            fits * MAX_CONTEXT_BYTES,
+            "a refused context leaves no trace"
+        );
+        // Pruned versions release their budget.
+        let mut shared = media.lock().unwrap();
+        shared.prune_contexts(u64::MAX);
+        assert_eq!(shared.context_bytes, MAX_CONTEXT_BYTES);
     }
     #[test]
     fn newer_live_action_replaces_queued_seek_without_implicit_toggle() {

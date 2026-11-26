@@ -2649,3 +2649,116 @@ async fn c3_live_keyframe_interval_warning_follows_the_encoder_gop() {
     assert!(route_status(&harness.service).warnings.is_empty());
     harness.shutdown().await;
 }
+
+/// Waits until `id` is disconnected with an error, which is returned.
+async fn route_fault(service: &Service, id: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = status_of(service, id);
+        if let Some(error) = status.error.filter(|_| !status.is_connected) {
+            return error;
+        }
+        assert!(Instant::now() < deadline, "route {id} was not stopped");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// SEC9: a publisher opening 40 E-RTMP video tracks stops its own route with
+/// an explicit error; another route keeps streaming untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sec9_too_many_tracks_stop_only_their_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = DiskHistory::new(dir.path().join("sec9.ring"), 64 * 1024 * 1024, 0).unwrap();
+    let (service, ingest, server, platform, latest) = history_harness(
+        dir.path(),
+        &["custom", "kick"],
+        engine::History::new(disk).unwrap(),
+    )
+    .await;
+    let mut kick = publish_app(ingest, "kick").await;
+    send(&mut kick, video_config()).await;
+    let mut obs = Obs {
+        writer: kick,
+        session: 2,
+        source: 0,
+        latest,
+    };
+    obs.feed_for(Duration::from_millis(500)).await;
+    let mut hostile = publish_app(ingest, "custom").await;
+    for track in 0..40u8 {
+        let config = media(
+            rtmp::VIDEO,
+            0,
+            vec![0x96, 0x00, b'h', b'v', b'c', b'1', track, 0xc1, track],
+        );
+        if timeout(Duration::from_secs(5), hostile.write_message(&config))
+            .await
+            .map_or(true, |written| written.is_err())
+        {
+            break;
+        }
+    }
+    let error = route_fault(&service, "custom").await;
+    assert!(error.contains("Too many media tracks"), "{error}");
+    let before = platform.session(2).len();
+    obs.feed_for(Duration::from_millis(800)).await;
+    let kick = status_of(&service, "kick");
+    assert!(kick.is_connected && kick.error.is_none(), "{kick:?}");
+    assert!(
+        platform.session(2).len() >= before + 5,
+        "route kick stopped delivering"
+    );
+    service.shutdown.cancel();
+    drop((obs, hostile));
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+    platform.task.abort();
+}
+
+/// SEC9/SEC10: giant distinct configurations, including ones carried in
+/// Aggregates, stop the route once the retained context budget is spent.
+#[tokio::test]
+async fn sec9_giant_configurations_exhaust_the_context_budget_explicitly() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = service(dir.path(), upstream.local_addr().unwrap());
+    let (ingest, server) = start_ingest(&service).await;
+    let platform = tokio::spawn(async move {
+        let (mut reader, _writer) = accept_publish(&upstream, None).await;
+        while reader.read_message().await.is_ok() {}
+    });
+    let mut writer = publish(ingest).await;
+    for version in 0..12u8 {
+        let mut payload = vec![0x17, 0, 0, 0, 0, 1, version];
+        payload.resize(1024 * 1024 - 64, version);
+        let config = media(rtmp::VIDEO, 0, payload);
+        let message = if version % 2 == 0 {
+            config
+        } else {
+            Message {
+                csid: 5,
+                timestamp: 0,
+                type_id: rtmp::AGGREGATE,
+                stream_id: 1,
+                payload: flv_tag(&config, 0).into(),
+            }
+        };
+        if timeout(Duration::from_secs(5), writer.write_message(&message))
+            .await
+            .map_or(true, |written| written.is_err())
+        {
+            break;
+        }
+    }
+    let error = route_fault(&service, "custom").await;
+    assert!(error.contains("Codec context budget exceeded"), "{error}");
+    service.shutdown.cancel();
+    drop(writer);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+    platform.abort();
+}
