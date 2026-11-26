@@ -66,7 +66,7 @@ jobs:
           if ($config.plugins.updater.endpoints.Count -ne 1 -or $config.plugins.updater.endpoints[0] -ne $expected) { throw 'Updater endpoint must match this release repository' }
       - run: npm --prefix ui ci
       - run: npm --prefix integrations/streamdeck ci
-      - run: python -m unittest discover -s scripts -p "test_release_metadata.py"
+      - run: python -m unittest discover -s scripts -p "test_*.py"
       - run: npm --prefix ui run lint
       - run: npm --prefix ui test
       - run: npm --prefix ui run build
@@ -88,14 +88,83 @@ jobs:
       - run: npm --prefix integrations/streamdeck run pack
       - name: Install pinned Tauri CLI
         run: cargo install tauri-cli --version 2.12.3 --locked
+      # C-9: Authenticode is optional. With the PFX secrets, the certificate is
+      # imported into the runner's user store and Tauri's native signing
+      # (bundle.windows.certificateThumbprint: signtool /fd sha256 /tr RFC 3161)
+      # is enabled through a --config override, so tauri.conf.json stays
+      # unsigned for local builds. Tauri Authenticode-signs the app, the
+      # uninstaller and the installer BEFORE it writes the updater .sig: the
+      # minisign signature therefore covers the final, Authenticode-signed file.
+      - name: Prepare optional Authenticode signing
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE)) {
+            '::warning title=Authenticode skipped::WINDOWS_CERTIFICATE secret is not set; the installer is NOT Authenticode-signed (Windows SmartScreen shows an unknown publisher).'
+            "### Authenticode: skipped`n`nNo ``WINDOWS_CERTIFICATE`` secret: the app and installer are **not** Authenticode-signed. The updater (minisign) signature is still applied and cryptographically verified. See docs/RELEASING.md." >> $env:GITHUB_STEP_SUMMARY
+            'AUTHENTICODE=false' >> $env:GITHUB_ENV
+            exit 0
+          }
+          if ([string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE_PASSWORD)) { throw 'WINDOWS_CERTIFICATE is set but WINDOWS_CERTIFICATE_PASSWORD is missing' }
+          $pfx = Join-Path $env:RUNNER_TEMP 'authenticode.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+            $imported = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          } finally {
+            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+          }
+          $signing = @($imported | Where-Object { $_.HasPrivateKey -and ($_.EnhancedKeyUsageList.ObjectId -contains '1.3.6.1.5.5.7.3.3') })
+          if ($signing.Count -ne 1) { throw 'The PFX must contain exactly one code-signing certificate with its private key' }
+          if ($signing[0].NotAfter -lt (Get-Date)) { throw 'The Authenticode certificate has expired' }
+          $timestamp = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_TIMESTAMP_URL)) { 'http://timestamp.digicert.com' } else { $env:WINDOWS_TIMESTAMP_URL }
+          $override = @{ bundle = @{ windows = @{ certificateThumbprint = $signing[0].Thumbprint; digestAlgorithm = 'sha256'; timestampUrl = $timestamp; tsp = $true } } }
+          $overridePath = Join-Path $env:RUNNER_TEMP 'tauri.authenticode.conf.json'
+          $override | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $overridePath -Encoding utf8
+          'AUTHENTICODE=true' >> $env:GITHUB_ENV
+          "AUTHENTICODE_THUMBPRINT=$($signing[0].Thumbprint)" >> $env:GITHUB_ENV
+          "AUTHENTICODE_CONFIG=$overridePath" >> $env:GITHUB_ENV
+          "### Authenticode: enabled`n`nSubject ``$($signing[0].Subject)``, expires $($signing[0].NotAfter.ToString('yyyy-MM-dd')), SHA-256 digest, RFC 3161 timestamp ``$timestamp``." >> $env:GITHUB_STEP_SUMMARY
       - name: Build signed Windows installer
         working-directory: desktop
+        shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: cargo tauri build --bundles nsis -- --locked
+        run: |
+          $override = if ($env:AUTHENTICODE -eq 'true') { @('--config', $env:AUTHENTICODE_CONFIG) } else { @() }
+          cargo tauri build --bundles nsis @override -- --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Tauri build failed' }
+      - name: Verify Authenticode signatures and RFC 3161 timestamps
+        if: env.AUTHENTICODE == 'true'
+        shell: pwsh
+        run: |
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw 'signtool.exe not found in the Windows SDK' }
+          $files = @('target/release/open-delay-desktop.exe', "target/release/bundle/nsis/Open-Delay_$($env:VERSION)_x64-setup.exe")
+          foreach ($file in $files) {
+            & $signtool.FullName verify /pa /tw /v $file
+            if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed: $file" }
+            $signature = Get-AuthenticodeSignature -FilePath $file
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $env:AUTHENTICODE_THUMBPRINT -or -not $signature.TimeStamperCertificate) { throw "Unexpected Authenticode signer or missing timestamp: $file" }
+          }
       - name: Package current release and signed updater manifest
-        run: python scripts/package_release.py --repository $env:GITHUB_REPOSITORY --tag $env:RELEASE_TAG
+        shell: pwsh
+        run: |
+          $authenticode = if ($env:AUTHENTICODE -eq 'true') { @('--authenticode-signed') } else { @() }
+          python scripts/package_release.py --repository $env:GITHUB_REPOSITORY --tag $env:RELEASE_TAG @authenticode
+          if ($LASTEXITCODE -ne 0) { throw 'Release packaging failed' }
+      # F5: cryptographic check of the exact files that will be published,
+      # against the public key committed in tauri.conf.json. A failure stops
+      # the job before any artifact upload or GitHub release.
+      - name: Verify updater signature and latest.json cryptographically
+        shell: pwsh
+        run: |
+          python scripts/verify_updater_signature.py --config desktop/tauri.conf.json --installer "dist/Open-Delay_$($env:VERSION)_x64-setup.exe" --latest dist/latest.json --version $env:VERSION --repository $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw 'Updater signature verification failed; nothing is published' }
       - name: Retain release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -127,3 +196,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Cannot upload all release assets; release remains a draft' }
           gh release edit $env:RELEASE_TAG --draft=false --latest
           if ($LASTEXITCODE -ne 0) { throw 'Cannot publish complete release' }
+      - name: Remove imported Authenticode certificate
+        if: always() && env.AUTHENTICODE == 'true'
+        shell: pwsh
+        run: |
+          try { Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($env:AUTHENTICODE_THUMBPRINT)" -DeleteKey -ErrorAction Stop }
+          catch { "::warning::Imported certificate not removed: $($_.Exception.Message)" }
