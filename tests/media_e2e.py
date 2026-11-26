@@ -22,9 +22,13 @@ parser.add_argument('--bframes', type=int, default=0,
     help='B-frames between references in the fixture (x264 -bf); 2 mirrors OBS/x264 main/high')
 parser.add_argument('--codec', choices=['h264', 'hevc', 'av1'], default='h264',
     help='Fixture video codec; hevc/av1 are published as Enhanced RTMP (hvc1/av01)')
+parser.add_argument('--audio', choices=['aac', 'opus'], default='aac',
+    help='Fixture audio codec; opus is published as Enhanced RTMP audio (ExHeader Opus)')
+parser.add_argument('--tracks', type=int, choices=[1, 2], default=1,
+    help='Video and audio tracks; 2 publishes E-RTMP multitrack (track 1: other rendition/bitrate)')
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
-run = root / '.local/media-tests' / (args.mode + ('' if args.codec == 'h264' else '-' + args.codec) + (f'-bf{args.bframes}' if args.bframes else '') + '-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
+run = root / '.local/media-tests' / (args.mode + ('' if args.codec == 'h264' else '-' + args.codec) + (f'-bf{args.bframes}' if args.bframes else '') + ('' if args.audio == 'aac' else '-' + args.audio) + (f'-tracks{args.tracks}' if args.tracks > 1 else '') + '-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
 run.mkdir(parents=True)
 ffmpeg = str(args.ffmpeg.resolve())
 ffprobe = str(args.ffmpeg.resolve().with_name('ffprobe.exe' if os.name == 'nt' else 'ffprobe'))
@@ -67,21 +71,25 @@ def analyze(reference, capture):
     unmatched = 0
     regressions = 0
     non_increasing = 0
+    # Per output track (stream index): multitrack renditions share DTS/PTS.
     last = {}
     video_pts = collections.Counter()
     reordered = 0
     ambiguous = 0
+    per_stream = collections.Counter()
     for packet in packets(capture):
-        stream, dts = capture_types[packet['stream_index']], float(packet['dts_time'])
-        if stream in last and dts < last[stream]:
+        index = packet['stream_index']
+        per_stream[index] += 1
+        stream, dts = capture_types[index], float(packet['dts_time'])
+        if index in last and dts < last[index]:
             regressions += 1
         # FLV/RTMP muxers (FFmpeg, platforms) require strictly increasing DTS per track.
-        if stream in last and dts <= last[stream]:
+        if index in last and dts <= last[index]:
             non_increasing += 1
-        last[stream] = dts
+        last[index] = dts
         if stream == 'video' and packet.get('pts_time') is not None:
             pts = round(float(packet['pts_time']), 3)
-            video_pts[pts] += 1
+            video_pts[(index, pts)] += 1
             reordered += pts != round(dts, 3)
         matches = source.get((stream, packet['data_hash']), [])
         if not matches:
@@ -110,20 +118,30 @@ def analyze(reference, capture):
             offsets.append(abs((a['output'] - a['source']) - (v['output'] - v['source'])))
     decoded = subprocess.run([ffmpeg, '-v', 'error', '-i', str(capture), '-f', 'null', '-'], capture_output=True, creationflags=flags)
     (run / 'decode.log').write_bytes(decoded.stderr)
-    duplicate_pts = sorted(pts for pts, count in video_pts.items() if count > 1)
+    duplicate_pts = sorted(key for key, count in video_pts.items() if count > 1)
     result = {'unmatched_payloads': unmatched, 'dts_regressions': regressions,
         'dts_non_increasing': non_increasing, 'duplicate_video_pts': duplicate_pts[:20],
         'reordered_video_packets': reordered,
         'ambiguous_payloads': ambiguous, 'unique_video': len(video), 'unique_audio': len(audio),
         'video_jumps': jumps, 'max_av_mapping_offset_s': max(offsets, default=None),
         'audio_jumps':audio_jumps,'max_av_cut_offset_s':max(cut_offsets,default=None),
-        'decode_exit': decoded.returncode, 'decode_error_bytes': len(decoded.stderr)}
+        'decode_exit': decoded.returncode, 'decode_error_bytes': len(decoded.stderr),
+        'packets_per_stream': {str(k): v for k, v in sorted(per_stream.items())}}
     (run / 'analysis.json').write_text(json.dumps(result, indent=2))
     (run / 'mappings.json').write_text(json.dumps(mappings))
-    codecs=subprocess.run([ffprobe,'-v','error','-select_streams','v','-show_entries','stream=codec_name','-of','json',str(capture)],capture_output=True,check=True,creationflags=flags)
-    result['capture_video_codec']=[item['codec_name'] for item in json.loads(codecs.stdout)['streams']]
+    for kind in ('v', 'a'):
+        codecs=subprocess.run([ffprobe,'-v','error','-select_streams',kind,'-show_entries','stream=codec_name','-of','json',str(capture)],capture_output=True,check=True,creationflags=flags)
+        result['capture_'+('video' if kind=='v' else 'audio')+'_codec']=[item['codec_name'] for item in json.loads(codecs.stdout)['streams']]
     (run / 'analysis.json').write_text(json.dumps(result, indent=2))
-    assert result['capture_video_codec']==[args.codec], result
+    assert result['capture_video_codec']==[args.codec]*args.tracks, result
+    assert result['capture_audio_codec']==[args.audio]*args.tracks, result
+    # Multitrack: FFmpeg 9.1's FLV demuxer (the sink) stops delivering an
+    # E-RTMP video track > 0 once its SequenceStart is repeated midstream,
+    # which every re-anchor does (reproduced by remuxing a plain FLV with a
+    # repeated track-1 SequenceStart, without Open-Delay). Track 1 is
+    # therefore checked up to the first cut here; its continuity across
+    # cuts is covered byte-exactly by engine_faults.rs (C-2).
+    assert all(per_stream[i] > 0 for i in capture_types), result
     assert video and audio, 'No uniquely matched A/V packets'
     assert unmatched == 0 and regressions == 0 and decoded.returncode == 0 and not decoded.stderr, result
     assert non_increasing == 0 and not duplicate_pts, result
@@ -144,7 +162,18 @@ VIDEO_ENCODERS = {
     # AV1 has no B-frame reordering at the container level (PTS == DTS).
     'av1': ['-c:v', 'libsvtav1', '-preset', '12', '-pix_fmt', 'yuv420p'],
 }
-ENHANCED = {'h264': [], 'hevc': ['-rtmp_enhanced_codecs', 'hvc1'], 'av1': ['-rtmp_enhanced_codecs', 'av01']}
+AUDIO_ENCODERS = {'aac': 'aac', 'opus': 'libopus'}
+# FFmpeg announces these FourCCs in its RTMP connect (fourCcList).
+ENHANCED_FOURCCS = [{'h264': None, 'hevc': 'hvc1', 'av1': 'av01'}[args.codec], {'aac': None, 'opus': 'Opus'}[args.audio]]
+ENHANCED = ['-rtmp_enhanced_codecs', ','.join(f for f in ENHANCED_FOURCCS if f)] if any(ENHANCED_FOURCCS) else []
+# Track 1 (multitrack): a second, smaller rendition and a second audio
+# bitrate, like Twitch Enhanced Broadcasting renditions; payloads differ.
+if args.tracks == 2:
+    TRACK_ARGS = ['-filter_complex', '[0:v]split=2[s0][s1];[s0]{d}[v0];[s1]{d},scale=320:180[v1]',
+        '-map', '[v0]', '-map', '[v1]', '-map', '1:a', '-map', '1:a']
+    TRACK_RATES = ['-b:v:1', '500k', '-b:a:1', '64k']
+else:
+    TRACK_ARGS, TRACK_RATES = ['-vf', '{d}'], []
 assert not (args.codec == 'av1' and args.bframes), 'AV1 fixture has no B-frame reordering'
 
 try:
@@ -153,8 +182,8 @@ try:
     drawtext = "drawtext=fontfile='C\\:/Windows/Fonts/consola.ttf':text='%{n}':x=20:y=20:fontsize=32:fontcolor=white:box=1:boxcolor=black@0.7" if os.name == 'nt' else "drawtext=text='%{n}':x=20:y=20:fontsize=32:fontcolor=white"
     generated = subprocess.run([ffmpeg, '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30',
         '-f', 'lavfi', '-i', 'aevalsrc=0.12*sin(2*PI*(260*t+13*t*t))|0.12*sin(2*PI*(390*t+19*t*t)):s=48000',
-        '-t', '27', '-vf', drawtext, *VIDEO_ENCODERS[args.codec], '-b:v', '1500k', '-g', '30',
-        '-c:a', 'aac', '-b:a', '128k', '-f', 'flv', str(fixture)], capture_output=True, creationflags=flags)
+        '-t', '27', *[part.replace('{d}', drawtext) for part in TRACK_ARGS], *VIDEO_ENCODERS[args.codec], '-b:v', '1500k', '-g', '30',
+        '-c:a', AUDIO_ENCODERS[args.audio], '-b:a', '128k', *TRACK_RATES, '-f', 'flv', str(fixture)], capture_output=True, creationflags=flags)
     (run / 'fixture.log').write_bytes(generated.stderr)
     assert generated.returncode == 0, generated.stderr.decode(errors='replace')
     state = run / 'state'
@@ -185,7 +214,7 @@ try:
         f'rtmp://127.0.0.1:{sink_port}/test/test', '-map', '0', '-c', 'copy', '-f', 'flv', str(run / 'capture.flv')])
     time.sleep(.4)
     publisher = spawn('publisher', [ffmpeg, '-hide_banner', '-loglevel', 'warning', '-re', '-i', str(fixture),
-        '-map', '0', '-c', 'copy', '-f', 'flv', *ENHANCED[args.codec], f"rtmp://127.0.0.1:{runtime['rtmp_port']}/test/test"])
+        '-map', '0', '-c', 'copy', '-f', 'flv', *ENHANCED, f"rtmp://127.0.0.1:{runtime['rtmp_port']}/test/test"])
     start, done, events = time.monotonic(), set(), []
     schedule = [(8,'delay3',{'action':'set_delay','delay_ms':3000}), (13,'delay5',{'action':'set_delay','delay_ms':5000}),
         (21,'live',{'action':'go_live'})] if args.mode == 'instant' else [

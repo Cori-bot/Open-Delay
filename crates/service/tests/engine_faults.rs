@@ -1702,6 +1702,18 @@ async fn accept_publish_recording_connect(listener: &TcpListener) -> (Reader, Wr
 
 /// OBS 30+ style Enhanced publisher: `fourCcList` in its `connect`.
 async fn publish_enhanced(ingest: SocketAddr, fourcc: &str) -> (Writer, Value) {
+    publish_with(
+        ingest,
+        vec![(
+            "fourCcList",
+            Value::StrictArray(vec![Value::String(fourcc.into())]),
+        )],
+    )
+    .await
+}
+
+/// Publisher whose `connect` object carries `fields` after `app`.
+async fn publish_with(ingest: SocketAddr, fields: Vec<(&str, Value)>) -> (Writer, Value) {
     let mut socket = TcpStream::connect(ingest).await.unwrap();
     rtmp::client_handshake(&mut socket).await.unwrap();
     let (read, write_half) = socket.into_split();
@@ -1713,13 +1725,13 @@ async fn publish_enhanced(ingest: SocketAddr, fourcc: &str) -> (Writer, Value) {
             "connect",
             1.0,
             0,
-            vec![Value::object([
-                ("app", Value::String("custom".into())),
-                (
-                    "fourCcList",
-                    Value::StrictArray(vec![Value::String(fourcc.into())]),
-                ),
-            ])],
+            vec![Value::Object(
+                [("app", Value::String("custom".into()))]
+                    .into_iter()
+                    .chain(fields)
+                    .map(|(name, value)| (name.to_owned(), value))
+                    .collect(),
+            )],
         )
         .unwrap(),
     )
@@ -1968,15 +1980,16 @@ async fn reanchoring_keeps_monotonic_dts_and_unique_pts(codec: Codec) {
 /// C-1 (T7): out-of-scope E-RTMP features are refused with an explicit,
 /// codec-naming route error rather than a generic one.
 #[tokio::test]
-async fn c1_unsupported_enhanced_codec_and_multitrack_are_refused_explicitly() {
+async fn c1_unsupported_enhanced_codec_and_multitrack_type_are_refused_explicitly() {
     for (payload, expected) in [
         (
             vec![0x80, b'v', b'v', b'c', b'1', 1, 2, 3],
             "Unsupported Enhanced RTMP video codec 'vvc1'",
         ),
+        // C-2: multitrack is accepted; a reserved AvMultitrackType is not.
         (
-            vec![0x96, 0x00, b'h', b'v', b'c', b'1', 0, 1, 2, 3],
-            "multitrack",
+            vec![0x96, 0x30, b'h', b'v', b'c', b'1', 0, 1, 2, 3],
+            "multitrack type",
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -2057,6 +2070,503 @@ async fn c1_undeclared_enhanced_codec_is_announced_before_any_frame() {
             .any(|(announced, frames)| *announced && *frames > 0),
         "no HEVC output: {connections:?}"
     );
+    service.shutdown.cancel();
+    drop(writer);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+    platform.abort();
+}
+
+/// One forwarded A/V message of the multitrack tests: configuration or coded
+/// frame (keyframe flag, embedded source DTS).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TrackEvent {
+    Config,
+    Coded { keyframe: bool, source: u64 },
+}
+
+/// Parses the fixtures below: legacy AVC/AAC (track 0) and E-RTMP
+/// Multitrack/OneTrack (`0x80|frame<<4|6` video, `0x95` audio, FourCC,
+/// trackId). Coded bodies are `[trackId, source DTS u64]`.
+fn track_event(message: &Message) -> Option<((u8, u8), TrackEvent)> {
+    let p = &message.payload[..];
+    let (track, packet, keyframe, body) = match message.type_id {
+        rtmp::VIDEO if p.len() > 1 && p[0] & 0x80 == 0 => (0, p[1], p[0] >> 4 == 1, 5),
+        rtmp::VIDEO if p.len() > 6 && p[0] & 0x0f == 6 => {
+            (p[6], p[1] & 0x0f, (p[0] >> 4) & 7 == 1, 7)
+        }
+        rtmp::AUDIO if p.len() > 1 && p[0] == 0xaf => (0, p[1], false, 2),
+        rtmp::AUDIO if p.len() > 6 && p[0] == 0x95 => (p[6], p[1] & 0x0f, false, 7),
+        _ => return None,
+    };
+    let key = (message.type_id, track);
+    Some(match packet {
+        0 => (key, TrackEvent::Config),
+        1 | 3 => (
+            key,
+            TrackEvent::Coded {
+                keyframe,
+                source: u64::from_be_bytes(p.get(body + 1..body + 9)?.try_into().ok()?),
+            },
+        ),
+        _ => return None,
+    })
+}
+
+/// Twitch Enhanced Broadcasting as OBS sends it: video track 0 legacy AVC
+/// and track 1 `hvc1` Multitrack/OneTrack (trackId 1), audio track 0 legacy
+/// AAC and track 1 `Opus` Multitrack/OneTrack, every track in its own
+/// message, aligned GOPs.
+fn twitch_configs() -> Vec<Message> {
+    vec![
+        video_config(),
+        media(
+            rtmp::VIDEO,
+            0,
+            vec![0x96, 0x00, b'h', b'v', b'c', b'1', 1, 0xc1, 0xc2],
+        ),
+        audio_config(),
+        media(
+            rtmp::AUDIO,
+            0,
+            vec![
+                0x95, 0x00, b'O', b'p', b'u', b's', 1, b'O', b'p', b'u', b's',
+            ],
+        ),
+    ]
+}
+fn twitch_video(track: u8, keyframe: bool, dts: u64) -> Message {
+    let frame: u8 = if keyframe { 1 } else { 2 };
+    let mut payload = if track == 0 {
+        vec![frame << 4 | 7, 1, 0, 0, 0]
+    } else {
+        // CodedFramesX: no composition offset.
+        vec![0x80 | frame << 4 | 6, 0x03, b'h', b'v', b'c', b'1', track]
+    };
+    payload.push(track);
+    payload.extend_from_slice(&dts.to_be_bytes());
+    media(rtmp::VIDEO, dts as u32, payload)
+}
+fn twitch_audio(track: u8, ts: u64) -> Message {
+    let mut payload = if track == 0 {
+        vec![0xaf, 1]
+    } else {
+        vec![0x95, 0x01, b'O', b'p', b'u', b's', track]
+    };
+    payload.push(track);
+    payload.extend_from_slice(&ts.to_be_bytes());
+    media(rtmp::AUDIO, ts as u32, payload)
+}
+
+/// C-2: a multitrack OBS publisher (2 video + 2 audio tracks) reaches the
+/// platform byte-identical; every seek / go-live re-emits the configuration
+/// of every track, each video track restarts on its own keyframe (track 1's
+/// keyframe sometimes precedes track 0's in arrival order) and the output
+/// DTS increases strictly per (type, track).
+#[tokio::test]
+async fn c2_multitrack_obs_is_relayed_intact_and_reanchors_every_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = service(dir.path(), upstream.local_addr().unwrap());
+    let (ingest, server) = start_ingest(&service).await;
+    let received = Arc::new(Mutex::new(Vec::<Message>::new()));
+    let connects = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let (log, announced) = (received.clone(), connects.clone());
+    let platform = tokio::spawn(async move {
+        loop {
+            let (mut reader, _writer, connect) = accept_publish_recording_connect(&upstream).await;
+            announced.lock().unwrap().push(connect);
+            while let Ok(message) = reader.read_message().await {
+                if message.is_media() {
+                    log.lock().unwrap().push(message);
+                }
+            }
+        }
+    });
+    // OBS declares nothing in its connect: codecs and capsEx Multitrack are
+    // deduced from the received tracks before the destination connect.
+    let mut writer = publish(ingest).await;
+    let mut sent = std::collections::HashSet::new();
+    for config in twitch_configs() {
+        sent.insert(config.payload.clone());
+        send(&mut writer, config).await;
+    }
+    let execute = |id: &str, action: Action| {
+        service.lock_controller().execute(Command {
+            id: id.into(),
+            route_ids: None,
+            action,
+        })
+    };
+    let schedule = [
+        (1200, "seek1", Action::SetDelay { delay_ms: 800 }),
+        (2400, "seek2", Action::SetDelay { delay_ms: 1500 }),
+        (3600, "live", Action::GoLive),
+    ];
+    let (mut slot, mut audio, mut done) = (0u64, 0u64, 0usize);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(4800) {
+        let video_at = frame_ms(slot);
+        let audio_at = (audio * 1024 * 1000 + 24_000) / 48_000;
+        let (batch, at) = if video_at <= audio_at {
+            let keyframe = slot.is_multiple_of(GOP);
+            // Odd GOPs: track 1's keyframe arrives before track 0's.
+            let tracks = if (slot / GOP) % 2 == 1 {
+                [1, 0]
+            } else {
+                [0, 1]
+            };
+            slot += 1;
+            (
+                tracks.map(|track| twitch_video(track, keyframe, video_at)),
+                video_at,
+            )
+        } else {
+            audio += 1;
+            ([0, 1].map(|track| twitch_audio(track, audio_at)), audio_at)
+        };
+        tokio::time::sleep_until(started + Duration::from_millis(at)).await;
+        for message in batch {
+            sent.insert(message.payload.clone());
+            send(&mut writer, message).await;
+        }
+        if let Some((when, id, action)) = schedule.get(done) {
+            if at >= *when {
+                assert!(execute(id, action.clone()).success, "{id} refused");
+                done += 1;
+            }
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let status = route_status(&service);
+    assert!(status.error.is_none(), "{:?}", status.error);
+    let connects = connects.lock().unwrap().clone();
+    assert_eq!(connects.len(), 1, "unexpected reconnects: {connects:?}");
+    assert_eq!(
+        connects[0].get("fourCcList"),
+        Some(&Value::StrictArray(vec![
+            Value::String("hvc1".into()),
+            Value::String("Opus".into())
+        ])),
+        "{connects:?}"
+    );
+    assert_eq!(
+        connects[0].get("capsEx").and_then(Value::as_number),
+        Some(2.0),
+        "capsEx Multitrack announced"
+    );
+    let messages = received.lock().unwrap().clone();
+    let mut events = Vec::new();
+    for message in &messages {
+        assert!(
+            sent.contains(&message.payload),
+            "altered payload {message:?}"
+        );
+        if let Some((key, event)) = track_event(message) {
+            events.push((key, u64::from(message.timestamp), event));
+        }
+    }
+    let keys = [
+        (rtmp::VIDEO, 0),
+        (rtmp::VIDEO, 1),
+        (rtmp::AUDIO, 0),
+        (rtmp::AUDIO, 1),
+    ];
+    let configs: Vec<usize> = keys
+        .iter()
+        .map(|key| {
+            events
+                .iter()
+                .filter(|(k, _, e)| k == key && *e == TrackEvent::Config)
+                .count()
+        })
+        .collect();
+    assert!(
+        configs.iter().all(|count| *count == configs[0]) && configs[0] >= 4,
+        "configs per track {configs:?}: every re-anchor must send all four"
+    );
+    for key in keys {
+        let mut last = None;
+        let mut after_config = false;
+        let mut coded = 0;
+        for (_, dts, event) in events.iter().filter(|(k, _, _)| *k == key) {
+            match event {
+                TrackEvent::Config => after_config = key.0 == rtmp::VIDEO,
+                TrackEvent::Coded { keyframe, .. } => {
+                    assert!(
+                        !after_config || *keyframe,
+                        "{key:?} restarted on a non-keyframe at {dts}"
+                    );
+                    after_config = false;
+                    assert!(
+                        last.is_none_or(|last| *dts > last),
+                        "{key:?} output DTS {dts} not after {last:?}"
+                    );
+                    last = Some(*dts);
+                    coded += 1;
+                }
+            }
+        }
+        assert!(coded > 40, "{key:?}: too little output ({coded})");
+    }
+    let sources: Vec<u64> = events
+        .iter()
+        .filter_map(|(key, _, event)| match event {
+            TrackEvent::Coded { source, .. } if *key == (rtmp::VIDEO, 0) => Some(*source),
+            _ => None,
+        })
+        .collect();
+    let jumps: Vec<i64> = sources
+        .windows(2)
+        .map(|pair| pair[1] as i64 - pair[0] as i64)
+        .filter(|jump| jump.abs() > 300)
+        .collect();
+    assert!(
+        jumps.iter().filter(|jump| **jump < 0).count() >= 2 && jumps.iter().any(|jump| *jump > 0),
+        "expected two replays and one live return, source jumps {jumps:?}"
+    );
+    service.shutdown.cancel();
+    drop(writer);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+    platform.abort();
+}
+
+/// R17: a new AVC sequence header midstream is accepted. Output emits, in
+/// source order, the configuration valid for every frame: a replay that
+/// starts before the change re-sends the old one (not the latest received),
+/// then the new one before the first frame encoded with it.
+#[tokio::test]
+async fn r17_midstream_configuration_change_precedes_the_frames_that_use_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = service(dir.path(), upstream.local_addr().unwrap());
+    let (ingest, server) = start_ingest(&service).await;
+    let received = Arc::new(Mutex::new(Vec::<Message>::new()));
+    let log = received.clone();
+    let platform = tokio::spawn(async move {
+        let (mut reader, _writer) = accept_publish(&upstream, None).await;
+        while let Ok(message) = reader.read_message().await {
+            if message.type_id == rtmp::VIDEO {
+                log.lock().unwrap().push(message);
+            }
+        }
+    });
+    let config = |tag: u8| media(rtmp::VIDEO, 0, vec![0x17, 0, 0, 0, 0, 1, 0x64, 0, tag]);
+    let frame = |tag: u8, slot: u64| {
+        let dts = frame_ms(slot);
+        let mut payload = vec![
+            if slot.is_multiple_of(GOP) { 0x17 } else { 0x27 },
+            1,
+            0,
+            0,
+            0,
+        ];
+        payload.push(tag);
+        payload.extend_from_slice(&dts.to_be_bytes());
+        (media(rtmp::VIDEO, dts as u32, payload), dts)
+    };
+    let mut writer = publish(ingest).await;
+    send(&mut writer, config(0xa)).await;
+    let schedule = [
+        (2600, "replay", Action::SetDelay { delay_ms: 1500 }),
+        (3600, "live", Action::GoLive),
+    ];
+    let mut done = 0;
+    let started = Instant::now();
+    let mut slot = 0u64;
+    // The encoder switches configuration at the keyframe of t = 2 s.
+    let change = 60;
+    while started.elapsed() < Duration::from_millis(4500) {
+        let tag = if slot < change { 0xa } else { 0xb };
+        let (message, at) = frame(tag, slot);
+        tokio::time::sleep_until(started + Duration::from_millis(at)).await;
+        if slot == change {
+            send(&mut writer, config(0xb)).await;
+        }
+        send(&mut writer, message).await;
+        slot += 1;
+        if let Some((when, id, action)) = schedule.get(done) {
+            if at >= *when {
+                assert!(
+                    service
+                        .lock_controller()
+                        .execute(Command {
+                            id: (*id).into(),
+                            route_ids: None,
+                            action: action.clone(),
+                        })
+                        .success,
+                    "{id} refused"
+                );
+                done += 1;
+            }
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let status = route_status(&service);
+    assert!(status.error.is_none(), "{:?}", status.error);
+    let messages = received.lock().unwrap().clone();
+    let mut current = None;
+    let (mut frames, mut back_to_old) = (Vec::new(), false);
+    for message in &messages {
+        match message.payload[1] {
+            0 => current = Some(message.payload[8]),
+            1 => {
+                let tag = message.payload[5];
+                assert_eq!(
+                    current,
+                    Some(tag),
+                    "frame at {} of configuration {tag:#x} sent under {current:?}",
+                    message.timestamp
+                );
+                back_to_old |= tag == 0xa && frames.contains(&0xb);
+                frames.push(tag);
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        frames.contains(&0xb),
+        "the new configuration never reached output"
+    );
+    assert!(
+        back_to_old,
+        "the replay did not start before the change: {frames:?}"
+    );
+    assert_eq!(frames.last(), Some(&0xb));
+    service.shutdown.cancel();
+    drop(writer);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+    platform.abort();
+}
+
+/// FLV tag of an Aggregate message: header (11), payload, PreviousTagSize.
+fn flv_tag(message: &Message, timestamp: u32) -> Vec<u8> {
+    let size = message.payload.len() as u32;
+    let mut tag = vec![message.type_id];
+    tag.extend_from_slice(&size.to_be_bytes()[1..]);
+    tag.extend_from_slice(&timestamp.to_be_bytes()[1..]);
+    tag.push((timestamp >> 24) as u8);
+    tag.extend_from_slice(&[0, 0, 0]);
+    tag.extend_from_slice(&message.payload);
+    tag.extend_from_slice(&(11 + size).to_be_bytes());
+    tag
+}
+
+/// Aggregate (type 22): its FLV sub-messages are relayed one by one on the
+/// aggregate's clock (tag timestamps relative to the first tag); a
+/// malformed aggregate stops the route with an explicit error.
+#[tokio::test]
+async fn aggregate_sub_messages_are_relayed_and_malformed_ones_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = service(dir.path(), upstream.local_addr().unwrap());
+    let (ingest, server) = start_ingest(&service).await;
+    let received = Arc::new(Mutex::new(Vec::<Message>::new()));
+    let log = received.clone();
+    let platform = tokio::spawn(async move {
+        let (mut reader, _writer) = accept_publish(&upstream, None).await;
+        while let Ok(message) = reader.read_message().await {
+            if message.is_media() {
+                log.lock().unwrap().push(message);
+            }
+        }
+    });
+    let mut writer = publish(ingest).await;
+    send(&mut writer, video_config()).await;
+    send(&mut writer, audio_config()).await;
+    let mut sent = Vec::new();
+    let started = Instant::now();
+    for index in 0..30u64 {
+        // A keyframe, an inter frame and an audio packet per aggregate.
+        let base = index * 100;
+        let mut inter = keyframe(base as u32 + 33, 0);
+        inter.payload = [&[0x27u8][..], &inter.payload[1..]].concat().into();
+        let parts = [
+            (keyframe(base as u32, 0), base),
+            (inter, base + 33),
+            (
+                media(rtmp::AUDIO, 0, vec![0xaf, 1, index as u8, 7]),
+                base + 50,
+            ),
+        ];
+        let mut payload = Vec::new();
+        for (message, at) in &parts {
+            // Tag clock with an arbitrary origin: only differences count.
+            payload.extend(flv_tag(message, 90_000 + *at as u32));
+            sent.push((message.type_id, *at, message.payload.clone()));
+        }
+        tokio::time::sleep_until(started + Duration::from_millis(base)).await;
+        send(
+            &mut writer,
+            Message {
+                csid: 5,
+                timestamp: base as u32,
+                type_id: rtmp::AGGREGATE,
+                stream_id: 1,
+                payload: payload.into(),
+            },
+        )
+        .await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let messages = received.lock().unwrap().clone();
+    let coded: Vec<&Message> = messages
+        .iter()
+        .filter(|message| message.payload.len() > 1 && message.payload[1] == 1)
+        .collect();
+    assert!(
+        coded.len() > 60,
+        "too few sub-messages relayed: {}",
+        coded.len()
+    );
+    let origin_of = |message: &Message| {
+        sent.iter()
+            .find(|(kind, _, payload)| *kind == message.type_id && *payload == message.payload)
+            .map(|(_, at, _)| *at as i64)
+            .unwrap_or_else(|| panic!("altered sub-message {message:?}"))
+    };
+    let origin = origin_of(coded[0]);
+    for message in &coded {
+        assert_eq!(
+            i64::from(message.timestamp) - i64::from(coded[0].timestamp),
+            origin_of(message) - origin,
+            "sub-message {message:?} lost its relative timing"
+        );
+    }
+    assert!(route_status(&service).error.is_none());
+    // Truncated: the tag announces more bytes than the aggregate holds.
+    let mut malformed = flv_tag(&keyframe(3000, 0), 3000);
+    malformed.truncate(malformed.len() - 6);
+    send(
+        &mut writer,
+        Message {
+            csid: 5,
+            timestamp: 3000,
+            type_id: rtmp::AGGREGATE,
+            stream_id: 1,
+            payload: malformed.into(),
+        },
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let error = loop {
+        let status = route_status(&service);
+        if let Some(error) = status.error.filter(|_| !status.is_connected) {
+            break error;
+        }
+        assert!(Instant::now() < deadline, "malformed aggregate not refused");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(error.contains("Malformed RTMP aggregate"), "{error}");
     service.shutdown.cancel();
     drop(writer);
     timeout(Duration::from_secs(15), server)

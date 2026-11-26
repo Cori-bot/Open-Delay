@@ -39,6 +39,59 @@ pub const DATA_AMF0: u8 = 18;
 pub const COMMAND_AMF0: u8 = 20;
 pub const AGGREGATE: u8 = 22;
 
+/// Splits an Aggregate message (type 22) into its sub-messages.
+///
+/// The payload is a sequence of FLV tags: an 11-byte header (type, UI24
+/// size, UI24 timestamp + UI8 extension, UI24 stream id), the body, then a
+/// UI32 PreviousTagSize equal to `11 + size`. Sub-message timestamps keep
+/// their offset to the first tag, on the aggregate's own timestamp; they
+/// take the aggregate's chunk stream and message stream. Only audio, video
+/// and AMF data are valid sub-messages; anything else, a truncated tag, a
+/// wrong back pointer or an empty aggregate is a protocol error.
+pub fn split_aggregate(message: &Message) -> Result<Vec<Message>> {
+    let payload = &message.payload;
+    let mut parts = Vec::new();
+    let mut position = 0usize;
+    let mut first = None;
+    while position < payload.len() {
+        let header = payload
+            .get(position..position + 11)
+            .ok_or(Error::Protocol("truncated aggregate tag header"))?;
+        let type_id = header[0];
+        let size = u32::from_be_bytes([0, header[1], header[2], header[3]]);
+        let timestamp = u32::from_be_bytes([header[7], header[4], header[5], header[6]]);
+        if !matches!(type_id, AUDIO | VIDEO | DATA_AMF0 | DATA_AMF3) {
+            return Err(Error::Protocol("unsupported aggregate sub-message type"));
+        }
+        if size == 0 {
+            return Err(Error::Protocol("empty aggregate sub-message"));
+        }
+        let body = position + 11;
+        let end = body + size as usize;
+        let back = payload
+            .get(end..end + 4)
+            .ok_or(Error::Protocol("truncated aggregate tag"))?;
+        if u32::from_be_bytes([back[0], back[1], back[2], back[3]]) != 11 + size {
+            return Err(Error::Protocol("aggregate back pointer mismatch"));
+        }
+        let origin = *first.get_or_insert(timestamp);
+        parts.push(Message {
+            csid: message.csid,
+            timestamp: message
+                .timestamp
+                .wrapping_add(timestamp.wrapping_sub(origin)),
+            type_id,
+            stream_id: message.stream_id,
+            payload: payload.slice(body..end),
+        });
+        position = end + 4;
+    }
+    if parts.is_empty() {
+        return Err(Error::Protocol("empty aggregate"));
+    }
+    Ok(parts)
+}
+
 /// A protocol control message on CSID 2 and message stream 0.
 pub fn control(type_id: u8, payload: impl Into<bytes::Bytes>) -> Message {
     Message {
