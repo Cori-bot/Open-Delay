@@ -1,0 +1,18 @@
+/* C-7: Twitch server picker inside the destination form. */
+.twitch-ingests{display:grid;gap:8px;margin:-4px 0 16px;min-width:0}
+.twitch-ingests small{color:var(--muted);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.twitch-ingests .field-error{margin:0}
+.twitch-ingests-load{justify-self:start;display:inline-flex;align-items:center;gap:8px;max-width:100%}
+.twitch-ingest-list{display:grid;gap:6px;max-height:240px;overflow-y:auto;min-width:0;padding-right:2px}
+.twitch-ingest{display:grid;gap:3px;width:100%;min-width:0;padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;text-align:left;font:inherit}
+.twitch-ingest:hover{border-color:rgba(255,255,255,.2)}
+.twitch-ingest[aria-pressed="true"]{border-color:var(--accent,#ededed);background:rgba(255,255,255,.04)}
+.twitch-ingest-name{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;overflow-wrap:anywhere}
+.twitch-ingest-tag{color:var(--muted);font-size:11px;font-weight:600;letter-spacing:.02em}
+.twitch-ingest-url{color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+@media(max-width:480px){.twitch-ingests-load{justify-self:stretch;justify-content:center}}
+
+/* C-8: engine resource line, apart from the delay state. */
+.engine-resources{display:flex;flex-wrap:wrap;gap:4px 12px;margin:10px 0 0;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums;min-width:0}
+.engine-resources span{white-space:nowrap}
+.engine-resources-label{font-weight:600}

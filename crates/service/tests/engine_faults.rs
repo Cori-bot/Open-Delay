@@ -75,6 +75,8 @@ fn service_with(
         )),
         diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         lan: Default::default(),
+        twitch: Default::default(),
+        metrics: Default::default(),
     }
 }
 

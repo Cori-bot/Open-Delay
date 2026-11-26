@@ -217,6 +217,8 @@ pub fn router(service: Service) -> Router {
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/lan", get(lan))
         .route("/api/v1/lan/regenerate", post(regenerate_lan))
+        .route("/api/v1/twitch/ingests", post(twitch_ingests))
+        .route("/api/v1/metrics", get(metrics))
         .route("/api/v1/shutdown", post(shutdown))
         .fallback_service(assets)
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -461,6 +463,41 @@ async fn regenerate_lan(State(service): State<Service>) -> Response {
         Ok(()) => lan(State(service)).await,
         Err(error) => edit_response(Err(error)),
     }
+}
+/// C-7: the only call that reaches Twitch, and only when the user asks.
+async fn twitch_ingests(State(service): State<Service>) -> Response {
+    match service.twitch.list().await {
+        Ok((ingests, cached)) => Json(json!({
+            "source": crate::twitch::TWITCH_INGESTS_URL,
+            "cached": cached,
+            "ingests": *ingests,
+        }))
+        .into_response(),
+        Err(error) => {
+            service.record(
+                "warning",
+                &format!("Twitch server list unavailable: {}", error.message()),
+            );
+            let code = if error == crate::twitch::IngestError::Timeout {
+                StatusCode::GATEWAY_TIMEOUT
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            (
+                code,
+                Json(json!({"success":false,"reason":error.reason(),"message":error.message()})),
+            )
+                .into_response()
+        }
+    }
+}
+/// C-8: measured on request (the dashboard polls it while visible).
+async fn metrics(State(service): State<Service>) -> Response {
+    Json(json!({
+        "process": service.metrics.process(),
+        "history": service.history.usage(),
+    }))
+    .into_response()
 }
 async fn preferences(State(service): State<Service>) -> Response {
     let preferences = service.lock_controller().config().preferences.clone();

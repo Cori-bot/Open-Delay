@@ -236,6 +236,17 @@ impl History {
             .map_err(|_| Fault(MEDIA_EXPIRED))?
             .payload)
     }
+    /// Disk ring use and payload bytes waiting for the writer (C-8). `None`
+    /// once a panic poisoned the index: no value is made up.
+    pub fn usage(&self) -> Option<crate::metrics::HistoryUsage> {
+        let index = self.index.lock().ok()?;
+        Some(crate::metrics::HistoryUsage {
+            used_bytes: index.used_bytes(),
+            capacity_bytes: index.capacity(),
+            write_queue_bytes: self.queued_bytes.load(Ordering::SeqCst) as u64,
+            write_queue_limit_bytes: self.queue_limit as u64,
+        })
+    }
 }
 
 struct HistoryWorker {
@@ -3065,6 +3076,8 @@ mod tests {
             )),
             diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             lan: Default::default(),
+            twitch: Default::default(),
+            metrics: Default::default(),
         };
         let original_cancel = CancellationToken::new();
         let (commands, _) = command_channel();
@@ -4077,6 +4090,8 @@ mod tests {
             )),
             diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             lan: Default::default(),
+            twitch: Default::default(),
+            metrics: Default::default(),
         }
     }
 

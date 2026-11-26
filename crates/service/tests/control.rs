@@ -43,6 +43,8 @@ fn local_service(dir: &std::path::Path) -> Service {
         )),
         diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         lan: Default::default(),
+        twitch: Default::default(),
+        metrics: Default::default(),
     }
 }
 fn request(path: &str) -> axum::http::request::Builder {
@@ -910,6 +912,8 @@ async fn engine_restart_on_the_same_port_exposes_a_new_instance_id() {
 fn lan_service(dir: &std::path::Path) -> Service {
     Service {
         lan: Arc::new(open_delay_service::LanState::new(true)),
+        twitch: Default::default(),
+        metrics: Default::default(),
         ..local_service(dir)
     }
 }
@@ -1226,5 +1230,325 @@ fn lan_candidates_skip_loopback_public_ipv6_and_virtual_adapters() {
         ("192.168.56.1", "vboxnet0"),
     ] {
         assert!(!is_lan_candidate(ip(address), name), "{address} on {name}");
+    }
+}
+
+// ---- C-7: Twitch ingest servers, only on explicit request ----
+
+const TWITCH_SAMPLE: &str = r#"{"ingests":[{"_id":1,"availability":1.0,"default":false,"name":"Europe (Paris)","url_template":"rtmp://euw30.contribute.live-video.net/app/{stream_key}","url_template_secure":"rtmps://euw30.contribute.live-video.net/app/{stream_key}","priority":1},{"_id":0,"availability":1.0,"default":false,"name":"Default","url_template":"rtmp://ingest.global-contribute.live-video.net/app/{stream_key}","url_template_secure":"rtmps://ingest.global-contribute.live-video.net/app/{stream_key}","priority":0}]}"#;
+
+/// Fake Twitch directory on loopback: counts connections and answers each
+/// with `respond(request)` (`None` = accept and never answer).
+async fn fake_twitch(
+    respond: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<Mutex<Vec<String>>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let respond = Arc::new(respond);
+    let (counter, seen) = (hits.clone(), requests.clone());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (respond, seen) = (respond.clone(), seen.clone());
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let request = String::from_utf8_lossy(&buffer).into_owned();
+                seen.lock().unwrap().push(request.clone());
+                match respond(&request) {
+                    Some(bytes) => {
+                        let _ = socket.write_all(&bytes).await;
+                        let _ = socket.shutdown().await;
+                    }
+                    None => tokio::time::sleep(Duration::from_secs(30)).await,
+                }
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{port}/ingests"), hits, requests)
+}
+
+type Responder = Box<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+
+fn chunked_ok(body: &str) -> Vec<u8> {
+    let mut out = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+    );
+    for part in body.as_bytes().chunks(100) {
+        out.push_str(&format!(
+            "{:x}\r\n{}\r\n",
+            part.len(),
+            String::from_utf8_lossy(part)
+        ));
+    }
+    out.push_str("0\r\n\r\n");
+    out.into_bytes()
+}
+
+fn with_twitch(dir: &std::path::Path, url: &str, timeout: Duration) -> Service {
+    let mut service = local_service(dir);
+    service.twitch = Arc::new(
+        open_delay_service::twitch::IngestDirectory::for_local_test(url, timeout).unwrap(),
+    );
+    service
+}
+
+async fn call(router: &axum::Router, method: &str, path: &str) -> (StatusCode, serde_json::Value) {
+    let response = router
+        .clone()
+        .oneshot(
+            request(path)
+                .method(method)
+                .header("X-OpenDelay-Token", "test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn twitch_ingests_are_fetched_only_on_explicit_request() {
+    let (url, hits, requests) = fake_twitch(|_| Some(chunked_ok(TWITCH_SAMPLE))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let service = with_twitch(dir.path(), &url, Duration::from_secs(2));
+    let router = api::router(service.clone());
+    // Status, metrics, diagnostics, routes, preferences and SSE never reach Twitch.
+    for path in [
+        "/api/v1/health",
+        "/api/v1/status",
+        "/api/v1/metrics",
+        "/api/v1/diagnostics",
+        "/api/v1/routes",
+        "/api/v1/preferences",
+        "/api/v1/events",
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                request(path)
+                    .header("X-OpenDelay-Token", "test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(service.twitch.requests(), 0);
+    // Reading is not enough either: only POST, and only authenticated.
+    assert_eq!(
+        call(&router, "GET", "/api/v1/twitch/ingests").await.0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    let anonymous = router
+        .clone()
+        .oneshot(
+            request("/api/v1/twitch/ingests")
+                .method("POST")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let (code, value) = call(&router, "POST", "/api/v1/twitch/ingests").await;
+    assert_eq!(code, StatusCode::OK, "{value}");
+    assert_eq!(value["cached"], false);
+    assert_eq!(value["source"], "https://ingest.twitch.tv/ingests");
+    let ingests = value["ingests"].as_array().unwrap();
+    assert_eq!(ingests.len(), 2);
+    assert_eq!(ingests[0]["name"], "Default");
+    assert_eq!(ingests[0]["priority"], 0);
+    assert_eq!(ingests[0]["default"], false);
+    assert_eq!(
+        ingests[0]["rtmps_url"],
+        "rtmps://ingest.global-contribute.live-video.net/app"
+    );
+    assert_eq!(
+        ingests[1]["url_template"],
+        "rtmps://euw30.contribute.live-video.net/app/{stream_key}"
+    );
+    // The returned server is accepted as-is by the route validation (SEC7, `/app`).
+    let mut route = service.lock_controller().config().routes[0].clone();
+    route.upstream_url = ingests[1]["rtmps_url"].as_str().unwrap().into();
+    assert!(Config::validate_route(&route).is_ok());
+    // Nothing about the user goes out: a bare GET with a generic User-Agent.
+    let sent = requests.lock().unwrap()[0].clone();
+    assert!(sent.starts_with("GET /ingests HTTP/1.1\r\n"), "{sent}");
+    assert!(sent.contains("User-Agent: Open-Delay\r\n"));
+    assert!(
+        !sent.contains("test-token") && !sent.contains("Cookie") && !sent.contains("Authorization")
+    );
+    // A second click within minutes is served from memory.
+    let (code, value) = call(&router, "POST", "/api/v1/twitch/ingests").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(value["cached"], true);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn twitch_ingest_failures_are_explicit_and_not_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let huge = format!(
+        "{{\"ingests\":[{{\"name\":\"{}\"}}]}}",
+        "x".repeat(open_delay_service::twitch::MAX_RESPONSE_BYTES)
+    );
+    let cases: Vec<(Responder, StatusCode, &str)> = vec![
+        (
+            Box::new(move |_| Some(chunked_ok(&huge))),
+            StatusCode::BAD_GATEWAY,
+            "twitch_response_too_large",
+        ),
+        (
+            Box::new(|_| None),
+            StatusCode::GATEWAY_TIMEOUT,
+            "twitch_timeout",
+        ),
+        (
+            Box::new(|_| Some(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n".to_vec())),
+            StatusCode::BAD_GATEWAY,
+            "twitch_http_error",
+        ),
+        (
+            Box::new(|_| Some(chunked_ok("<html>not json</html>"))),
+            StatusCode::BAD_GATEWAY,
+            "twitch_invalid_response",
+        ),
+        (
+            Box::new(|_| {
+                Some(b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n{\"ingests\":[".to_vec())
+            }),
+            StatusCode::BAD_GATEWAY,
+            "twitch_invalid_response",
+        ),
+    ];
+    for (respond, code, reason) in cases {
+        let (url, hits, _) = fake_twitch(respond).await;
+        let router = api::router(with_twitch(dir.path(), &url, Duration::from_millis(400)));
+        let started = std::time::Instant::now();
+        let (status, value) = call(&router, "POST", "/api/v1/twitch/ingests").await;
+        assert_eq!(status, code, "{reason}: {value}");
+        assert_eq!(value["reason"], reason);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{reason}: bounded in time"
+        );
+        // A failure is never cached: the next click asks again.
+        call(&router, "POST", "/api/v1/twitch/ingests").await;
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "{reason}"
+        );
+    }
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/ingests",
+        closed.local_addr().unwrap().port()
+    );
+    drop(closed);
+    // Windows retries a refused loopback connect for about 2 s.
+    let router = api::router(with_twitch(dir.path(), &url, Duration::from_secs(6)));
+    let (status, value) = call(&router, "POST", "/api/v1/twitch/ingests").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(value["reason"], "twitch_unreachable");
+}
+
+#[tokio::test]
+async fn started_engine_makes_no_twitch_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::initial();
+    config.preferences.api_port = 0;
+    config.preferences.rtmp_port = 0;
+    config.preferences.disk_bytes = 1024 * 1024;
+    let running = start(
+        config,
+        dir.path().join("config.json"),
+        dir.path().into(),
+        PathBuf::from("nonexistent-ui"),
+    )
+    .await
+    .unwrap();
+    let router = api::router(running.service.clone());
+    for path in ["/api/v1/status", "/api/v1/metrics", "/api/v1/diagnostics"] {
+        let host = format!("127.0.0.1:{}", running.api_addr.port());
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("Host", host)
+                    .header("X-OpenDelay-Token", running.service.token.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        running.service.twitch.requests(),
+        0,
+        "no request at startup or on status"
+    );
+    running.stop().await;
+}
+
+// ---- C-8: process and history metrics ----
+
+#[tokio::test]
+async fn metrics_report_real_process_and_history_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = api::router(local_service(dir.path()));
+    let anonymous = router
+        .clone()
+        .oneshot(request("/api/v1/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    let (code, first) = call(&router, "GET", "/api/v1/metrics").await;
+    assert_eq!(code, StatusCode::OK);
+    let history = &first["history"];
+    assert_eq!(history["capacity_bytes"], 1024 * 1024);
+    assert!(history["used_bytes"].as_u64().unwrap() <= 1024 * 1024);
+    assert_eq!(history["write_queue_bytes"], 0);
+    assert!(history["write_queue_limit_bytes"].as_u64().unwrap() > 0);
+    if cfg!(windows) {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let (_, second) = call(&router, "GET", "/api/v1/metrics").await;
+        let process = &second["process"];
+        assert!(
+            process["working_set_bytes"].as_u64().unwrap() > 1024 * 1024,
+            "{second}"
+        );
+        assert!(process["logical_cores"].as_u64().unwrap() >= 1);
+        let cpu = process["cpu_percent"]
+            .as_f64()
+            .expect("CPU share over 600 ms");
+        assert!((0.0..=100.0).contains(&cpu), "{cpu}");
+        assert!(process["cpu_window_ms"].as_u64().unwrap() >= 250);
+    } else {
+        assert!(first["process"].is_null(), "no measurement is made up");
     }
 }

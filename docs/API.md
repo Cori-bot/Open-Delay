@@ -19,6 +19,8 @@ Le port est attribué par l'OS, puis mémorisé. Lire `runtime.json` ou le `serv
 | GET/POST | `/api/v1/preferences` | Lecture directe (sans `lan_secret`) avec en-tête `ETag` ; POST complet, conditionnel si `If-Match` (ou champ `revision`), réponse `{success,restart_required,revision,preferences}` ; un `lan_secret` envoyé est ignoré |
 | GET | `/api/v1/lan` | Entrée réseau local (C-6) : `{enabled,configured,restart_required,rtmp_port,addresses,routes}` ; seul endroit où le secret LAN apparaît (dans les URLs) |
 | POST | `/api/v1/lan/regenerate` | Nouveau secret LAN, enregistré ; réponse identique à `GET /api/v1/lan` |
+| POST | `/api/v1/twitch/ingests` | Serveurs d'ingest Twitch (C-7), **seule** requête sortante de l'API, uniquement sur ce POST explicite : `{source,cached,ingests:[{name,url_template,rtmps_url,priority,default}]}` ; 502/504 `{success:false,reason,message}` sinon |
+| GET | `/api/v1/metrics` | Ressources mesurées (C-8) : `{process,history}`, chaque partie `null` si non mesurée |
 | GET | `/api/v1/overlay-status` | État public expurgé, aucune route/clé/préférence/URL upstream |
 | GET | `/api/v1/diagnostics` | Version, statut, capacités et journaux bornés expurgés |
 | POST | `/api/v1/shutdown` | Arrêt propre authentifié du moteur headless |
@@ -61,6 +63,31 @@ Quand **Autoriser l'entrée RTMP depuis le réseau local** (`preferences.lan_ing
 `POST /api/v1/lan/regenerate` (authentifié, corps ignoré) remplace le secret, l'enregistre dans `config.json` puis renvoie la même vue. Les éditeurs LAN déjà connectés continuent leur envoi ; seules les nouvelles connexions doivent utiliser la nouvelle URL. La régénération ne change pas `preferences_revision` (le secret est exclu de la révision).
 
 Le secret n'apparaît ni dans `status`, ni dans les événements SSE, ni dans les réponses de `commands`, `preferences` ou `diagnostics`, ni dans `overlay-status`, ni dans les journaux. Un refus LAN est journalisé (adresse de l'éditeur, jamais l'application demandée) au plus une fois par adresse et par minute ; l'entrée suivante indique combien de refus ont été regroupés.
+
+### Serveurs Twitch (`POST /api/v1/twitch/ingests`, C-7)
+
+Le moteur n'émet aucune requête sortante au démarrage, sur `status`, les événements SSE ou en arrière-plan. Ce POST authentifié (corps ignoré, déclenché par le bouton « Choisir un serveur Twitch ») fait un unique `GET https://ingest.twitch.tv/ingests` : TLS avec certificats vérifiés (racines `webpki-roots`), `User-Agent: Open-Delay`, aucun cookie, jeton, clé ni donnée de l'utilisateur ; 6 s au total (connexion, TLS, réponse) ; réponse bornée à 256 Kio (`Transfer-Encoding: chunked` ou `Content-Length`, encodage `identity` seulement). Le résultat est gardé **en mémoire** 5 minutes (`cached:true`) ; un échec n'est jamais mis en cache.
+
+```json
+{"source":"https://ingest.twitch.tv/ingests","cached":false,"ingests":[
+  {"name":"Default","url_template":"rtmps://ingest.global-contribute.live-video.net/app/{stream_key}","rtmps_url":"rtmps://ingest.global-contribute.live-video.net/app","priority":0,"default":false}]}
+```
+
+- `url_template` : modèle de Twitch (`url_template_secure` quand il est publié, sinon `url_template`) ; `rtmps_url` : ce modèle sans `/{stream_key}`, à mettre dans `upstream_url` (la clé reste dans OBS).
+- Chaque `rtmps_url` passe la validation de route (`rtmp`/`rtmps`, hôte, sans identifiants ni requête, contrôle SEC7 des segments ressemblant à une clé) ; les serveurs non conformes, sans `/{stream_key}` final ou `availability: 0` sont écartés. Tri par `priority` croissante (ordre que Twitch calcule pour le réseau appelant) ; le premier est présenté comme recommandé. Aucune mesure de latence n'est faite.
+- Erreurs (`reason`) : `twitch_unreachable` (502, DNS/connexion/TLS), `twitch_timeout` (504), `twitch_http_error` (502, statut Twitch ≠ 200), `twitch_response_too_large` (502), `twitch_invalid_response` (502, JSON illisible ou aucun serveur valide).
+
+### Ressources du moteur (`GET /api/v1/metrics`, C-8)
+
+Mesuré à chaque appel, rien en tâche de fond ni dans le SSE ; le tableau de bord l'interroge toutes les 2 s tant que la page est visible.
+
+```json
+{"process":{"cpu_percent":0.3,"cpu_window_ms":10007,"logical_cores":16,"working_set_bytes":14680064},
+ "history":{"used_bytes":1288490189,"capacity_bytes":2147483648,"write_queue_bytes":0,"write_queue_limit_bytes":67108864}}
+```
+
+- `process` : processus qui exécute le moteur — le processus de l'application de bureau (Tauri, le moteur y tourne en interne) ou `open-delay-service` en mode headless. `cpu_percent` : part de **toute la machine** (comme le Gestionnaire des tâches : temps CPU du processus ÷ (durée × `logical_cores`) × 100), moyenne glissante sur les ~10 dernières secondes d'appels ; `null` tant que deux mesures ne sont pas espacées d'au moins 250 ms. `working_set_bytes` : mémoire de travail (Windows `GetProcessMemoryInfo`). `process` vaut `null` si le système ne fournit pas la mesure (hors Windows actuellement).
+- `history` : octets occupés / capacité de l'historique disque, et octets média en attente d'écriture / plafond de la file ; `null` si l'historique est indisponible.
 
 ### Identité d'instance
 

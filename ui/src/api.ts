@@ -2,6 +2,7 @@ import type { Command, Preferences, RouteConfig, Status } from './types';
 import { invoke } from '@tauri-apps/api/core';
 import { parseStatus, parseRoutes, parseRouteList, parsePreferences, parseCommandResult, parseSavedPreferences, parseDiagnostics, parseLan } from './validation';
 import { parseOverlayControl } from './overlayControl';
+import { parseMetrics, parseTwitchIngests } from './resources';
 import type { OverlayState } from './overlayControl';
 import type { OverlayConfig } from './overlay';
 import { nativeProblems } from './engineLogic';
@@ -74,6 +75,9 @@ export const api = {
   diagnostics: () => request('/diagnostics', parseDiagnostics),
   lan: (signal?: AbortSignal) => request('/lan', parseLan, undefined, signal),
   regenerateLan: () => request('/lan/regenerate', parseLan, {}),
+  /** C-7: the engine asks Twitch for its servers; only on an explicit click. */
+  twitchIngests: (signal?: AbortSignal) => request('/twitch/ingests', parseTwitchIngests, {}, signal),
+  metrics: (signal?: AbortSignal) => request('/metrics', parseMetrics, undefined, signal),
 };
 export async function statusEvents(signal: AbortSignal, receive: (status: Status) => void): Promise<void> {
   const response = await fetch(`${await getApiBase()}${base}/events`, { signal, cache: 'no-store', headers: { 'X-OpenDelay-Token': await token(), Accept: 'text/event-stream' } });

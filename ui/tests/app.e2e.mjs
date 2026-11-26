@@ -9,6 +9,8 @@ const preferences = { language:'fr', mode:'instant', buffer_ms:60000, disk_bytes
 const route = {id:'youtube',name:'YouTube',platform:'youtube',local_app:'youtube',upstream_url:'rtmp://a.rtmp.youtube.com/live2',enabled:true,include_in_group:true};
 let configuredRoutes = [route];
 const runtime = {id:'youtube',is_connected:true,generation:1,transport_state:'connected',effective_mode:'instant_delayed',desired_delay_ms:30000,effective_delay_ms:30000,buffer:{fill_ms:60000,target_ms:60000,ready:true,degraded:false,size_bytes:5000000},bytes_received:10000000,bytes_sent:9000000,error:null,warnings:[{code:'keyframe_interval',severity:'error',detail:'Keyframe interval up to 6000 ms',params:{interval_ms:6000,recommended_ms:2000,max_ms:4000,irregular:false}},{code:'bitrate_spike',severity:'warning',detail:'Spike',params:{peak_kbps:9000,declared_kbps:6000}}]};
+const twitchIngests = {source:'https://ingest.twitch.tv/ingests',cached:false,ingests:[{name:'Default',url_template:'rtmps://ingest.global-contribute.live-video.net/app/{stream_key}',rtmps_url:'rtmps://ingest.global-contribute.live-video.net/app',priority:0,default:false},{name:'Europe (Paris)',url_template:'rtmps://euw30.contribute.live-video.net/app/{stream_key}',rtmps_url:'rtmps://euw30.contribute.live-video.net/app',priority:1,default:false}]};
+const metrics = {process:{cpu_percent:0.3,cpu_window_ms:10000,logical_cores:8,working_set_bytes:14680064},history:{used_bytes:1288490189,capacity_bytes:2147483648,write_queue_bytes:0,write_queue_limit_bytes:67108864}};
 const status = {sequence:1,version:'0.1.0',mode:'instant',effective_mode:'instant_delayed',is_connected:true,desired_delay_ms:30000,effective_delay_ms:30000,transition_in_progress:false,overlay_hidden:false,routes:[runtime],preferences,endpoints:{api_base:'http://127.0.0.1:49154',rtmp_port:49155}};
 try {
   await server.listen(); const address=server.httpServer.address(); const origin=`http://127.0.0.1:${address.port}`;
@@ -26,6 +28,8 @@ try {
     let routeReads = 0;
     let failLanguageSave = false;
     let lanReads = 0;
+    let twitchReads = 0;
+    const metricsFail = width === 640;
     const warnings = [];
     page.on('pageerror', e=>errors.push(e.message));
     page.on('console', message=>{ if (message.type() === 'warning') warnings.push(message.text()); });
@@ -43,6 +47,8 @@ try {
       }
       else if(url.pathname.endsWith('/status')) data={...status,...statusAfterTimeout,preferences:{...preferences,language:lang},endpoints:{...status.endpoints,api_base:origin}};
       else if(url.pathname.endsWith('/routes')) { routeReads++; data={routes:configuredRoutes}; }
+      else if(url.pathname.endsWith('/twitch/ingests')) { twitchReads++; data=twitchIngests; }
+      else if(url.pathname.endsWith('/metrics')) { if (metricsFail) return routeRequest.fulfill({status:500,contentType:'application/json',body:'{}'}); data=metrics; }
       else if(url.pathname.includes('/lan')) { lanReads++; data={}; }
       else if(url.pathname.endsWith('/preferences')) {
         if (routeRequest.request().method() === 'POST') {
@@ -70,7 +76,41 @@ try {
         assert.equal(await page.locator('.lan-panel, .route-lan').count(), 0, `${lang}/${width}: nothing LAN while LAN input is off`);
         assert.equal(lanReads, 0, `${lang}/${width}: LAN view not read while LAN input is off`);
       }
-      if (current === 'dashboard' || current === 'routes') {
+      if (current === 'dashboard') {
+        // C-8: quiet engine resource line, separate from the delay state; hidden when unmeasured.
+        const line = page.locator('.engine-resources');
+        if (metricsFail) assert.equal(await line.count(), 0, `${lang}/${width}: no made-up metrics`);
+        else {
+          await line.waitFor({ state: 'visible', timeout: 3000 });
+          assert.equal(await line.innerText().then(text => text.replace(/\s+/g, ' ').trim()), lang === 'fr' ? 'Moteur CPU 0,3 % RAM 14 Mo Historique 1,2/2 Go' : 'Engine CPU 0.3% RAM 14 MB History 1.2/2 GB');
+          const box = await line.boundingBox();
+          assert.ok(box && box.x >= 0 && box.x + box.width <= width + 1, `${lang}/${width}: metrics inside viewport`);
+          assert.equal(await page.locator('.delay-stage .engine-resources').count(), 0, 'metrics stay outside the delay stage');
+        }
+      }
+      if (current === 'routes' && (width === 320 || width === 1440)) {
+        // C-7: Twitch is asked only on the explicit click; choosing a server fills the field.
+        assert.equal(twitchReads, 0, `${lang}/${width}: no Twitch request on page load`);
+        await page.locator('.route-card').filter({ hasText: 'Twitch' }).getByRole('button').last().click();
+        const dialog = page.getByRole('dialog');
+        const server = dialog.locator('input[placeholder="rtmps://server.example/app"]');
+        assert.equal(await server.inputValue(), 'rtmps://ingest.global-contribute.live-video.net/app');
+        assert.equal(twitchReads, 0, `${lang}/${width}: no Twitch request when the form opens`);
+        await dialog.getByRole('button', { name: lang === 'fr' ? 'Choisir un serveur Twitch' : 'Choose a Twitch server', exact: true }).click();
+        const paris = dialog.locator('.twitch-ingest').filter({ hasText: 'Europe (Paris)' });
+        await paris.waitFor({ state: 'visible', timeout: 3000 });
+        assert.match(await dialog.locator('.twitch-ingest').first().innerText(), lang === 'fr' ? /Recommandé par Twitch/ : /Recommended by Twitch/);
+        await paris.click();
+        assert.equal(await server.inputValue(), 'rtmps://euw30.contribute.live-video.net/app');
+        assert.equal(await paris.getAttribute('aria-pressed'), 'true');
+        await server.fill('rtmps://manual.example/app');
+        assert.equal(await paris.getAttribute('aria-pressed'), 'false', 'manual entry stays possible');
+        const list = await dialog.locator('.twitch-ingest-list').boundingBox();
+        assert.ok(list && list.x >= 0 && list.x + list.width <= width + 1, `${lang}/${width}: Twitch list inside viewport`);
+        assert.equal(twitchReads, 1);
+        await page.keyboard.press('Escape');
+        await dialog.waitFor({ state: 'detached', timeout: 3000 });
+      }      if (current === 'dashboard' || current === 'routes') {
         // C-3: the live OBS diagnostic badge is visible, labelled apart from the delay state.
         const badge = page.locator('.route-warnings-badge').first();
         assert.ok(await badge.isVisible(), `${lang}/${width}/${current}: warning badge`);

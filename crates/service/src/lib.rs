@@ -2,7 +2,9 @@
 pub mod api;
 pub mod diagnostics;
 pub mod engine;
+pub mod metrics;
 pub mod overlay;
+pub mod twitch;
 
 use fs2::FileExt;
 use open_delay_core::{Action, Command, CommandResult, Config, Controller};
@@ -41,6 +43,10 @@ pub struct Service {
     pub diagnostics: Arc<Mutex<std::collections::VecDeque<DiagnosticEntry>>>,
     /// LAN ingest state of this running engine (C-6, SEC2).
     pub lan: Arc<LanState>,
+    /// Twitch ingest directory, read only on an explicit request (C-7).
+    pub twitch: Arc<twitch::IngestDirectory>,
+    /// CPU/RAM of the process running the engine (C-8).
+    pub metrics: Arc<metrics::ProcessMetrics>,
 }
 
 /// Refused LAN publishers are logged at most once per address and window.
@@ -619,6 +625,8 @@ async fn start_with_config(
         )?)),
         diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         lan: Arc::new(LanState::new(lan_bound)),
+        twitch: Default::default(),
+        metrics: Default::default(),
     };
     let runtime_path = data_dir.join("runtime.json");
     std::fs::write(
