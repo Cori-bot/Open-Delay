@@ -18,9 +18,11 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--ffmpeg', required=True, type=Path)
 parser.add_argument('--service', type=Path, default=Path('target/debug/open-delay-service.exe'))
 parser.add_argument('--mode', choices=['instant', 'overlay'], default='instant')
+parser.add_argument('--bframes', type=int, default=0,
+    help='B-frames between references in the fixture (x264 -bf); 2 mirrors OBS/x264 main/high')
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
-run = root / '.local/media-tests' / (args.mode + '-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
+run = root / '.local/media-tests' / (args.mode + (f'-bf{args.bframes}' if args.bframes else '') + '-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
 run.mkdir(parents=True)
 ffmpeg = str(args.ffmpeg.resolve())
 ffprobe = str(args.ffmpeg.resolve().with_name('ffprobe.exe' if os.name == 'nt' else 'ffprobe'))
@@ -45,7 +47,7 @@ def api(path, body=None):
 
 def packets(path):
     completed = subprocess.run([ffprobe, '-v', 'error', '-show_packets', '-show_data_hash', 'sha256',
-        '-show_entries', 'packet=stream_index,dts_time,data_hash', '-of', 'json', str(path)],
+        '-show_entries', 'packet=stream_index,dts_time,pts_time,data_hash', '-of', 'json', str(path)],
         capture_output=True, check=True, creationflags=flags)
     return json.loads(completed.stdout)['packets']
 
@@ -62,13 +64,23 @@ def analyze(reference, capture):
     mappings = collections.defaultdict(list)
     unmatched = 0
     regressions = 0
+    non_increasing = 0
     last = {}
+    video_pts = collections.Counter()
+    reordered = 0
     ambiguous = 0
     for packet in packets(capture):
         stream, dts = capture_types[packet['stream_index']], float(packet['dts_time'])
         if stream in last and dts < last[stream]:
             regressions += 1
+        # FLV/RTMP muxers (FFmpeg, platforms) require strictly increasing DTS per track.
+        if stream in last and dts <= last[stream]:
+            non_increasing += 1
         last[stream] = dts
+        if stream == 'video' and packet.get('pts_time') is not None:
+            pts = round(float(packet['pts_time']), 3)
+            video_pts[pts] += 1
+            reordered += pts != round(dts, 3)
         matches = source.get((stream, packet['data_hash']), [])
         if not matches:
             unmatched += 1
@@ -96,7 +108,10 @@ def analyze(reference, capture):
             offsets.append(abs((a['output'] - a['source']) - (v['output'] - v['source'])))
     decoded = subprocess.run([ffmpeg, '-v', 'error', '-i', str(capture), '-f', 'null', '-'], capture_output=True, creationflags=flags)
     (run / 'decode.log').write_bytes(decoded.stderr)
+    duplicate_pts = sorted(pts for pts, count in video_pts.items() if count > 1)
     result = {'unmatched_payloads': unmatched, 'dts_regressions': regressions,
+        'dts_non_increasing': non_increasing, 'duplicate_video_pts': duplicate_pts[:20],
+        'reordered_video_packets': reordered,
         'ambiguous_payloads': ambiguous, 'unique_video': len(video), 'unique_audio': len(audio),
         'video_jumps': jumps, 'max_av_mapping_offset_s': max(offsets, default=None),
         'audio_jumps':audio_jumps,'max_av_cut_offset_s':max(cut_offsets,default=None),
@@ -105,6 +120,8 @@ def analyze(reference, capture):
     (run / 'mappings.json').write_text(json.dumps(mappings))
     assert video and audio, 'No uniquely matched A/V packets'
     assert unmatched == 0 and regressions == 0 and decoded.returncode == 0 and not decoded.stderr, result
+    assert non_increasing == 0 and not duplicate_pts, result
+    assert not args.bframes or reordered, 'Fixture has no B-frames (PTS == DTS everywhere)'
     assert any(j['source_delta'] < -2 for j in jumps), 'No replay observed'
     assert any(j['source_delta'] > 2 for j in jumps), 'No live-return observed'
     assert offsets and max(offsets) < .08, 'A/V source timeline alignment exceeds 80ms'
@@ -117,7 +134,7 @@ try:
     drawtext = "drawtext=fontfile='C\\:/Windows/Fonts/consola.ttf':text='%{n}':x=20:y=20:fontsize=32:fontcolor=white:box=1:boxcolor=black@0.7" if os.name == 'nt' else "drawtext=text='%{n}':x=20:y=20:fontsize=32:fontcolor=white"
     generated = subprocess.run([ffmpeg, '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30',
         '-f', 'lavfi', '-i', 'aevalsrc=0.12*sin(2*PI*(260*t+13*t*t))|0.12*sin(2*PI*(390*t+19*t*t)):s=48000',
-        '-t', '27', '-vf', drawtext, '-c:v', 'libx264', '-preset', 'ultrafast', '-b:v', '1500k', '-g', '30', '-bf', '0',
+        '-t', '27', '-vf', drawtext, '-c:v', 'libx264', '-preset', 'ultrafast', '-b:v', '1500k', '-g', '30', '-bf', str(args.bframes),
         '-c:a', 'aac', '-b:a', '128k', '-f', 'flv', str(fixture)], capture_output=True, creationflags=flags)
     (run / 'fixture.log').write_bytes(generated.stderr)
     assert generated.returncode == 0, generated.stderr.decode(errors='replace')

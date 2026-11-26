@@ -1387,6 +1387,8 @@ struct Playback {
     anchor_wall: Instant,
     last_output: u64,
     last_by_type: HashMap<u8, u64>,
+    /// Highest presentation time (DTS + composition offset) sent for video.
+    last_video_pts: Option<i64>,
     requested_delay: u64,
     last_output_source: Option<u64>,
     unapplied_revision: Option<u64>,
@@ -1403,6 +1405,7 @@ impl Playback {
             anchor_wall: Instant::now(),
             last_output: 0,
             last_by_type: HashMap::new(),
+            last_video_pts: None,
             requested_delay: 0,
             last_output_source: None,
             unapplied_revision: None,
@@ -1440,15 +1443,48 @@ impl Playback {
         }
         Ok(())
     }
-    fn next_anchor(&self, cadence: &HashMap<u8, TrackCadence>) -> u64 {
+    /// Output DTS of the keyframe opening a new segment; every packet of the
+    /// segment then keeps its source offset to it, so A/V sync is preserved.
+    ///
+    /// - It advances from the last video DTS by whole source frame intervals:
+    ///   the output stays on the source frame grid, so a frame never lands on
+    ///   its neighbour's tick in a receiver's 1/fps timebase (FFmpeg CFR
+    ///   output, platform transcoders). Any other offset (e.g. one driven by
+    ///   the audio clock) makes every third 30fps frame share a tick.
+    /// - The old segment may stop mid-GOP after a reference frame displayed
+    ///   up to the B-frame reorder depth later; the keyframe's presentation
+    ///   time (`anchor + keyframe_cts`) must come at least one frame after
+    ///   every presentation time already sent. A closed GOP presents nothing
+    ///   before its keyframe, so the new segment cannot repeat a PTS.
+    /// - Audio restarts at least one audio frame after its last output.
+    fn next_anchor(&self, cadence: &HashMap<u8, TrackCadence>, keyframe_cts: i64) -> u64 {
         if self.cursor.is_none() {
             return 0;
         }
-        let mut anchor = self.last_output.saturating_add(1);
-        for kind in [rtmp::VIDEO, rtmp::AUDIO] {
-            if let Some(last) = self.last_by_type.get(&kind) {
-                let spacing = cadence.get(&kind).map(TrackCadence::spacing).unwrap_or(1);
-                anchor = anchor.max(last.saturating_add(spacing));
+        let spacing = |kind| cadence.get(&kind).map(TrackCadence::spacing).unwrap_or(1);
+        let mut floor = self.last_output.saturating_add(1);
+        if let Some(last) = self.last_by_type.get(&rtmp::AUDIO) {
+            floor = floor.max(last.saturating_add(spacing(rtmp::AUDIO)));
+        }
+        let Some(&video) = self.last_by_type.get(&rtmp::VIDEO) else {
+            return floor;
+        };
+        if let Some(pts) = self.last_video_pts {
+            // Grid values differ by ~0 or by >= one frame (+/-2 ms of
+            // millisecond rounding); half a frame separates the two cases.
+            let gap = spacing(rtmp::VIDEO).div_ceil(2) as i64;
+            floor = floor.max(u64::try_from(pts + gap - keyframe_cts).unwrap_or(0));
+        }
+        let intervals = cadence
+            .get(&rtmp::VIDEO)
+            .map(|track| track.intervals.iter().copied().collect::<Vec<_>>())
+            .filter(|intervals| !intervals.is_empty())
+            .unwrap_or_else(|| vec![1]);
+        let mut anchor = video;
+        for step in intervals.iter().cycle() {
+            anchor = anchor.saturating_add(*step);
+            if anchor >= floor {
+                break;
             }
         }
         anchor
@@ -1713,12 +1749,14 @@ async fn play_connected(
                     } => (None, requested_delay),
                     Pending::Initial => (None, 0),
                 };
+                let keyframe = service.history.read(packet.sequence).await?;
                 state.anchor_source = packet.timestamp_ms;
                 state.anchor_output = state.next_anchor(
                     &media
                         .lock()
                         .map_err(|_| Fault("Media state unavailable"))?
                         .cadence,
+                    composition_offset(packet.type_id, &keyframe),
                 );
                 state.anchor_wall = Instant::now();
                 let configs = {
@@ -1738,20 +1776,32 @@ async fn play_connected(
                         .await
                         .map_err(|_| PlaybackFailure::Upstream(Fault(UPSTREAM_TRANSPORT_FAILED)))?;
                 }
-                Some((revision, delay))
+                Some((keyframe, revision, delay))
             } else {
                 None
+            };
+            let coded =
+                matches!(packet.type_id, rtmp::AUDIO | rtmp::VIDEO) && !packet.configuration;
+            let last = state.last_by_type.get(&packet.type_id).copied();
+            let Some(timestamp) = output_timestamp(
+                state.anchor_source,
+                state.anchor_output,
+                packet.timestamp_ms,
+                coded,
+                last,
+            ) else {
+                state.cursor = Some(packet.sequence);
+                continue;
             };
             let delta = packet.timestamp_ms.saturating_sub(state.anchor_source);
             let deadline = state.anchor_wall + Duration::from_millis(delta);
             if !reanchor && deadline > Instant::now() {
                 break;
             }
-            let payload = service.history.read(packet.sequence).await?;
-            let timestamp = state
-                .anchor_output
-                .saturating_add(delta)
-                .max(*state.last_by_type.get(&packet.type_id).unwrap_or(&0));
+            let (payload, transition) = match transition {
+                Some((keyframe, revision, delay)) => (keyframe, Some((revision, delay))),
+                None => (service.history.read(packet.sequence).await?, None),
+            };
             let message = Message {
                 csid: packet.csid,
                 timestamp: timestamp as u32,
@@ -1770,7 +1820,13 @@ async fn play_connected(
             batch_full = index == PACKETS_PER_BATCH;
             state.cursor = Some(packet.sequence);
             state.last_output = state.last_output.max(timestamp);
-            state.last_by_type.insert(packet.type_id, timestamp);
+            if !packet.configuration {
+                state.last_by_type.insert(packet.type_id, timestamp);
+            }
+            if coded && packet.type_id == rtmp::VIDEO {
+                let pts = timestamp as i64 + composition_offset(packet.type_id, &payload);
+                state.last_video_pts = Some(state.last_video_pts.map_or(pts, |last| last.max(pts)));
+            }
             if matches!(packet.type_id, rtmp::AUDIO | rtmp::VIDEO) && !packet.configuration {
                 state.last_output_source = Some(packet.timestamp_ms);
             }
@@ -1808,6 +1864,39 @@ async fn play_connected(
                 service.publish();
             }
         }
+    }
+}
+
+/// Output DTS of a packet in the segment anchored at `anchor_source` ->
+/// `anchor_output`: the source offset is kept unchanged for every track, so
+/// a segment is as monotonic as its source and A/V sync is preserved.
+/// `None` drops coded media older than the cut keyframe but interleaved after
+/// it (RTMP has no cross-track order): it belongs to the previous segment's
+/// interval, and stacking it on the anchor repeated that track's DTS.
+/// Metadata and configuration keep the former clamping.
+fn output_timestamp(
+    anchor_source: u64,
+    anchor_output: u64,
+    source: u64,
+    coded: bool,
+    last: Option<u64>,
+) -> Option<u64> {
+    let last = last.unwrap_or(0);
+    match source.checked_sub(anchor_source) {
+        Some(delta) => Some(anchor_output.saturating_add(delta).max(last)),
+        None if coded => None,
+        None => Some(anchor_output.max(last)),
+    }
+}
+
+/// AVC composition time offset (PTS - DTS, signed 24-bit) of a coded video
+/// message; zero for anything else (Enhanced RTMP is refused at ingest).
+fn composition_offset(type_id: u8, payload: &[u8]) -> i64 {
+    match payload {
+        [header, 1, a, b, c, ..] if type_id == rtmp::VIDEO && header & 0x0f == 7 => {
+            i64::from(i32::from_be_bytes([*a, *b, *c, 0]) >> 8)
+        }
+        _ => 0,
     }
 }
 
@@ -2071,11 +2160,13 @@ mod tests {
     }
     #[test]
     fn segment_anchor_preserves_whole_frame_spacing_and_shared_av_clock() {
+        let tick = |ms: u64| (ms * 30 + 500) / 1000;
         let mut state = Playback::new();
         state.cursor = Some(100);
-        state.last_output = 7990;
-        state.last_by_type.insert(rtmp::VIDEO, 7980);
-        state.last_by_type.insert(rtmp::AUDIO, 7990);
+        state.last_output = 8028;
+        // Frame 240 of a 30fps source; audio ran 28 ms further.
+        state.last_by_type.insert(rtmp::VIDEO, 8000);
+        state.last_by_type.insert(rtmp::AUDIO, 8028);
         let mut video = TrackCadence::default();
         for source in [0, 33, 67, 100, 133, 167] {
             video.observe(source);
@@ -2085,13 +2176,45 @@ mod tests {
             audio.observe(source);
         }
         let cadence = HashMap::from([(rtmp::VIDEO, video), (rtmp::AUDIO, audio)]);
-        let next = state.next_anchor(&cadence);
-        assert_eq!(next, 8014);
-        assert!(next - state.last_by_type[&rtmp::VIDEO] >= 34);
-        assert!(next - state.last_by_type[&rtmp::AUDIO] >= 22);
-        // Unlike last_output+1, both video frames map to distinct 30fps ticks.
-        assert!((next as f64 * 30.0 / 1000.0).round() > (7980.0_f64 * 30.0 / 1000.0).round());
-        assert_eq!(Playback::new().next_anchor(&cadence), 0);
+        let next = state.next_anchor(&cadence, 0);
+        assert!(next >= state.last_by_type[&rtmp::AUDIO] + 22);
+        // Whole frames past the last video frame, not audio-clock driven:
+        // the former anchor 8050 sat half a frame off the grid, and a frame
+        // 33 ms later then fell on the same 1/30 s tick (`392 >= 392`).
+        assert_eq!(tick(8050), tick(8050 + 33));
+        assert_eq!(next, 8067);
+        assert_eq!(tick(next), tick(8000) + 2);
+        assert_ne!(tick(next), tick(next + 33));
+        assert_eq!(Playback::new().next_anchor(&cadence, 0), 0);
+
+        // F1: the old segment stopped mid-GOP after a P-frame shown 134 ms
+        // after its DTS; a keyframe with a 67 ms reorder offset must present
+        // one frame after it, not at 8067 + 67 = 8134 (duplicate PTS).
+        state.last_video_pts = Some(8134);
+        let next = state.next_anchor(&cadence, 67);
+        assert_eq!(next, 8100);
+        assert_eq!(tick(next + 67), tick(8134) + 1);
+    }
+    #[test]
+    fn segment_mapping_never_repeats_a_track_dts() {
+        // Keyframe at source 1000 anchored at output 5000.
+        let map = |source, coded, last| output_timestamp(1000, 5000, source, coded, last);
+        assert_eq!(map(1021, true, Some(4990)), Some(5021));
+        // Audio older than the keyframe but sent after it is dropped instead
+        // of being stacked on the anchor (two such packets shared its DTS).
+        assert_eq!(map(979, true, Some(4990)), None);
+        assert_eq!(map(958, true, None), None);
+        assert_eq!(map(1000, true, Some(4990)), Some(5000));
+        // Metadata keeps the former clamping.
+        assert_eq!(map(979, false, Some(4990)), Some(5000));
+        assert_eq!(map(1001, false, Some(5003)), Some(5003));
+        assert_eq!(composition_offset(rtmp::VIDEO, &[0x27, 1, 0, 0, 67]), 67);
+        assert_eq!(
+            composition_offset(rtmp::VIDEO, &[0x27, 1, 0xff, 0xff, 0xdf]),
+            -33
+        );
+        assert_eq!(composition_offset(rtmp::VIDEO, &[0x17, 0, 0, 0, 67]), 0);
+        assert_eq!(composition_offset(rtmp::AUDIO, &[0xaf, 1, 0, 0, 67]), 0);
     }
     #[test]
     fn timestamp_wrap_and_audio_video_interleave_preserve_source_clock() {

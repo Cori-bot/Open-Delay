@@ -1534,3 +1534,196 @@ async fn s4_poisoned_controller_keeps_admission_and_dispatch_running() {
     );
     h.shutdown().await;
 }
+
+/// One A/V message received by the B-frame recorder platform.
+#[derive(Debug, Clone, Copy)]
+struct Timed {
+    type_id: u8,
+    /// Output DTS (RTMP message timestamp).
+    dts: u64,
+    /// AVC composition time offset (PTS - DTS); zero for audio.
+    cts: u64,
+    /// Source DTS embedded by the publisher.
+    source: u64,
+}
+
+const FPS: u64 = 30;
+/// Closed GOP of 15 frames with two B-frames between references, like
+/// x264 `-bf 2` (decode order I0 P3 B1 B2 P6 B4 B5 ... P14 B13).
+const GOP: u64 = 15;
+
+fn gop_decode_order() -> Vec<u64> {
+    let mut order = vec![0];
+    let mut next = 1;
+    while next < GOP {
+        let reference = (next + 2).min(GOP - 1);
+        order.push(reference);
+        order.extend(next..reference);
+        next = reference + 1;
+    }
+    order
+}
+fn frame_ms(index: u64) -> u64 {
+    (index * 1000 + FPS / 2) / FPS
+}
+/// Video at decode slot `slot`: millisecond DTS/PTS rounded like an encoder
+/// with a two-frame reorder delay, CTS carried in the AVC header.
+fn bframe_video(slot: u64, order: &[u64]) -> (Message, u64) {
+    let display = slot / GOP * GOP + order[(slot % GOP) as usize];
+    let (dts, pts) = (frame_ms(slot), frame_ms(display + 2));
+    let cts = pts - dts;
+    let mut payload = vec![
+        if slot.is_multiple_of(GOP) { 0x17 } else { 0x27 },
+        1,
+        (cts >> 16) as u8,
+        (cts >> 8) as u8,
+        cts as u8,
+    ];
+    payload.extend_from_slice(&dts.to_be_bytes());
+    (media(rtmp::VIDEO, dts as u32, payload), dts)
+}
+fn tagged_audio(index: u64) -> (Message, u64) {
+    let ts = (index * 1024 * 1000 + 24_000) / 48_000;
+    let mut payload = vec![0xaf, 1];
+    payload.extend_from_slice(&ts.to_be_bytes());
+    (media(rtmp::AUDIO, ts as u32, payload), ts)
+}
+
+/// F1: every seek / go-live re-anchor of a B-frame stream keeps, per track,
+/// strictly increasing output DTS, unique video PTS that never fall on the
+/// same 1/fps tick (what FFmpeg's CFR timebase and platforms require) and
+/// the same output-minus-source offset for audio and video.
+#[tokio::test]
+async fn f1_reanchoring_a_bframe_stream_keeps_monotonic_dts_and_unique_pts() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = service(dir.path(), upstream.local_addr().unwrap());
+    let (ingest, server) = start_ingest(&service).await;
+    let received = Arc::new(Mutex::new(Vec::<Timed>::new()));
+    let log = received.clone();
+    let platform = tokio::spawn(async move {
+        let (mut reader, _writer) = accept_publish(&upstream, None).await;
+        while let Ok(message) = reader.read_message().await {
+            let coded = match message.type_id {
+                rtmp::VIDEO => is_coded_video(&message),
+                rtmp::AUDIO => message.payload.len() > 2 && message.payload[1] == 1,
+                _ => false,
+            };
+            if !coded {
+                continue;
+            }
+            let (cts, tag) = if message.type_id == rtmp::VIDEO {
+                let p = &message.payload;
+                (
+                    u64::from(p[2]) << 16 | u64::from(p[3]) << 8 | u64::from(p[4]),
+                    5,
+                )
+            } else {
+                (0, 2)
+            };
+            log.lock().unwrap().push(Timed {
+                type_id: message.type_id,
+                dts: u64::from(message.timestamp),
+                cts,
+                source: u64::from_be_bytes(message.payload[tag..tag + 8].try_into().unwrap()),
+            });
+        }
+    });
+    let mut writer = publish(ingest).await;
+    send(&mut writer, video_config()).await;
+    send(&mut writer, audio_config()).await;
+    let order = gop_decode_order();
+    let execute = |id: &str, action: Action| {
+        service.lock_controller().execute(Command {
+            id: id.into(),
+            route_ids: None,
+            action,
+        })
+    };
+    // Audio is sent 40 ms behind video, so packets older than a keyframe
+    // follow it in arrival order (legal RTMP: no cross-track ordering).
+    const AUDIO_LAG: u64 = 40;
+    let schedule = [
+        (1200, "seek1", Action::SetDelay { delay_ms: 800 }),
+        (2400, "seek2", Action::SetDelay { delay_ms: 1500 }),
+        (3600, "live", Action::GoLive),
+    ];
+    let (mut slot, mut audio, mut done) = (0u64, 0u64, 0usize);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(4800) {
+        let (video_message, video_at) = bframe_video(slot, &order);
+        let (audio_message, audio_ts) = tagged_audio(audio);
+        let audio_at = audio_ts + AUDIO_LAG;
+        let (message, at) = if video_at <= audio_at {
+            slot += 1;
+            (video_message, video_at)
+        } else {
+            audio += 1;
+            (audio_message, audio_at)
+        };
+        tokio::time::sleep_until(started + Duration::from_millis(at)).await;
+        send(&mut writer, message).await;
+        if let Some((when, id, action)) = schedule.get(done) {
+            if at >= *when {
+                assert!(execute(id, action.clone()).success, "{id} refused");
+                done += 1;
+            }
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let frames = received.lock().unwrap().clone();
+    let (video, sound): (Vec<Timed>, Vec<Timed>) = frames
+        .iter()
+        .partition(|frame| frame.type_id == rtmp::VIDEO);
+    assert!(video.len() > 60 && sound.len() > 100, "too little output");
+    let jumps: Vec<i64> = video
+        .windows(2)
+        .map(|pair| pair[1].source as i64 - pair[0].source as i64)
+        .filter(|jump| jump.abs() > 300)
+        .collect();
+    assert!(
+        jumps.iter().filter(|jump| **jump < 0).count() >= 2 && jumps.iter().any(|jump| *jump > 0),
+        "expected two replays and one live return, source jumps {jumps:?}"
+    );
+    for (name, track) in [("video", &video), ("audio", &sound)] {
+        for pair in track.windows(2) {
+            assert!(
+                pair[1].dts > pair[0].dts,
+                "{name} output DTS not strictly increasing: {:?} then {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+    let mut pts: Vec<u64> = video.iter().map(|frame| frame.dts + frame.cts).collect();
+    pts.sort_unstable();
+    for pair in pts.windows(2) {
+        assert_ne!(pair[0], pair[1], "two frames share PTS {}", pair[0]);
+        let tick = |ms: u64| (ms * FPS + 500) / 1000;
+        assert_ne!(
+            tick(pair[0]),
+            tick(pair[1]),
+            "frames at PTS {} and {} ms share one 1/{FPS} s tick",
+            pair[0],
+            pair[1]
+        );
+    }
+    let offsets: std::collections::HashSet<i64> = video
+        .iter()
+        .map(|frame| frame.dts as i64 - frame.source as i64)
+        .collect();
+    for frame in &sound {
+        let offset = frame.dts as i64 - frame.source as i64;
+        assert!(
+            offsets.contains(&offset),
+            "audio {frame:?} uses output offset {offset} ms that no video segment uses {offsets:?}"
+        );
+    }
+    service.shutdown.cancel();
+    drop(writer);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+    platform.abort();
+}
