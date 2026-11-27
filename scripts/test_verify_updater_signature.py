@@ -201,6 +201,42 @@ class ReleaseSignatureTests(unittest.TestCase):
             self.assertEqual(v.main(args), 1)
         self.assertIn("FAILED", err.getvalue())
 
+    def resign(self, trusted):
+        self.sig = self.key.tauri_sig(self.data, trusted=trusted)
+        self.signature.write_text(self.sig, encoding="utf-8")
+        self.latest.write_text(json.dumps(latest_for(self.sig)), encoding="utf-8")
+
+    def test_trusted_comment_must_name_the_file(self):
+        # TR4: real Tauri .sig files (dist/*.sig) carry file: and version:.
+        self.resign(f"timestamp:1\tversion:{VERSION}")
+        self.assertRejected("file")
+
+    def test_trusted_comment_must_name_the_version(self):
+        self.resign(f"timestamp:1\tfile:{INSTALLER}")
+        self.assertRejected("version")
+
+    def test_trusted_comment_for_another_version_fails(self):
+        self.resign(f"timestamp:1\tfile:{INSTALLER}\tversion:0.1.0")
+        self.assertRejected("0.1.0")
+
+    def test_cli_reports_malformed_inputs_as_failed(self):
+        # TR4: unexpected shapes (TypeError, AttributeError, ...) are a FAILED verification, exit 1.
+        cases = {
+            "config plugins is a list": lambda: self.config.write_text('{"plugins": []}', encoding="utf-8"),
+            "pubkey is a number": lambda: self.config.write_text('{"plugins": {"updater": {"pubkey": 5}}}', encoding="utf-8"),
+            "latest.json is a list": lambda: self.latest.write_text("[]", encoding="utf-8"),
+            "signature is not UTF-8": lambda: self.signature.write_bytes(b"\xff\xfe\x00"),
+        }
+        for label, corrupt in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                corrupt()
+                args = ["--config", str(self.config), "--installer", str(self.installer),
+                        "--latest", str(self.latest), "--version", VERSION, "--repository", REPOSITORY]
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(v.main(args), 1)
+                self.assertIn("FAILED", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

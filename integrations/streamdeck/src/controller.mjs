@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { buttonState, commandFor, parseStreamDeckEvent, StatusCursor, EngineChangedError } from './client.mjs';
+import { buttonState, commandFor, parseStreamDeckEvent, StatusCursor, EngineChangedError, CommandOutcomeUncertainError } from './client.mjs';
 
 // Actions that need an engine capability (K6): absent capability → N/A, nothing sent.
 const GATED = { 'dev.opendelay.dump': 'dump', 'dev.opendelay.panic': 'panic' };
 const ERR = { title: 'ERR', active: false };
 const UNSUPPORTED = { title: 'N/A', active: false };
 const PENDING = { title: '...', active: false };
+const UNCERTAIN = { title: '?', active: false };
 const defaultSleep = ms => new Promise(resolve => setTimeout(resolve, ms).unref());
 const describe = error => error?.message ?? String(error);
 
@@ -25,6 +26,8 @@ export function createPlugin({
   let supported = {};
   let capabilitiesEpoch = -1;
   let lastFeedError = '';
+  let capabilitiesRead = null;
+  const epochOf = value => client.epochOf?.(value) ?? client.epoch;
 
   const alert = context => send({ event: 'showAlert', context });
   function render(context, state) {
@@ -38,9 +41,15 @@ export function createPlugin({
     if (failing) return ERR;
     // A status from a previous engine instance is never shown as current (F2).
     if (!lastStatus || statusEpoch !== client.epoch) return PENDING;
-    if (GATED[entry.action] && supported[GATED[entry.action]] !== true) return UNSUPPORTED;
+    const capability = GATED[entry.action];
+    if (capability && supported[capability] !== true) return UNSUPPORTED;
+    // TR1: capabilities of a previous instance are not shown as current.
+    if (capability && capabilitiesEpoch !== client.epoch) return PENDING;
+    return display(context, entry, lastStatus);
+  }
+  function display(context, entry, status) {
     try {
-      const state = buttonState(lastStatus, entry.settings);
+      const state = buttonState(status, entry.settings);
       entry.renderError = '';
       return state;
     } catch (error) {
@@ -53,13 +62,15 @@ export function createPlugin({
   }
   function renderAll() { for (const [context, entry] of contexts) render(context, stateFor(context, entry)); }
   function healthy() { failing = false; }
-  function accept(status) {
-    if (!cursor.accept(status, client.epoch)) return;
-    lastStatus = status; statusEpoch = client.epoch;
+  // TR4: a status is filed under the epoch it was fetched in, not the current one.
+  function accept(status, epoch = epochOf(status)) {
+    if (!cursor.accept(status, epoch)) return false;
+    lastStatus = status; statusEpoch = epoch;
     const capabilities = status.capabilities;
     if (capabilities && typeof capabilities === 'object' && !Array.isArray(capabilities)) {
-      supported = capabilities; capabilitiesEpoch = client.epoch;
+      supported = capabilities; capabilitiesEpoch = epoch;
     }
+    return true;
   }
   function failure(error) {
     if (error instanceof EngineChangedError) return;
@@ -70,13 +81,25 @@ export function createPlugin({
     }
     renderAll();
   }
-  async function checkCapabilities(force = false) {
-    if (!force && capabilitiesEpoch === client.epoch) return supported;
-    capabilitiesEpoch = client.epoch;
-    try { supported = await client.capabilities(); } catch (error) {
-      if (!(error instanceof EngineChangedError)) log.error('Open-Delay: cannot read engine capabilities:', error);
-    }
-    return supported;
+  // TR1: the capability epoch only moves after a successful read. A failed read leaves this
+  // instance's capabilities unknown, i.e. unsupported, and the next key press or status retries.
+  // Resolves to the capability map, or null when it could not be read.
+  function checkCapabilities(force = false) {
+    if (!force && capabilitiesEpoch === client.epoch) return Promise.resolve(supported);
+    capabilitiesRead ??= (async () => {
+      try {
+        const capabilities = await client.capabilities();
+        const epoch = epochOf(capabilities);
+        if (epoch !== client.epoch) return null; // read from an instance that is gone
+        supported = capabilities; capabilitiesEpoch = epoch;
+        return supported;
+      } catch (error) {
+        if (capabilitiesEpoch !== client.epoch) supported = {};
+        if (!(error instanceof EngineChangedError)) log.error('Open-Delay: cannot read engine capabilities:', error);
+        return null;
+      } finally { capabilitiesRead = null; }
+    })();
+    return capabilitiesRead;
   }
   async function refreshCapabilitiesIfNeeded() {
     if (capabilitiesEpoch === client.epoch || ![...contexts.values()].some(entry => GATED[entry.action])) return;
@@ -84,7 +107,9 @@ export function createPlugin({
     renderAll();
   }
   async function received(status) {
-    healthy(); accept(status); renderAll();
+    // TR4: only a status actually taken as current clears the failure state.
+    if (accept(status)) healthy();
+    renderAll();
     await refreshCapabilitiesIfNeeded();
   }
   // Propagates transport errors: callers decide how a failure is shown.
@@ -98,18 +123,30 @@ export function createPlugin({
     entry.busy = true;
     try {
       const capability = GATED[entry.action];
-      if (capability && (supported[capability] !== true || capabilitiesEpoch !== client.epoch)
-          && (await checkCapabilities(true))[capability] !== true) {
-        render(message.context, UNSUPPORTED);
-        return;
+      if (capability && (supported[capability] !== true || capabilitiesEpoch !== client.epoch)) {
+        const capabilities = await checkCapabilities(true);
+        if (capabilities?.[capability] !== true) {
+          render(message.context, UNSUPPORTED);
+          if (!capabilities) alert(message.context); // unknown, not known-absent
+          return;
+        }
       }
       const command = commandFor(entry.action, entry.settings, uuid());
       if (command) {
         const result = await client.command(command);
-        await received(result.status);
+        // TR2: answered by the targeted instance after the session moved on: show the result on
+        // this key without filing a previous session's status as current.
+        if (result.stale) render(message.context, display(message.context, entry, result.status));
+        else await received(result.status);
         if (!result.success) alert(message.context);
       } else await refresh();
     } catch (error) {
+      if (error instanceof CommandOutcomeUncertainError) {
+        log.warn(`Open-Delay: ${entry.action} outcome uncertain (engine instance changed); not retried`);
+        render(message.context, UNCERTAIN);
+        alert(message.context);
+        return;
+      }
       log.error(`Open-Delay: ${entry.action} failed:`, error);
       render(message.context, ERR);
       alert(message.context);

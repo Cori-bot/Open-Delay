@@ -14,6 +14,8 @@ import subprocess
 import time
 import urllib.request
 
+from e2e_cleanup import Cleanup, remove_history_rings, request_shutdown, stop_process
+
 parser = argparse.ArgumentParser()
 parser.add_argument('--ffmpeg', required=True, type=Path)
 parser.add_argument('--service', type=Path, default=Path('target/debug/open-delay-service.exe'))
@@ -47,15 +49,6 @@ def spawn(name, argv):
     processes.append(proc)
     return proc
 
-
-def remove_history_rings(state):
-    # The engine removes its ring on a graceful stop; a killed one leaves it.
-    # Only this run's own state directory, only the engine's ring files.
-    for ring in state.glob('history-*.ring'):
-        try:
-            ring.unlink()
-        except OSError as error:
-            print('History ring not removed:', ring.name, type(error).__name__, flush=True)
 
 def api(path, body=None):
     request = urllib.request.Request(base + '/api/v1' + path,
@@ -268,17 +261,14 @@ try:
     result = analyze(fixture, run / 'capture.flv')
     print(json.dumps({'run':str(run),'result':result}),flush=True)
 finally:
+    # TR3/TR4: each step runs even if a previous one failed; a refused shutdown fails the run.
+    report = lambda line: print(line, flush=True)
+    cleanup = Cleanup(report)
     if base and token:
-        try:
-            api('/shutdown', {'force': True})
-        except Exception as error:
-            print('Graceful shutdown request failed:', type(error).__name__, flush=True)
+        cleanup.step('graceful_shutdown', request_shutdown, lambda: api('/shutdown', {'force': True}), report)
     for proc in reversed(processes):
-        try:
-            proc.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
-            proc.wait(timeout=5)
+        cleanup.step(f'stop {Path(proc.args[0]).name}', stop_process, proc, Path(proc.args[0]).name, report, wait=15)
     for log in logs:
-        log.close()
-    remove_history_rings(run / 'state')
+        cleanup.step('close log', log.close)
+    cleanup.step('remove_history_rings', remove_history_rings, run / 'state', report)
+    cleanup.finish()

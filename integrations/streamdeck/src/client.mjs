@@ -75,6 +75,12 @@ export class EngineChangedError extends Error {
   constructor() { super('Engine changed during request'); }
 }
 
+// TR2: a command reached an engine and was answered, but not by (or not provably by) the
+// instance it targeted. Its effect is unknown: never shown as a failure, never retried.
+export class CommandOutcomeUncertainError extends Error {
+  constructor(result) { super('Command answered by another engine instance: outcome uncertain'); this.result = result; }
+}
+
 export class StatusCursor {
   constructor() { this.epoch = -1; this.sequence = -1; }
   accept(status, epoch) {
@@ -124,7 +130,10 @@ export class OpenDelayClient {
     this.epoch = 0;
     this.pid = null;
     this.instanceId = null;
+    this.epochs = new WeakMap();
   }
+  // TR4: the epoch a value was fetched in (the one whose session sent the request).
+  epochOf(value) { return value && typeof value === 'object' ? this.epochs.get(value) : undefined; }
   // F2: forget everything tied to the current engine instance. The next request opens a new
   // session, and the epoch bump resets the status cursor and the capability cache.
   invalidate() {
@@ -138,6 +147,8 @@ export class OpenDelayClient {
       this.invalidate();
       throw new EngineChangedError();
     }
+    // TR4: an engine whose /session gives no identity is still bound to the first one it reports.
+    if (typeof instance === 'string' && !this.instanceId) this.instanceId = instance;
   }
   async discover() {
     const text = await this.readFileImpl(this.discoveryPath, 'utf8');
@@ -167,11 +178,14 @@ export class OpenDelayClient {
     this.sessionPromise = { base, epoch, promise };
     return promise;
   }
-  async request(endpoint, body) {
+  // Sends one request; the instance may have changed before the answer: callers check it.
+  async send(endpoint, body) {
     const base = await this.discover();
     const epoch = this.epoch;
     const token = await this.session(base);
+    // Instance changed before sending: nothing is sent.
     if (this.epoch !== epoch || this.base !== base) throw new EngineChangedError();
+    const target = this.instanceId;
     const response = await this.fetchImpl(`${base}/api/v1/${endpoint}`, {
       method: body === undefined ? 'GET' : 'POST', redirect: 'error', signal: AbortSignal.timeout(2000),
       headers: { Origin: base, 'X-OpenDelay-Token': token, 'Content-Type': 'application/json' },
@@ -181,13 +195,20 @@ export class OpenDelayClient {
     if (response.status === 401 && this.epoch === epoch && this.base === base) this.invalidate();
     if (!response.ok) throw new Error(`Local engine refused request (${response.status})`);
     const value = await response.json();
+    return { value, base, epoch, target };
+  }
+  async request(endpoint, body) {
+    const { value, base, epoch } = await this.send(endpoint, body);
     this.checkInstance(value, base, epoch);
+    if (value && typeof value === 'object') this.epochs.set(value, epoch);
     return value;
   }
   async capabilities() {
     const value = await this.request('diagnostics');
     const capabilities = value?.capabilities;
-    return capabilities && typeof capabilities === 'object' && !Array.isArray(capabilities) ? capabilities : {};
+    const result = capabilities && typeof capabilities === 'object' && !Array.isArray(capabilities) ? capabilities : {};
+    this.epochs.set(result, this.epochOf(value));
+    return result;
   }
   // Authenticated SSE subscription (`event: status`). Yields validated statuses, returns when the
   // engine closes the stream, throws on refusal, malformed data or idle timeout (missed keepalives).
@@ -232,6 +253,7 @@ export class OpenDelayClient {
               try { value = JSON.parse(data.join('\n')); } catch { throw new Error('Invalid event payload'); }
               if (!validStatus(value)) throw new Error('Invalid local status');
               this.checkInstance(value, base, epoch);
+              this.epochs.set(value, epoch);
               yield value;
             }
             event = ''; data = [];
@@ -261,8 +283,19 @@ export class OpenDelayClient {
   async command(body) {
     // Never automatically repeat a toggle after an ambiguous transport failure.
     // The same caller-supplied id can be reused explicitly for a deduplicated retry.
-    const result = await this.request('commands', body);
+    const { value: result, base, epoch, target } = await this.send('commands', body);
     if (!result || typeof result.success !== 'boolean' || !validStatus(result.status)) throw new Error('Invalid command response');
+    try {
+      this.checkInstance(result, base, epoch);
+    } catch (error) {
+      if (!(error instanceof EngineChangedError)) throw error;
+      // TR2: the session moved on during the call (e.g. the event stream closed), but the engine
+      // answered. If the answer comes from the instance the request targeted, it is the result.
+      const answered = result.status.instance_id ?? result.instance_id;
+      if (target && answered === target) return { ...result, stale: true };
+      throw new CommandOutcomeUncertainError(result);
+    }
+    this.epochs.set(result.status, epoch);
     return result;
   }
 }

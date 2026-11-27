@@ -13,6 +13,8 @@ import subprocess
 import time
 import urllib.request
 
+from e2e_cleanup import Cleanup, remove_history_rings, request_shutdown, stop_process
+
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--ffmpeg', required=True, type=Path)
@@ -47,15 +49,6 @@ def spawn(name, argv):
     record('process', name=name, pid=proc.pid)
     return proc
 
-
-def remove_history_rings(state):
-    # The engine removes its ring on a graceful stop; a killed one leaves it.
-    # Only this run's own state directory, only the engine's ring files.
-    for ring in state.glob('history-*.ring'):
-        try:
-            ring.unlink()
-        except OSError as error:
-            print('History ring not removed:', ring.name, type(error).__name__, flush=True)
 
 
 def api(path, body=None):
@@ -257,22 +250,15 @@ try:
     (run / 'summary.json').write_text(json.dumps(summary, indent=2))
     record('passed', **summary)
 finally:
+    # TR3/TR4: each step runs even if a previous one failed; a refused shutdown fails the run.
+    report = lambda line: record('cleanup_warning', detail=line)
+    cleanup = Cleanup(report)
     if base and token:
-        try:
-            api('/shutdown', {'force': True})
-        except Exception as error:
-            record('cleanup_warning', action='graceful_shutdown', error_type=type(error).__name__)
+        cleanup.step('graceful_shutdown', request_shutdown, lambda: api('/shutdown', {'force': True}), report)
     for name, proc in reversed(owned):
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
+        cleanup.step(f'stop {name}', stop_process, proc, name, report)
         record('process_exit', name=name, code=proc.returncode)
     for log in log_files:
-        log.close()
-    remove_history_rings(run / 'state')
+        cleanup.step('close log', log.close)
+    cleanup.step('remove_history_rings', remove_history_rings, run / 'state', report)
+    cleanup.finish()

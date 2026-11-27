@@ -161,3 +161,26 @@ test('command transport failure shows ERR and alerts', async () => {
   assert.equal(h.sent.filter(m => m.event === 'showAlert').length, 1);
   assert(h.errors.length >= 1);
 });
+
+test('TR4: a status refused by the cursor does not clear the failure state', async () => {
+  let next = () => status(5);
+  const h = harness({ status: async () => next(), events: async function* () { throw new Error('no stream'); } });
+  h.appear('key');
+  await h.plugin.refresh();
+  assert.equal(h.titles('key').at(-1), 'LIVE');
+  next = () => { throw new Error('connect ECONNREFUSED'); };
+  const run = h.plugin.run(); await settle(); h.plugin.stop(); await run;
+  assert.equal(h.titles('key').at(-1), 'ERR');
+  next = () => status(3); // older than what is displayed: rejected
+  await h.plugin.refresh();
+  assert.equal(h.titles('key').at(-1), 'ERR');
+});
+
+test('TR4: a status is filed under the epoch it was fetched in', async () => {
+  const fetched = new WeakMap();
+  const h = harness({ epochOf: value => fetched.get(value) });
+  h.client.status = async () => { const value = status(1); fetched.set(value, h.client.epoch); h.client.epoch += 1; return value; };
+  h.appear('key');
+  await h.plugin.refresh();
+  assert.notEqual(h.titles('key').at(-1), 'LIVE', 'a status of the previous epoch is not shown as current');
+});

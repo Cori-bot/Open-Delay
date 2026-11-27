@@ -5,7 +5,9 @@ third-party package. Checks, in order:
   1. the minisign public key and signature envelopes (key id, algorithm);
   2. the Ed25519 signature of the installer (``ED`` = BLAKE2b-512 prehash,
      legacy ``Ed`` = raw file);
-  3. the global signature binding the trusted comment to that signature;
+  3. the global signature binding the trusted comment to that signature, and that
+     the comment names this installer (``file:``) and a version (``version:``,
+     compared with --version when given);
   4. that latest.json names this version, the exact release URL of this
      installer, and carries the .sig content byte for byte.
 Any mismatch raises SignatureError; the CLI then exits non-zero.
@@ -177,10 +179,16 @@ def verify_release(config: Path, installer: Path, signature: Path, latest: Path 
     sig_content = signature.read_text(encoding="utf-8")
     result = verify_file(pubkey, sig_content, installer.read_bytes())
     # Tauri records the signed file name in the (now authenticated) trusted comment.
+    # Tauri .sig files (dist/*.sig) carry both `file:` and `version:`: a signature that does not
+    # name its file and version is not bound to this release and is refused.
     fields = dict(part.split(":", 1) for part in result["trusted_comment"].split("\t") if ":" in part)
-    if "file" in fields and fields["file"] != installer.name:
+    if "file" not in fields:
+        raise SignatureError("Trusted comment does not name the signed file")
+    if fields["file"] != installer.name:
         raise SignatureError(f"Signature was made for {fields['file']!r}, not {installer.name!r}")
-    if version and "version" in fields and fields["version"] != version:
+    if "version" not in fields:
+        raise SignatureError("Trusted comment does not name the signed version")
+    if version and fields["version"] != version:
         raise SignatureError(f"Signature was made for version {fields['version']!r}, not {version!r}")
     if latest is not None:
         if not version or not repository:
@@ -202,7 +210,8 @@ def main(argv: list[str] | None = None) -> int:
     signature = args.signature or args.installer.with_name(args.installer.name + ".sig")
     try:
         result = verify_release(args.config, args.installer, signature, args.latest, args.version, args.repository)
-    except (SignatureError, OSError, KeyError, json.JSONDecodeError) as error:
+    # Any malformed input (wrong JSON shape, non-UTF-8 file, ...) is a failed verification.
+    except (SignatureError, OSError, ValueError, TypeError, AttributeError, UnicodeDecodeError, KeyError) as error:
         print(f"Updater signature verification FAILED: {error}", file=sys.stderr)
         return 1
     print(json.dumps({"verified": args.installer.name, **result}, indent=2))

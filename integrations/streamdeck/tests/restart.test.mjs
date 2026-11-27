@@ -28,13 +28,18 @@ function host(first) {
     if (token !== engine.token) return json(401, { success:false, message:'Unauthorized' });
     const snapshot = status(engine.instance, engine.sequence, engine.routes);
     if (path === '/api/v1/status') return json(200, snapshot);
-    if (path === '/api/v1/diagnostics') return json(200, { status:snapshot, capabilities:{ dump:engine.dump } });
+    if (path === '/api/v1/diagnostics') {
+      if (engine.diagnostics) return engine.diagnostics();
+      return json(200, { status:snapshot, capabilities:{ dump:engine.dump, ...(engine.panic ? { panic:true } : {}) } });
+    }
+    if (path === '/api/v1/commands') return engine.command(JSON.parse(options.body), snapshot);
     if (path === '/api/v1/events') {
       if (!engine.sse) return json(404, {});
       const signal = options.signal;
       const body = (async function* () {
         yield new TextEncoder().encode(`event: status\ndata: ${JSON.stringify(snapshot)}\n\n`);
         if (engine.sse === 'restart') { state.current = engine.next; return; } // engine shut down
+        if (engine.sse === 'until-command') { await engine.streamClosed; return; } // SSE drops, engine stays
         await new Promise((resolve, reject) => {
           if (signal.aborted) reject(signal.reason);
           signal.addEventListener('abort', () => reject(signal.reason), { once:true });
@@ -55,7 +60,7 @@ function plugin(fetchImpl) {
   const appear = (context, action = 'dev.opendelay.status') =>
     instance.handleMessage(JSON.stringify({ event:'willAppear', context, action, payload:{ settings:{} } }));
   const titles = context => sent.filter(m => m.event === 'setTitle' && m.context === context).map(m => m.payload.title);
-  return { client, plugin:instance, appear, titles };
+  return { client, plugin:instance, appear, titles, sent };
 }
 
 test('F2: restart on the same port and PID refreshes titles and capabilities from the new instance', async () => {
@@ -99,4 +104,88 @@ test('F2: a status from another instance invalidates the session instead of bein
   await assert.rejects(client.status(), EngineChangedError);
   assert.equal(client.token, null);
   assert(client.epoch > epoch);
+});
+
+test('TR1: capabilities that cannot be re-read after a restart are unsupported: Panic sends nothing, N/A + alert, retried later', async () => {
+  const old = engine('a', { sequence:5, routes:[route()], dump:true });
+  old.panic = true;
+  const fresh = engine('b', { sequence:1, routes:[route()], dump:true });
+  fresh.panic = true;
+  fresh.diagnostics = () => json(500, { success:false });
+  const commands = [];
+  for (const e of [old, fresh]) e.command = (body, snapshot) => { commands.push({ engine:e.name, body }); return json(200, { success:true, status:snapshot }); };
+  const net = host(old);
+  const h = plugin(net.fetchImpl);
+  h.appear('panic', 'dev.opendelay.panic');
+  await h.plugin.refresh();
+  assert.equal(h.titles('panic').at(-1), 'LIVE', 'v1 engine advertises panic');
+  net.current = fresh;
+  await assert.rejects(h.plugin.refresh(), /401/);
+  await h.plugin.refresh(); // new instance: capabilities read fails (500)
+  await h.plugin.keyDown({ context:'panic' });
+  assert.deepEqual(commands, [], 'stale capabilities of the previous instance are never used');
+  assert.equal(h.titles('panic').at(-1), 'N/A');
+  assert(h.sent.some(m => m.event === 'showAlert' && m.context === 'panic'), 'unreadable capabilities are signalled');
+  fresh.diagnostics = null; // engine answers again: the next press retries
+  await h.plugin.keyDown({ context:'panic' });
+  assert.deepEqual(commands.map(c => [c.engine, c.body.action]), [['b', 'panic']]);
+});
+
+test('TR2: a toggle answered by the targeted instance is shown even if the event stream closes meanwhile', async () => {
+  const only = engine('a', { sequence:5, routes:[route()], dump:false, sse:'until-command' });
+  let closeStream;
+  only.streamClosed = new Promise(resolve => { closeStream = resolve; });
+  only.command = async (body, snapshot) => {
+    closeStream(); await settle(); // SSE ends while the POST is in flight: the client epoch moves on
+    only.sequence += 1; only.routes = [route({ effective_mode:'delayed', effective_delay_ms:15000 })];
+    return json(200, { success:true, status:status(only.instance, only.sequence, only.routes) });
+  };
+  const net = host(only);
+  const h = plugin(net.fetchImpl);
+  h.appear('toggle', 'dev.opendelay.toggle');
+  const run = h.plugin.run();
+  try {
+    await settle(20);
+    const epoch = h.client.epoch;
+    await h.plugin.keyDown({ context:'toggle' });
+    assert(h.client.epoch > epoch, 'the stream closure invalidated the session during the command');
+    assert.equal(h.titles('toggle').at(-1), '15s', 'title reflects the command result');
+  } finally { h.plugin.stop(); await run; }
+  assert(!h.titles('toggle').includes('ERR'));
+  assert.equal(h.sent.filter(m => m.event === 'showAlert').length, 0);
+  assert.equal(net.calls.filter(c => c.path === '/api/v1/commands').length, 1, 'never repeated');
+});
+
+test('TR2: a command answered by another instance is shown as uncertain, never ERR, never repeated', async () => {
+  const old = engine('a', { sequence:5, routes:[route()], dump:false });
+  old.command = async (body, snapshot) => {
+    old.instance = 'instance-other'; // the answer comes from an instance the request did not target
+    return json(200, { success:true, status:status(old.instance, 6, old.routes) });
+  };
+  const net = host(old);
+  const h = plugin(net.fetchImpl);
+  h.appear('toggle', 'dev.opendelay.toggle');
+  await h.plugin.refresh();
+  await h.plugin.keyDown({ context:'toggle' });
+  assert.equal(h.titles('toggle').at(-1), '?');
+  assert(!h.titles('toggle').includes('ERR'));
+  assert.equal(net.calls.filter(c => c.path === '/api/v1/commands').length, 1);
+  assert.equal(h.client.token, null, 'session of the other instance dropped');
+});
+
+test('TR4: without instance_id from /session, the first status binds the session to its instance', async () => {
+  const old = engine('a', { sequence:5, routes:[route()], dump:false });
+  const net = host(old);
+  const fetchImpl = async (url, options) => {
+    const response = await net.fetchImpl(url, options);
+    if (new URL(url).pathname !== '/api/v1/session') return response;
+    const { token } = await response.json();
+    return json(200, { token });
+  };
+  const client = new OpenDelayClient({ fetchImpl, readFileImpl:async () => JSON.stringify({ name:'Open-Delay', api_base:BASE, pid:42 }) });
+  await client.status();
+  assert.equal(client.instanceId, old.instance);
+  old.instance = 'instance-other';
+  await assert.rejects(client.status(), EngineChangedError);
+  assert.equal(client.token, null);
 });

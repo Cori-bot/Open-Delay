@@ -14,9 +14,13 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 from threading import Event
 import time
 import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # also when loaded by file path
+from e2e_cleanup import remove_history_rings, request_shutdown, stop_process  # noqa: E402
 
 
 DELAY_MS = 4000
@@ -77,6 +81,7 @@ def stop(process):
         try:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
+            print('Process ignored terminate, killing:', process.args[0], flush=True)
             process.kill()
             process.wait(timeout=5)
 
@@ -86,16 +91,6 @@ def spawn(stack, run, name, argv, **pipes):
     process = subprocess.Popen(argv, stderr=log, creationflags=FLAGS, **pipes)
     stack.callback(stop, process)
     return process
-
-
-def remove_history_rings(state):
-    # The engine removes its ring on a graceful stop; a killed one leaves it.
-    # Only this run's own state directory, only the engine's ring files.
-    for ring in state.glob('history-*.ring'):
-        try:
-            ring.unlink()
-        except OSError as error:
-            print('History ring not removed:', ring.name, type(error).__name__, flush=True)
 
 
 def api(base, token, path, body=None):
@@ -110,10 +105,9 @@ def api(base, token, path, body=None):
 
 
 def shutdown(base, token):
-    try:
-        api(base, token, '/shutdown', {'force': True})
-    except OSError:
-        pass
+    # TR3: an HTTP refusal fails the run; only a lost connection is tolerated.
+    request_shutdown(lambda: api(base, token, '/shutdown', {'force': True}),
+                     lambda line: print(line, flush=True))
 
 
 def wait_for(label, read, ready, timeout=15):
@@ -155,11 +149,10 @@ def verify_reconnect(args, root, mode, header, tags):
         base = runtime['api_base']
         token = api(base, None, '/session')['token']
         def shutdown_service():
-            shutdown(base, token)
             try:
-                service.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
+                shutdown(base, token)
+            finally:
+                stop_process(service, 'service', lambda line: print(line, flush=True))
 
         processes.callback(shutdown_service)
         source_url = f"rtmp://127.0.0.1:{runtime['rtmp_port']}/test/key"

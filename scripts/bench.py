@@ -33,6 +33,8 @@ import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+from e2e_cleanup import Cleanup, request_shutdown, stop_process  # noqa: E402
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 FIXTURE_SECONDS = 20
 GOP_FRAMES = 60
@@ -275,21 +277,20 @@ def main() -> int:
         })
         exit_code = 0
     finally:
+        # TR3/TR4: each step runs even if a previous one failed; a refused shutdown fails the run.
+        report = lambda line: print(line, flush=True)
+        cleanup = Cleanup(report)
         if ctx["base"] and ctx["token"]:
-            try:
-                api("/shutdown", {"force": True})
-            except Exception as error:  # report, still clean up
-                print("Graceful shutdown request failed:", type(error).__name__, flush=True)
+            cleanup.step("graceful_shutdown", request_shutdown, lambda: api("/shutdown", {"force": True}), report)
         for proc in reversed(processes):
-            try:
-                proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                proc.wait(timeout=5)
+            cleanup.step("stop process", stop_process, proc, Path(proc.args[0]).name, report, wait=15)
         if clock:
-            clock.close()
+            cleanup.step("close clock", clock.close)
         for log in logs:
-            log.close()
+            cleanup.step("close log", log.close)
+        if cleanup.errors:
+            exit_code = exit_code or 1
+            result["cleanup_failed"] = cleanup.errors
         if exit_code:
             result["failed"] = str(sys.exc_info()[1] or "failed")
         if out.exists():

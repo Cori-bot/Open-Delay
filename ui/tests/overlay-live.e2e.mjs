@@ -19,6 +19,7 @@ try {
   const session=await fetch(`${origin}/api/v1/session`,{headers:{Origin:origin}});
   assert.equal(session.status,200);
   token=(await session.json()).token;
+  engine.remember(origin,token);
   const headers={'Content-Type':'application/json','X-OpenDelay-Token':token};
   const prefs=await (await fetch(`${origin}/api/v1/preferences`,{headers})).json();
   const prefResponse=await fetch(`${origin}/api/v1/preferences`,{method:'POST',headers,body:JSON.stringify({...prefs,language:'en',onboarding_complete:true})});

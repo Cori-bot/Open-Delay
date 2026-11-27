@@ -52,6 +52,7 @@ try {
   }
   assert.ok(origin, `Isolated service starts: ${serviceOutput}`);
   token = (await api('/session')).token;
+  engine.remember(origin, token);
   const initial = await api('/status');
   const routes = (await api('/routes')).routes;
   assert.equal(routes.length, 6, 'Real first-run fixture has six platform presets');

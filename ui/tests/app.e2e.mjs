@@ -686,5 +686,11 @@ try {
     }
     console.log('OK LAN panel: conditional display, IP choice, copy, confirmed regeneration, no overflow');
   }
-} finally { await browser?.close(); await server.close(); }
+} finally {
+  // TR4: each step runs even if the previous one failed; a cleanup failure fails the run
+  // without hiding the test's own error.
+  for (const [label, close] of [['browser', () => browser?.close()], ['Vite server', () => server.close()]]) {
+    try { await close(); } catch (error) { console.error(`Cleanup: ${label} close failed:`, error); process.exitCode ||= 1; }
+  }
+}
 
