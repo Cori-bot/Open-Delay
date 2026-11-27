@@ -43,6 +43,7 @@ try {
     else if(url.pathname.endsWith('/status')) data={...status,endpoints:{api_base:origin,rtmp_port:49155}};
     else if(url.pathname.endsWith('/preferences')) data=preferences;
     else if(url.pathname.endsWith('/routes')) data={routes:[output]};
+    else if(url.pathname.endsWith('/metrics')) return route.fulfill({status:503,body:'unavailable'});
     else throw new Error(`Unexpected API ${url.pathname}`);
     await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(data)});
   });
