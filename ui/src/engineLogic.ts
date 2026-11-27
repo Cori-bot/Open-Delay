@@ -197,6 +197,16 @@ export function isChosenDelay({ value, actual, mixed, preparing, disconnected, i
   return !mixed && !preparing && !disconnected && !issue && actual === value * 1000;
 }
 export function nextBackoff(attempt: number) { return Math.min(30000, 1000 * 2 ** attempt); }
+/**
+ * Status sequence guard: an older snapshot of the same engine never replaces a newer one.
+ * UR4: a restarted engine counts again from 0 under a new `instance_id`; its statuses
+ * are accepted even when the restart was too quick to be seen as offline.
+ */
+export function acceptsStatus(old: Status | null, next: Status, offline: boolean) {
+  return offline || !old || next.sequence >= old.sequence
+    || (!!next.instance_id && next.instance_id !== old.instance_id)
+    || (!!next.endpoints && next.endpoints.api_base !== old.endpoints?.api_base);
+}
 export function uniqueRouteIdentity(routes: RouteConfig[], platform: string): string {
   const taken = new Set(routes.flatMap(route => [route.id, route.local_app]));
   if (!taken.has(platform)) return platform;

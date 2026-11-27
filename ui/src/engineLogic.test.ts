@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError } from './api';
-import { bufferOptions, commandProblem, cutAvailability, hotkeyCommand, describeError, groupRoutes, hotkeyBinding, isChosenDelay, mergeProblem, nativeProblems, nextBackoff, rebasePreferences, routeStateKey, routesNeedRefresh, shouldHandleHotkey, uniqueRouteIdentity } from './engineLogic';
+import { acceptsStatus, bufferOptions, commandProblem, cutAvailability, hotkeyCommand, describeError, groupRoutes, hotkeyBinding, isChosenDelay, mergeProblem, nativeProblems, nextBackoff, rebasePreferences, routeStateKey, routesNeedRefresh, shouldHandleHotkey, uniqueRouteIdentity } from './engineLogic';
 import { defaultPreferences } from './types';
 import type { RouteConfig, RouteStatus, Status } from './types';
 
@@ -237,5 +237,18 @@ describe('K6 shortcuts', () => {
   it('uses 5 s when an older engine omits dump_seconds', () => {
     const old = { ...defaultPreferences, hotkeys: { start_delay: null, go_live: null, toggle_overlay: null, custom_delay: null, custom_delay_ms: 60000, dump: 'Ctrl+D' } };
     expect(hotkeyCommand('Ctrl+D', old)).toEqual({ action: 'dump', seconds: 5 });
+  });
+});
+
+describe('UR4 status sequence guard follows the engine instance', () => {
+  const at = (sequence: number, instance_id?: string): Status => ({ ...status([]), sequence, instance_id, endpoints: { api_base: 'http://127.0.0.1:49154', rtmp_port: 49155 } });
+  it('rejects an older status of the same instance', () => {
+    expect(acceptsStatus(at(40, 'a'), at(39, 'a'), false)).toBe(false);
+  });
+  it('accepts the first statuses of a restarted engine on the same address', () => {
+    expect(acceptsStatus(at(40, 'a'), at(0, 'b'), false)).toBe(true);
+  });
+  it('keeps the guard for engines that do not report an instance', () => {
+    expect(acceptsStatus(at(40), at(3), false)).toBe(false);
   });
 });

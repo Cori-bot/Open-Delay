@@ -52,6 +52,8 @@ export function formatSize(bytes: number, lang: Language, unit = scale(bytes).un
 }
 
 /** Parts of the dashboard line, e.g. `CPU 0,3 %`, `RAM 14 Mo`, `Historique 1,2/2 Go`; only measured values. */
+/** UR5: delay before the next `/metrics` read, doubled after each consecutive failure (2 s → 30 s). */
+export function metricsDelay(failures: number) { return Math.min(30000, 2000 * 2 ** failures); }
 export function metricsParts(metrics: Metrics | null, lang: Language): string[] {
   if (!metrics) return [];
   const parts: string[] = [];

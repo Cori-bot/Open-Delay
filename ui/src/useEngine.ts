@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { parseCommandResult } from './validation';
 import { createCommandScheduler } from './commandScheduler';
-import { commandProblem, describeError, hotkeyBinding, hotkeyCommand, joinProblems, mergeProblem, nativeProblems, nextBackoff, routesNeedRefresh, shouldHandleHotkey } from './engineLogic';
+import { acceptsStatus, commandProblem, describeError, hotkeyBinding, hotkeyCommand, joinProblems, mergeProblem, nativeProblems, nextBackoff, routesNeedRefresh, shouldHandleHotkey } from './engineLogic';
 import type { Problem } from './engineLogic';
 import type { Command, Preferences, RouteConfig, Status } from './types';
 export function useEngine() {
@@ -44,8 +44,7 @@ export function useEngine() {
   }, []);
   const applyStatus = useCallback((next: Status) => {
     const old = acceptedStatus.current;
-    if (!offline.current && old && next.sequence < old.sequence
-      && (!next.endpoints || next.endpoints.api_base === old.endpoints?.api_base)) return;
+    if (!acceptsStatus(old, next, offline.current)) return;
     const snapshot = offline.current ? next : { ...next, version: next.version ?? old?.version, endpoints: next.endpoints ?? old?.endpoints };
     acceptedStatus.current = snapshot;
     setStatus(snapshot);

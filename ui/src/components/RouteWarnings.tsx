@@ -27,7 +27,7 @@ export function RouteWarnings({ route, t }: { route?: RouteStatus; t: Translate 
       <Popover.Positioner className="route-warnings-positioner" sideOffset={6} collisionPadding={16}>
         <Popover.Popup className="route-warnings-popup">
           <Popover.Title className="route-warnings-title">{t('Diagnostic du flux reçu', 'Incoming stream check')}</Popover.Title>
-          <ul>{items.map(({ warning, text }) => <li key={warning.code} className={severityOf(warning)}>
+          <ul>{items.map(({ warning, text }, index) => <li key={`${warning.code}-${index}`} className={severityOf(warning)}>
             <span className="route-warnings-severity">{text.severity}</span>
             <strong>{text.title}</strong>
             {text.action && <p>{text.action}</p>}

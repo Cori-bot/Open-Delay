@@ -23,6 +23,8 @@ try {
     let overlayConfig = null;
     let releaseDelay;
     let holdDelay = false;
+    let releaseDump;
+    let holdDump = false;
     let eventStatus = null;
     let statusAfterTimeout = null;
     let routeReads = 0;
@@ -61,6 +63,7 @@ try {
         const body=routeRequest.request().postDataJSON(); const { action }=body;
         commands.push(action); bodies.push(body);
         if(action==='set_delay' && holdDelay) await new Promise(resolve=>{ releaseDelay=resolve; });
+        if(action==='dump' && holdDump) await new Promise(resolve=>{ releaseDump=resolve; });
         data={success:action!=='set_delay',status:{...status,sequence:2,version:undefined,preferences:{...preferences,language:lang}},results:[]};
       }
       else data={entries:[]};
@@ -206,22 +209,84 @@ try {
         await cut.click();
         assert.match(await cut.innerText(), fr ? /Confirmer : couper 5 s/ : /Confirm: cut 5 s/);
         assert.equal(commands.length, before, 'a single click never cuts');
+        await page.waitForTimeout(450);
         await cut.click();
         for (let i = 0; i < 40 && commands.length === before; i++) await page.waitForTimeout(50);
         assert.deepEqual(bodies.at(-1), {...bodies.at(-1), action:'dump', seconds:5});
         await page.locator('.cut-length button', {hasText:'30'}).click();
-        assert.equal(await cut.isDisabled(), true, '30 s cut on a 30 s delay is disabled');
+        assert.equal(await cut.getAttribute('aria-disabled'), 'true', '30 s cut on a 30 s delay is unavailable');
+        // UR5: an unavailable button stays focusable so its explanation is read; a click does nothing.
+        await cut.focus();
+        assert.equal(await cut.evaluate(element => element === document.activeElement), true, 'unavailable Cut stays focusable');
+        await cut.click({force:true});
+        assert.match(await cut.innerText(), fr ? /^Couper 30 s$/ : /^Cut 30 s$/, 'an unavailable Cut never arms');
         assert.match(await page.locator('.cut-status').innerText(), fr ? /Panique/ : /Panic/);
         await page.locator('.cut-length button', {hasText:'10'}).click();
-        assert.equal(await cut.isDisabled(), false);
+        assert.notEqual(await cut.getAttribute('aria-disabled'), 'true');
         await panic.click();
         assert.match(await panic.innerText(), fr ? /Confirmer : direct immédiat/ : /Confirm: live now/);
         await page.keyboard.press('Escape');
         assert.match(await panic.innerText(), fr ? /^Panique$/ : /^Panic$/);
         const count = commands.length;
-        await panic.click(); await panic.click();
+        await panic.click(); await page.waitForTimeout(450); await panic.click();
         for (let i = 0; i < 40 && commands.length === count; i++) await page.waitForTimeout(50);
         assert.equal(commands.at(-1), 'panic');
+        // UR1: a double click or a held Enter never confirms; a deliberate second click does.
+        let mark = commands.length;
+        await cut.dblclick();
+        await page.waitForTimeout(300);
+        assert.equal(commands.length, mark, 'a double click never cuts');
+        assert.match(await cut.innerText(), fr ? /Confirmer/ : /Confirm/, 'a double click leaves Cut armed');
+        await page.waitForTimeout(500);
+        await cut.click();
+        for (let i = 0; i < 40 && commands.length === mark; i++) await page.waitForTimeout(50);
+        assert.equal(commands.length, mark + 1, 'two clicks 500 ms apart cut once');
+        assert.equal(commands.at(-1), 'dump');
+        mark = commands.length;
+        await panic.focus();
+        await page.keyboard.down('Enter');
+        await page.waitForTimeout(500);
+        await page.keyboard.down('Enter');
+        await page.keyboard.down('Enter');
+        await page.keyboard.up('Enter');
+        await page.waitForTimeout(300);
+        assert.equal(commands.length, mark, 'a held Enter never goes live');
+        assert.match(await panic.innerText(), fr ? /Confirmer/ : /Confirm/, 'a held Enter only arms');
+        await page.keyboard.press('Escape');
+        // UR5: Escape disarms wherever the focus is; leaving the controls disarms too.
+        await page.evaluate(() => document.activeElement instanceof HTMLElement && document.activeElement.blur());
+        await panic.dispatchEvent('click');
+        assert.match(await panic.innerText(), fr ? /Confirmer/ : /Confirm/);
+        await page.keyboard.press('Escape');
+        assert.match(await panic.innerText(), fr ? /^Panique$/ : /^Panic$/, 'Escape disarms with the focus outside');
+        await panic.click();
+        await page.locator('#custom-delay').focus();
+        assert.match(await panic.innerText(), fr ? /^Panique$/ : /^Panic$/, 'leaving the controls disarms');
+        // UR5: a second Cut is ignored while the first one is still running.
+        holdDump = true;
+        try {
+          mark = commands.length;
+          await cut.click(); await page.waitForTimeout(450); await cut.click();
+          for (let i = 0; i < 40 && commands.length === mark; i++) await page.waitForTimeout(50);
+          await cut.click(); await page.waitForTimeout(450); await cut.click();
+          await page.waitForTimeout(200);
+        } finally { holdDump = false; releaseDump?.(); }
+        await page.waitForTimeout(400);
+        assert.equal(commands.length, mark + 1, 'Cut ignored while a Cut is busy');
+        // UR5: seconds fields can be emptied while typing and are clamped on blur.
+        const cutSeconds = page.locator('#cut-seconds');
+        await cutSeconds.fill('');
+        assert.equal(await cutSeconds.inputValue(), '', 'cut seconds can be emptied');
+        await cutSeconds.fill('900'); await cutSeconds.blur();
+        assert.equal(await cutSeconds.inputValue(), '600', 'cut seconds clamped on blur');
+        await cutSeconds.fill(''); await cutSeconds.blur();
+        assert.equal(await cutSeconds.inputValue(), '600', 'an empty field keeps the last value');
+        await cutSeconds.fill('10'); await cutSeconds.blur();
+        const customDelay = page.locator('#custom-delay');
+        await customDelay.fill('');
+        assert.equal(await customDelay.inputValue(), '', 'custom delay can be emptied');
+        await customDelay.fill('700'); await customDelay.blur();
+        assert.equal(await customDelay.inputValue(), '600', 'custom delay clamped on blur');
         const saved = preferences.hotkeys;
         preferences.hotkeys = {...saved, dump:'Ctrl+Shift+X', panic:'F9', dump_seconds:10};
         try {
@@ -239,6 +304,16 @@ try {
       if(width===1440 && current==='settings') {
         await page.getByText(lang === 'fr' ? 'Panique (direct immédiat)' : 'Panic (live now)', {exact:true}).waitFor();
         await page.getByText(lang === 'fr' ? 'Couper le différé' : 'Cut the delayed output', {exact:true}).waitFor();
+        // UR5: seconds fields can be emptied while typing and are clamped on blur.
+        for (const name of lang === 'fr' ? ['Durée du raccourci personnalisé', 'Durée coupée par « Couper » et son raccourci'] : ['Custom shortcut delay', 'Length cut by “Cut” and its shortcut']) {
+          const field = page.getByLabel(name, {exact:true});
+          await field.fill('');
+          assert.equal(await field.inputValue(), '', `${name}: can be emptied`);
+          await field.fill('0'); await field.blur();
+          assert.equal(await field.inputValue(), '1', `${name}: clamped to 1 on blur`);
+          await field.fill('601'); await field.blur();
+          assert.equal(await field.inputValue(), '600', `${name}: clamped to 600 on blur`);
+        }
       }
       if(lang==='fr' && width===1100 && current==='dashboard') {
         holdDelay = true;
@@ -502,7 +577,8 @@ try {
     const secrets = ['0123456789abcdef0123456789abcdef', 'fedcba9876543210fedcba9876543210'];
     const captures = process.env.LAN_CAPTURE_DIR;
     for (const lang of ['fr','en']) for (const [width, height] of [[320,820],[360,800],[640,820],[1280,720],[1440,900]]) for (const scenario of ['two','none']) {
-      let secret = 0; const posts = [];
+      let secret = 0; const posts = []; let lanGets = 0; let lanDelay = 0; let instance = 'first'; let failRegenerate = false;
+      const fr = lang === 'fr';
       const lanPrefs = {...preferences, language:lang, lan_ingest:true, onboarding_complete:true};
       const addresses = scenario === 'two' ? [{ip:'192.168.1.20',interface:'Ethernet'},{ip:'10.0.0.4',interface:'Wi-Fi'}] : [];
       const view = () => ({enabled:true,configured:true,restart_required:false,rtmp_port:49155,addresses,routes:[{id:'youtube',name:'YouTube',platform:'youtube',enabled:true,urls:addresses.map(item=>`rtmp://${item.ip}:49155/youtube~${secrets[secret]}`),url:addresses.length?`rtmp://${addresses[0].ip}:49155/youtube~${secrets[secret]}`:null}]});
@@ -514,11 +590,15 @@ try {
         const url = new URL(request.request().url()); let data;
         if (url.pathname.endsWith('/session')) data = {token:'isolated-test'};
         else if (url.pathname.endsWith('/events')) return request.fulfill({status:503,body:'unavailable'});
-        else if (url.pathname.endsWith('/status')) data = {...status,is_connected:false,routes:[{...runtime,is_connected:false,transport_state:'disconnected',effective_mode:'live',warnings:[]}],preferences:lanPrefs,endpoints:{...status.endpoints,api_base:origin}};
+        else if (url.pathname.endsWith('/status')) data = {...status,instance_id:instance,is_connected:false,routes:[{...runtime,is_connected:false,transport_state:'disconnected',effective_mode:'live',warnings:[]}],preferences:lanPrefs,endpoints:{...status.endpoints,api_base:origin}};
         else if (url.pathname.endsWith('/routes')) data = {routes:[route]};
         else if (url.pathname.endsWith('/preferences')) data = lanPrefs;
-        else if (url.pathname.endsWith('/lan/regenerate')) { posts.push(request.request().method()); secret = 1; data = view(); }
-        else if (url.pathname.endsWith('/lan')) data = view();
+        else if (url.pathname.endsWith('/lan/regenerate')) {
+          posts.push(request.request().method());
+          if (failRegenerate) return request.fulfill({status:500,contentType:'application/json',body:'{}'});
+          secret = 1; data = view();
+        }
+        else if (url.pathname.endsWith('/lan')) { lanGets++; data = view(); if (lanDelay) await new Promise(resolve => setTimeout(resolve, lanDelay)); }
         else data = {entries:[]};
         await request.fulfill({status:200,contentType:'application/json',body:JSON.stringify(data)});
       });
@@ -534,7 +614,14 @@ try {
       } else {
         const lanCopy = page.locator('.route-lan .copy-field code');
         await lanCopy.waitFor();
-        assert.equal(await lanCopy.innerText(), `rtmp://192.168.1.20:49155/youtube~${secrets[0]}`, label);
+        // UR2: the LAN secret is masked by default; it can be shown and hidden again.
+        assert.equal(await lanCopy.innerText(), 'rtmp://192.168.1.20:49155/youtube~••••••••', label);
+        assert.equal((await page.locator('body').innerText()).includes(secrets[0]), false, `${label}: secret not visible by default`);
+        const show = page.locator('.route-lan').getByRole('button', {name: fr ? 'Afficher le secret' : 'Show the secret', exact:true});
+        await show.click();
+        assert.equal(await lanCopy.innerText(), `rtmp://192.168.1.20:49155/youtube~${secrets[0]}`, `${label}: secret shown on request`);
+        await page.locator('.route-lan').getByRole('button', {name: fr ? 'Masquer le secret' : 'Hide the secret', exact:true}).click();
+        assert.equal(await lanCopy.innerText(), 'rtmp://192.168.1.20:49155/youtube~••••••••', `${label}: secret hidden again`);
         assert.match(await page.locator('.route-lan').innerText(), lang === 'fr' ? /Clé de stream inchangée/ : /Stream key unchanged/);
         assert.match(await panel.innerText(), lang === 'fr' ? /réseaux privés uniquement/ : /private networks only/);
         // The local address stays next to the LAN one.
@@ -545,7 +632,7 @@ try {
         await page.getByRole('option',{name:/10\.0\.0\.4/}).click();
         await page.waitForFunction(()=>document.querySelector('.route-lan code')?.textContent?.includes('10.0.0.4'));
         // Copy puts the exact LAN URL on the clipboard.
-        await page.locator('.route-lan .copy-field button').click();
+        await page.locator('.route-lan').getByRole('button', {name: fr ? 'Copier' : 'Copy', exact:true}).click();
         await page.locator('.route-lan .copy-feedback').waitFor();
         assert.equal(await page.evaluate(()=>navigator.clipboard.readText()), `rtmp://10.0.0.4:49155/youtube~${secrets[0]}`, `${label}: copied URL`);
         // Regeneration asks first; cancelling changes nothing.
@@ -557,10 +644,37 @@ try {
         assert.deepEqual(posts, [], `${label}: cancel does not regenerate`);
         await regenerate.click();
         dialog = page.getByRole('dialog'); await dialog.waitFor();
+        // UR3 (one size per language): a slow read started before the regeneration never brings the old secret back.
+        const slow = width === 1440;
+        if (slow) {
+          const reads = lanGets;
+          lanDelay = 1500; instance = 'second';
+          for (let i = 0; i < 60 && lanGets === reads; i++) await page.waitForTimeout(50);
+          assert.ok(lanGets > reads, `${label}: a LAN read is in flight`);
+        }
         await dialog.getByRole('button',{name:lang === 'fr' ? 'Régénérer' : 'Regenerate',exact:true}).click();
         await dialog.waitFor({state:'detached'});
         assert.deepEqual(posts, ['POST'], `${label}: one regeneration`);
+        await page.locator('.route-lan').getByRole('button', {name: fr ? 'Afficher le secret' : 'Show the secret', exact:true}).click();
         await page.waitForFunction(value=>document.querySelector('.route-lan code')?.textContent?.endsWith(value), `~${secrets[1]}`);
+        if (slow) {
+          await page.waitForTimeout(1800);
+          lanDelay = 0;
+          assert.ok((await page.locator('.route-lan code').innerText()).endsWith(`~${secrets[1]}`), `${label}: the new secret is kept after a slow read`);
+          // UR3: after a failed regeneration, the addresses are read again and the outcome is called uncertain.
+          failRegenerate = true;
+          const reads = lanGets;
+          await regenerate.click();
+          dialog = page.getByRole('dialog'); await dialog.waitFor();
+          await dialog.getByRole('button',{name:fr ? 'Régénérer' : 'Regenerate',exact:true}).click();
+          await dialog.getByRole('alert').waitFor();
+          assert.match(await dialog.getByRole('alert').innerText(), fr ? /Résultat incertain : adresses rechargées/ : /Uncertain outcome: addresses reloaded/);
+          for (let i = 0; i < 40 && lanGets === reads; i++) await page.waitForTimeout(50);
+          assert.ok(lanGets > reads, `${label}: addresses reloaded after a failed regeneration`);
+          failRegenerate = false;
+          await dialog.getByRole('button',{name:fr ? 'Annuler' : 'Cancel',exact:true}).click();
+          await dialog.waitFor({state:'detached'});
+        }
       }
       if (captures && scenario === 'none' && lang === 'fr' && width === 360) await page.screenshot({path:`${captures}/lan-none-${lang}-${width}.png`, fullPage: true});
       const overflow = await page.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth);

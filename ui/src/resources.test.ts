@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatSize, metricsParts, parseMetrics, parseTwitchIngests, twitchErrorText } from './resources';
+import { formatSize, metricsDelay, metricsParts, parseMetrics, parseTwitchIngests, twitchErrorText } from './resources';
 
 const history = { used_bytes: 1288490189, capacity_bytes: 2147483648, write_queue_bytes: 0, write_queue_limit_bytes: 67108864 };
 const process = { cpu_percent: 0.3, cpu_window_ms: 10000, logical_cores: 8, working_set_bytes: 14 * 1048576 };
@@ -41,5 +41,11 @@ describe('Twitch servers (C-7)', () => {
     expect(twitchErrorText('twitch_unreachable', 502).fr).toMatch(/injoignable/);
     expect(twitchErrorText('twitch_timeout', 504).en).toMatch(/did not answer in time/);
     expect(twitchErrorText(undefined, undefined).en).toMatch(/Local engine/);
+  });
+});
+
+describe('UR5 metrics polling backs off after failures', () => {
+  it('polls every 2 s, then 4, 8, 16 and at most 30 s after consecutive failures', () => {
+    expect([0, 1, 2, 3, 4, 10].map(metricsDelay)).toEqual([2000, 4000, 8000, 16000, 30000, 30000]);
   });
 });

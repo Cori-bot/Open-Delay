@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api';
-import { metricsParts, twitchErrorText } from '../resources';
+import { metricsDelay, metricsParts, twitchErrorText } from '../resources';
 import type { Metrics, TwitchIngest } from '../resources';
 import type { Language } from '../types';
 import { AppIcon as Icon } from './AppIcon';
@@ -48,20 +48,24 @@ export function TwitchIngestPicker({ t, value, choose }: { t: Translate; value: 
   </div>;
 }
 
-/** C-8: polls `/metrics` every 2 s while the page is visible; `null` when unavailable. */
+/**
+ * C-8: polls `/metrics` every 2 s while the page is visible; `null` when unavailable
+ * or disabled. Consecutive failures back off up to 30 s (UR5).
+ */
 export function useMetrics(enabled = true) {
   const [metrics, setMetrics] = useState<Metrics | null>(null);
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) { setMetrics(null); return; }
     let timer: ReturnType<typeof setTimeout> | undefined;
     let controller: AbortController | undefined;
     let stopped = false;
     let loop = 0; // a single polling loop at a time
+    let failures = 0;
     const tick = async (id: number) => {
       if (stopped || id !== loop || document.visibilityState !== 'visible') return;
       const current = controller = new AbortController();
-      try { const next = await api.metrics(current.signal); if (id === loop) setMetrics(next); } catch { if (!current.signal.aborted && id === loop) setMetrics(null); }
-      if (!stopped && id === loop) timer = setTimeout(() => void tick(id), 2000);
+      try { const next = await api.metrics(current.signal); if (id === loop) { failures = 0; setMetrics(next); } } catch { if (!current.signal.aborted && id === loop) { failures++; setMetrics(null); } }
+      if (!stopped && id === loop) timer = setTimeout(() => void tick(id), metricsDelay(failures));
     };
     const visibility = () => { loop++; clearTimeout(timer); controller?.abort(); if (document.visibilityState === 'visible') void tick(loop); };
     document.addEventListener('visibilitychange', visibility);

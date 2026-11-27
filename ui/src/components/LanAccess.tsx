@@ -28,10 +28,25 @@ export function useLan(wanted: boolean, key: string) {
     }
   }, []);
   useEffect(() => {
-    if (!wanted) { request.current++; return; }
+    // UR5: addresses read before LAN input was turned off are never shown again.
+    if (!wanted) { request.current++; setInfo(null); setFailed(false); return; }
     void load();
   }, [wanted, key, load]);
-  return { info: wanted ? info : null, failed: wanted && failed, reload: load, setInfo };
+  /**
+   * UR3: a regeneration supersedes every read in flight (they could carry the old
+   * secret). If its outcome is unknown, the addresses are read again before rethrowing.
+   */
+  const regenerate = useCallback(async () => {
+    const id = ++request.current;
+    try {
+      const next = await api.regenerateLan();
+      if (id === request.current) { setInfo(next); setFailed(false); }
+    } catch (cause) {
+      void load();
+      throw cause;
+    }
+  }, [load]);
+  return { info: wanted ? info : null, failed: wanted && failed, reload: load, regenerate };
 }
 
 /** IP choice, firewall reminder and secret regeneration; per-route URLs are on the cards. */
@@ -43,11 +58,12 @@ export function LanPanel({ t, lan, selected, select }: { t: Translate; lan: Retu
   const regenerate = async () => {
     setBusy(true); setError('');
     try {
-      lan.setInfo(await api.regenerateLan());
+      await lan.regenerate();
       setConfirm(false);
       notify.success(t('Nouveau secret LAN créé. Copiez les nouvelles adresses dans OBS.', 'New LAN secret created. Copy the new addresses into OBS.'));
     } catch (cause) {
-      const problem = describeError(cause); setError(t(problem.fr, problem.en));
+      const problem = describeError(cause);
+      setError(`${t(problem.fr, problem.en)} ${t('Résultat incertain : adresses rechargées. Vérifiez l’adresse LAN avant de la copier dans OBS.', 'Uncertain outcome: addresses reloaded. Check the LAN address before copying it into OBS.')}`);
     } finally { setBusy(false); }
   };
   let body;
