@@ -8,7 +8,17 @@ Le port est attribué par l'OS, puis mémorisé. Lire `runtime.json` ou le `serv
 
 Seules `health`, `session` et `overlay-status` sont publiques (sans jeton). Les quotas publics et authentifiés sont séparés : 120 requêtes `/api/` par seconde et par catégorie, au-delà `429`. Corps de requête limité à 64 Kio. Toutes les réponses portent `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` et une CSP same-origin.
 
-Les erreurs produites par le moteur ont la forme `{success:false,message}` (plus `reason` quand il existe). Un corps JSON illisible ou de mauvaise forme (par exemple une `action` inconnue ou un champ obligatoire manquant dans `commands`) est rejeté par l'extracteur Axum avant le moteur : statut `400`, `415` ou `422` et corps **texte**, pas l'objet JSON ci-dessus.
+Les erreurs produites par le moteur ont la forme `{success:false,message}` (plus `reason` quand il existe). Toujours en JSON :
+
+| Statut | `reason` | Cas |
+|---|---|---|
+| `400` | `invalid_command` (`commands`) ou `invalid_body` (autres POST JSON) | Corps illisible ou de mauvaise forme : JSON invalide, `action` inconnue, champ obligatoire manquant, type faux. `detail` donne l'explication de l'extracteur |
+| `415` | idem | `Content-Type` absent ou autre que `application/json` (`detail` idem) |
+| `413` | idem | Corps de plus de 64 Kio |
+| `422` | `invalid_route`, `invalid_preferences` | Valeur refusée par la validation ; `message` (anglais) nomme la règle |
+| `404` | `unknown_route` | Route inconnue (suppression) |
+| `409` | `route_connected`, `stream_active`, `routes_conflict`, `preferences_conflict` | Conflit d'état : route connectée, stream actif, configuration modifiée entre-temps (relire puis réessayer) |
+| `503` | `shutting_down` | Le moteur s'arrête |
 
 ## Interfaces
 
@@ -18,10 +28,10 @@ Les erreurs produites par le moteur ont la forme `{success:false,message}` (plus
 | GET | `/api/v1/session` | public, `Origin` locale exigée | `{token,instance_id}` (voir Authentification) |
 | GET | `/api/v1/status` | jeton | Instantané (voir « Instantané de statut ») ; `500` si le contrôleur est indisponible |
 | GET | `/api/v1/events` | jeton | SSE `event: status`, instantané initial, séquences croissantes, keepalive 15 s ; fermeture à l'arrêt |
-| POST | `/api/v1/commands` | jeton | Commande identifiée, réponse `{success,reason,message,status,results}` ; HTTP 200 même en cas de refus, `500` si `reason:"config_not_saved"` (commande exécutée, configuration non enregistrée) |
-| GET/POST | `/api/v1/routes` | jeton | Lecture `{routes,revision}` ; POST d'une route complète pour ajout/modification, réponse `{success,routes,revision}` ; refus (validation ou route connectée) `409`, échec d'écriture disque `500` |
-| DELETE | `/api/v1/routes/{id}` | jeton | Suppression hors stream, même réponse ; la route `twitch` ne peut pas être supprimée (`409`) |
-| GET/POST | `/api/v1/preferences` | jeton | Lecture directe (sans `lan_secret`) avec en-tête `ETag` ; POST complet, conditionnel si `If-Match` (ou champ `revision`), réponse `{success,restart_required,revision,preferences}` ; un `lan_secret` envoyé est ignoré. Corps non conforme `422` ; valeur refusée par la validation `409` sans `reason` ; conflit de révision `409` avec `reason:"preferences_conflict"` |
+| POST | `/api/v1/commands` | jeton | Commande identifiée, réponse `{success,reason,message,status,results}` ; HTTP 200 même en cas de refus, `500` si `reason:"config_not_saved"` (commande exécutée, configuration non enregistrée), `400`/`415` `invalid_command` si le corps est mal formé |
+| GET/POST | `/api/v1/routes` | jeton | Lecture `{routes,revision}` ; POST d'une route complète pour ajout/modification, réponse `{success,routes,revision}` ; valeur refusée `422` `invalid_route`, route connectée `409` `route_connected`, modification concurrente `409` `routes_conflict`, échec d'écriture disque `500` |
+| DELETE | `/api/v1/routes/{id}` | jeton | Suppression hors stream, même réponse ; la route `twitch` ne peut pas être supprimée (`422` `invalid_route`), route inconnue `404` `unknown_route`, route connectée `409` `route_connected` |
+| GET/POST | `/api/v1/preferences` | jeton | Lecture directe (sans `lan_secret`) avec en-tête `ETag` ; POST complet, conditionnel si `If-Match` (ou champ `revision`), réponse `{success,restart_required,revision,preferences}` ; un `lan_secret` envoyé est ignoré. Corps non conforme `400` `invalid_body` ; valeur refusée par la validation `422` `invalid_preferences` ; changement de port, mode, LAN ou budgets pendant un stream `409` `stream_active` ; conflit de révision `409` `preferences_conflict` |
 | GET | `/api/v1/lan` | jeton | Entrée réseau local (C-6) : `{enabled,configured,restart_required,rtmp_port,addresses,routes}` ; seul endroit où le secret LAN apparaît (dans les URLs) |
 | POST | `/api/v1/lan/regenerate` | jeton | Nouveau secret LAN, enregistré ; réponse identique à `GET /api/v1/lan` |
 | POST | `/api/v1/twitch/ingests` | jeton | Serveurs d'ingest Twitch (C-7), **seule** requête sortante de l'API, uniquement sur ce POST explicite : `{source,cached,ingests:[{name,url_template,rtmps_url,priority,default}]}` ; 502/504 `{success:false,reason,message}` sinon |
@@ -30,13 +40,13 @@ Les erreurs produites par le moteur ont la forme `{success:false,message}` (plus
 | GET/POST | `/api/v1/overlay-control` | jeton | Configuration de l'overlay piloté (voir « Overlay piloté ») |
 | POST | `/api/v1/overlay-test` | jeton | Test visuel borné de l'overlay (voir « Overlay piloté ») |
 | GET | `/api/v1/diagnostics` | jeton | `{version,status,degraded,diagnostics_degraded,capabilities,logs}` : raison de dégradation du moteur (ou `null`), indicateur de journal corrompu, capacités et journaux bornés expurgés |
-| POST | `/api/v1/shutdown` | jeton | Arrêt propre du moteur, `{success:true}`. Aucune vérification de stream actif. Fonctionne aussi dans l'application de bureau : le moteur s'arrête et la fenêtre indique qu'il faut le relancer depuis les réglages |
+| POST | `/api/v1/shutdown` | jeton | Arrêt propre du moteur, `{success:true}`. Corps facultatif `{"force":bool}` (sans corps ni `Content-Type` : `force:false`). Tant qu'une route a un éditeur connecté (donc une sortie active, `status.is_connected`), l'arrêt est **refusé** : `409 {success:false,reason:"stream_active",message}`, rien n'est arrêté ; `{"force":true}` arrête quand même (après confirmation de l'utilisateur, fin de test). Fonctionne aussi dans l'application de bureau : le moteur s'arrête et la fenêtre indique qu'il faut le relancer depuis les réglages |
 
 Toute autre adresse sert les fichiers de l'interface (`index.html` par défaut).
 
 ### Instantané de statut (`status`, événements SSE, `commands[].status`)
 
-`{sequence, mode, overlay_hidden, buffer_ms, is_connected, effective_mode, desired_delay_ms, effective_delay_ms, transition_in_progress, routes, preferences, worst_route_state, route_state_counts, retention_ms}`. `status` et les événements SSE ajoutent `version`, `instance_id`, `routes_revision`, `preferences_revision`, `endpoints` (`{api_base, rtmp_port}`, ports réellement liés) et, seulement s'ils existent, `degraded` (par exemple `controller_lock_poisoned`) et `configuration_warning` (configuration restaurée au démarrage). `preferences` n'inclut jamais `lan_secret`. Le `status` d'une réponse de `commands` est l'instantané brut du contrôleur, sans ces champs ajoutés.
+`{sequence, mode, overlay_hidden, buffer_ms, is_connected, effective_mode, desired_delay_ms, effective_delay_ms, transition_in_progress, routes, preferences, worst_route_state, route_state_counts, retention_ms}`, plus `version`, `instance_id`, `routes_revision`, `preferences_revision`, `endpoints` (`{api_base, rtmp_port}`, ports réellement liés) et, seulement s'ils existent, `degraded` (par exemple `controller_lock_poisoned`) et `configuration_warning` (configuration restaurée au démarrage). Le même document est renvoyé par `GET /status`, chaque événement SSE, le `status` des réponses de `commands` (état courant après la commande, y compris pour un retry dédupliqué) et l'événement natif `command-result`. `preferences` n'inclut jamais `lan_secret`.
 
 `worst_route_state` : `state` le plus grave parmi les routes sélectionnées (`recovering` > `degraded` > `building_delay` > `transitioning` > `delayed`/`instant_delayed` > `live`), `idle` si aucune. `route_state_counts` : nombre de routes par `state`.
 
@@ -67,7 +77,7 @@ Commande : `id` unique (1–128 caractères), `action`, `route_ids` facultatif (
 | `prepare_delay` | `delay_ms` | Même traitement que `set_delay` (préparation puis activation) ; envoyé par le plugin Stream Deck |
 | `go_live` | — | Retour au direct ; annule une préparation et l'intention de reprise K1 |
 | `toggle_delay` | `delay_ms` (facultatif, 15000 par défaut) | Direct si un délai est demandé ou effectif, sinon `delay_ms` |
-| `set_mode` | `mode` (`instant` ou `overlay`) | Préférence globale : `route_ids` est ignoré. Si le mode change, **toutes** les routes connectées ou en reprise reviennent au direct, y compris hors groupe |
+| `set_mode` | `mode` (`instant` ou `overlay`) | Préférence globale (`preferences.mode`, enregistrée) : `route_ids` et le groupe sont ignorés, `results` est vide. Si le mode change, **toutes** les routes connectées ou en reprise K1 reviennent au direct, y compris hors groupe ou hors `route_ids` ; même mode : aucun effet. Voulu : chaque route lit le mode global (état `instant_delayed`/`delayed`, comportement de `dump`, préparation derrière l'overlay, intention K1), une route gardant un délai construit sous l'autre mode serait présentée et pilotée selon des règles qui ne sont pas les siennes |
 | `toggle_overlay` | — | Masque ou affiche l'overlay (`overlay_hidden`), global, sans effet média |
 | `dump` | `seconds` (1–600) | Voir ci-dessous |
 | `panic` | — | Voir ci-dessous |

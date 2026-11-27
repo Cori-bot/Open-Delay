@@ -259,7 +259,7 @@ try:
 finally:
     if base and token:
         try:
-            api('/shutdown', {})
+            api('/shutdown', {'force': True})
         except Exception as error:
             record('cleanup_warning', action='graceful_shutdown', error_type=type(error).__name__)
     for name, proc in reversed(owned):

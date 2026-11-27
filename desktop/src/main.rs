@@ -372,7 +372,8 @@ async fn dispatch_native_commands(
                 action,
             })
             .await;
-        if let Err(error) = app.emit("command-result", &result) {
+        // D5: the window receives the same full status as from `POST /api/v1/commands`.
+        if let Err(error) = app.emit("command-result", service.command_response(&result)) {
             service.record(
                 "error",
                 &format!("Cannot forward the {name} result to the window: {error}"),

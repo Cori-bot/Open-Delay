@@ -365,7 +365,7 @@ async fn route_edit_is_revalidated_if_publisher_connects_during_save() {
         .edit_config(move |draft| {
             draft
                 .upsert_route(route.clone())
-                .map_err(|error| error.to_string())?;
+                .map_err(open_delay_service::Refusal::from)?;
             // This callback first edits the draft, before the write and live revalidation.
             if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 live.lock_controller().connect(&route.id).unwrap();
@@ -1591,4 +1591,252 @@ async fn metrics_report_real_process_and_history_use() {
     } else {
         assert!(first["process"].is_null(), "no measurement is made up");
     }
+}
+
+/// T15: one authenticated request with an optional `Content-Type`; returns the
+/// status, the response `Content-Type` and the body (JSON, `Null` when it is not).
+async fn send(
+    router: &axum::Router,
+    method: &str,
+    path: &str,
+    content_type: Option<&str>,
+    body: &str,
+) -> (StatusCode, String, serde_json::Value) {
+    let mut builder = authenticated(path).method(method);
+    if let Some(value) = content_type {
+        builder = builder.header("Content-Type", value);
+    }
+    let response = router
+        .clone()
+        .oneshot(builder.body(Body::from(body.to_owned())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let kind = response
+        .headers()
+        .get("Content-Type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        kind,
+        serde_json::from_slice(&bytes).unwrap_or_default(),
+    )
+}
+const JSON: Option<&str> = Some("application/json");
+
+/// D1: `POST /api/v1/shutdown` never cuts a running stream unless the caller
+/// explicitly forces it.
+#[tokio::test]
+async fn d1_shutdown_refuses_an_active_stream_unless_forced() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    service.lock_controller().connect("twitch").unwrap();
+    let app = api::router(service.clone());
+    for (content_type, body) in [(None, ""), (JSON, "{}"), (JSON, r#"{"force":false}"#)] {
+        let (status, _, value) = send(&app, "POST", "/api/v1/shutdown", content_type, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}: {value}");
+        assert_eq!(value["success"], false);
+        assert_eq!(value["reason"], "stream_active");
+        assert!(value["message"].as_str().is_some_and(|m| !m.is_empty()));
+        assert!(
+            !service.shutdown.is_cancelled(),
+            "{body} stopped the engine"
+        );
+    }
+    let (status, _, value) =
+        send(&app, "POST", "/api/v1/shutdown", JSON, r#"{"force":true}"#).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["success"], true);
+    assert!(service.shutdown.is_cancelled());
+
+    // Without a stream, the unconditional form keeps working.
+    let idle_dir = tempfile::tempdir().unwrap();
+    let idle = local_service(idle_dir.path());
+    let (status, _, value) = send(
+        &api::router(idle.clone()),
+        "POST",
+        "/api/v1/shutdown",
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(idle.shutdown.is_cancelled());
+}
+
+/// D3: a refused value is a 422 with an explicit reason; 409 stays for state
+/// conflicts (connected route, stream active, stale revision).
+#[tokio::test]
+async fn d3_validation_refusals_are_422_and_conflicts_stay_409() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let config = service.lock_controller().config().clone();
+    let mut route = config
+        .routes
+        .iter()
+        .find(|r| r.id == "custom")
+        .unwrap()
+        .clone();
+    route.name = String::new();
+    let body = serde_json::to_string(&route).unwrap();
+    let (status, _, value) = send(&app, "POST", "/api/v1/routes", JSON, &body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert_eq!(value["success"], false);
+    assert_eq!(value["reason"], "invalid_route");
+    assert_eq!(value["message"], "Invalid route name");
+
+    let (status, _, value) = send(&app, "DELETE", "/api/v1/routes/twitch", None, "").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert_eq!(value["reason"], "invalid_route");
+    let (status, _, value) = send(&app, "DELETE", "/api/v1/routes/nope", None, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    assert_eq!(value["reason"], "unknown_route");
+
+    let mut preferences = serde_json::to_value(&config.preferences).unwrap();
+    preferences["language"] = "xx".into();
+    let body = preferences.to_string();
+    let (status, _, value) = send(&app, "POST", "/api/v1/preferences", JSON, &body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert_eq!(value["reason"], "invalid_preferences");
+
+    service.lock_controller().connect("twitch").unwrap();
+    let mut route = config
+        .routes
+        .iter()
+        .find(|r| r.id == "twitch")
+        .unwrap()
+        .clone();
+    route.name = "Renamed".into();
+    let body = serde_json::to_string(&route).unwrap();
+    let (status, _, value) = send(&app, "POST", "/api/v1/routes", JSON, &body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["reason"], "route_connected");
+    let mut preferences = serde_json::to_value(&config.preferences).unwrap();
+    preferences["mode"] = "overlay".into();
+    let body = preferences.to_string();
+    let (status, _, value) = send(&app, "POST", "/api/v1/preferences", JSON, &body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["reason"], "stream_active");
+    assert_eq!(
+        service.lock_controller().config(),
+        &config,
+        "nothing changed"
+    );
+}
+
+/// D4: every JSON endpoint answers a malformed body with the engine's JSON
+/// refusal, never Axum's plain-text rejection.
+#[tokio::test]
+async fn d4_malformed_bodies_get_a_json_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let bad = StatusCode::BAD_REQUEST;
+    let media = StatusCode::UNSUPPORTED_MEDIA_TYPE;
+    let cases = [
+        // Unknown action, missing field, invalid JSON, missing or wrong Content-Type.
+        (
+            "/api/v1/commands",
+            JSON,
+            r#"{"id":"a","action":"explode"}"#,
+            bad,
+            "invalid_command",
+        ),
+        (
+            "/api/v1/commands",
+            JSON,
+            r#"{"id":"b","action":"set_delay"}"#,
+            bad,
+            "invalid_command",
+        ),
+        (
+            "/api/v1/commands",
+            JSON,
+            r#"{"id":"c","action":"go_live""#,
+            bad,
+            "invalid_command",
+        ),
+        (
+            "/api/v1/commands",
+            None,
+            r#"{"id":"d","action":"go_live"}"#,
+            media,
+            "invalid_command",
+        ),
+        (
+            "/api/v1/commands",
+            Some("text/plain"),
+            r#"{"id":"e","action":"go_live"}"#,
+            media,
+            "invalid_command",
+        ),
+        ("/api/v1/routes", JSON, r#"{"id":"x"}"#, bad, "invalid_body"),
+        ("/api/v1/routes", None, "{}", media, "invalid_body"),
+        ("/api/v1/preferences", JSON, "not json", bad, "invalid_body"),
+        (
+            "/api/v1/preferences",
+            JSON,
+            r#"{"buffer_ms":"long"}"#,
+            bad,
+            "invalid_body",
+        ),
+        ("/api/v1/overlay-control", JSON, "[]", bad, "invalid_body"),
+        (
+            "/api/v1/overlay-test",
+            JSON,
+            r#"{"state":"nope"}"#,
+            bad,
+            "invalid_body",
+        ),
+        (
+            "/api/v1/shutdown",
+            JSON,
+            r#"{"force":"yes"}"#,
+            bad,
+            "invalid_body",
+        ),
+    ];
+    for (path, content_type, body, expected, reason) in cases {
+        let (status, kind, value) = send(&app, "POST", path, content_type, body).await;
+        assert_eq!(status, expected, "{path} {body}: {value}");
+        assert!(
+            kind.starts_with("application/json"),
+            "{path} {body}: {kind}"
+        );
+        assert_eq!(value["success"], false, "{path} {body}");
+        assert_eq!(value["reason"], reason, "{path} {body}");
+        assert!(value["message"].as_str().is_some_and(|m| !m.is_empty()));
+        assert!(
+            value["detail"].as_str().is_some_and(|d| !d.is_empty()),
+            "{value}"
+        );
+    }
+    assert!(!service.shutdown.is_cancelled());
+}
+
+/// D5: the `status` of a command response is the same document as `GET /status`.
+#[tokio::test]
+async fn d5_command_status_is_the_full_status_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let body = r#"{"id":"d5","action":"toggle_overlay"}"#;
+    let (status, _, value) = send(&app, "POST", "/api/v1/commands", JSON, body).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["success"], true);
+    assert_eq!(value["status"], service.snapshot().unwrap());
+    for key in [
+        "version",
+        "instance_id",
+        "routes_revision",
+        "preferences_revision",
+        "endpoints",
+    ] {
+        assert!(value["status"].get(key).is_some(), "status lacks {key}");
+    }
+    assert!(!value.to_string().contains("lan_secret"));
 }

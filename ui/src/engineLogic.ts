@@ -78,6 +78,8 @@ export function describeError(cause: unknown, options: { command?: boolean } = {
     if (status === 401) return problem('Session locale expirée. Réessayez.', 'Local session expired. Try again.');
     if (status === 403) return problem('Accès refusé par le moteur local.', 'The local engine denied access.');
     if (status === 409) return problem(`Le moteur a refusé la modification${extra}.`, `The engine refused the change${extra}.`);
+    // D3: `invalid_route` / `invalid_preferences`; the engine message names the field.
+    if (status === 422) return problem(`Valeur refusée par le moteur${extra}.`, `The engine rejected the value${extra}.`);
     if (status === 429) return problem('Trop de requêtes. Patientez un instant.', 'Too many requests. Wait a moment.');
     if (status === 502) return problem('Réponse invalide du moteur local.', 'Invalid response from the local engine.');
     if (status === 503) return problem(`Moteur indisponible${extra}.`, `Engine unavailable${extra}.`, 3);
@@ -102,6 +104,11 @@ const reasons: Record<string, Message> = {
   dump_exceeds_delay: { fr: 'coupe plus longue que le délai effectif (utilisez Panique)', en: 'cut longer than the effective delay (use Panic)' },
   no_active_delay: { fr: 'aucun délai actif à couper', en: 'no active delay to cut' },
   transition_in_progress: { fr: 'bascule déjà en cours', en: 'transition already in progress' },
+  // D1/D3: configuration and engine refusals answered with 409/503.
+  route_connected: { fr: 'la sortie est connectée, arrêtez son stream d’abord', en: 'the output is connected, stop its stream first' },
+  stream_active: { fr: 'un stream est actif, arrêtez-le d’abord', en: 'a stream is active, stop it first' },
+  routes_conflict: { fr: 'les sorties ont été modifiées ailleurs, rechargez-les', en: 'outputs were changed elsewhere, reload them' },
+  shutting_down: { fr: 'le moteur local s’arrête', en: 'the local engine is stopping' },
 };
 type NativeCode = { code: string; message: string; subject?: string };
 function isNativeCode(value: unknown): value is NativeCode {

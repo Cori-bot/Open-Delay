@@ -22,7 +22,7 @@ export async function startIsolatedEngine(root, prefix) {
   let cleaned;
   const stop = ({ origin, token } = {}) => cleaned ??= (async () => {
     if (origin && token && service.exitCode === null) {
-      await fetch(`${origin}/api/v1/shutdown`, { method: 'POST', headers: { Origin: origin, 'X-OpenDelay-Token': token } }).catch(() => undefined);
+      await fetch(`${origin}/api/v1/shutdown`, { method: 'POST', headers: { Origin: origin, 'X-OpenDelay-Token': token, 'Content-Type': 'application/json' }, body: JSON.stringify({ force: true }) }).catch(() => undefined);
     }
     // A graceful stop removes the ring itself; a kill leaves it, the directory removal below does not.
     if (service.exitCode === null && service.signalCode === null) await Promise.race([exited, sleep(10000)]);

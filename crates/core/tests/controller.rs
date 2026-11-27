@@ -1232,3 +1232,72 @@ fn k6_dump_and_panic_parse_from_json() {
     let panic: Command = serde_json::from_str(r#"{"id":"b","action":"panic"}"#).unwrap();
     assert_eq!(panic.action, Action::Panic);
 }
+
+/// D2 (T15): `set_mode` is the global `preferences.mode`, which every route's
+/// state reads (`instant_delayed`/`delayed`, dump, K1 intent). A mode change
+/// therefore resets every connected route to live, `route_ids` and group
+/// included or not, so no route keeps a delay built under the other mode.
+#[test]
+fn d2_set_mode_is_global_and_returns_every_connected_route_to_live() {
+    let mut c = controller(Mode::Instant);
+    enable_custom(&mut c);
+    let mut custom = c
+        .config()
+        .routes
+        .iter()
+        .find(|r| r.id == "custom")
+        .unwrap()
+        .clone();
+    custom.include_in_group = false;
+    c.save_route(custom).unwrap();
+    let twitch = c.connect("twitch").unwrap();
+    let custom = c.connect("custom").unwrap();
+    progress(&mut c, twitch, 60_000, 0);
+    c.progress(
+        "custom",
+        custom,
+        MediaProgress {
+            latest_source_ms: 60_000,
+            oldest_source_ms: 0,
+            bytes_received: 1000,
+            bytes_sent: 1000,
+            stored_bytes: 1000,
+        },
+    )
+    .unwrap();
+    // Only the route outside the group is delayed.
+    let delay = Command {
+        route_ids: Some(vec!["custom".into()]),
+        ..command("delay", Action::SetDelay { delay_ms: 15_000 })
+    };
+    let result = c.execute(delay);
+    assert!(result.success, "{result:?}");
+    let seek = c.drain_actions().pop().expect("seek");
+    c.applied("custom", custom, seek.revision, 45_000).unwrap();
+    assert_eq!(route(&c.snapshot(), "custom").state, "instant_delayed");
+    let set_mode = Command {
+        route_ids: Some(vec!["twitch".into()]),
+        ..command(
+            "mode",
+            Action::SetMode {
+                mode: Mode::Overlay,
+            },
+        )
+    };
+    let result = c.execute(set_mode);
+    assert!(result.success);
+    assert!(
+        result.results.is_empty(),
+        "no per-route selection is applied"
+    );
+    assert_eq!(c.config().preferences.mode, Mode::Overlay);
+    for id in ["twitch", "custom"] {
+        let status = c.snapshot();
+        let route = route(&status, id);
+        assert_eq!(route.desired_delay_ms, 0, "{id}");
+        assert_ne!(
+            route.state, "delayed",
+            "{id} kept a delay across the mode change"
+        );
+    }
+}

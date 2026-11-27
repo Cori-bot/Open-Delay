@@ -246,11 +246,64 @@ pub fn public_preferences(preferences: &open_delay_core::Preferences) -> serde_j
     value
 }
 
+/// Why the controller refused a configuration edit (D3): lets the API answer a
+/// refused value (`422`) apart from a state conflict (`409`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalKind {
+    /// A value failed validation (`CoreError::Invalid`).
+    Invalid,
+    /// The route is connected, or a running stream blocks the change.
+    Connected,
+    UnknownRoute,
+    /// The configuration changed since the client read it (stale revision or a
+    /// concurrent edit): reload and retry.
+    Conflict,
+    ShuttingDown,
+    Other,
+}
+
+/// A refused configuration edit: its kind and the (English) message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub kind: RefusalKind,
+    pub message: String,
+}
+impl Refusal {
+    pub fn new(kind: RefusalKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+impl From<open_delay_core::CoreError> for Refusal {
+    fn from(error: open_delay_core::CoreError) -> Self {
+        use open_delay_core::CoreError;
+        let kind = match &error {
+            CoreError::Invalid(_) => RefusalKind::Invalid,
+            CoreError::Connected => RefusalKind::Connected,
+            CoreError::UnknownRoute => RefusalKind::UnknownRoute,
+            _ => RefusalKind::Other,
+        };
+        Self::new(kind, error.to_string())
+    }
+}
+impl From<String> for Refusal {
+    fn from(message: String) -> Self {
+        Self::new(RefusalKind::Other, message)
+    }
+}
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Why a configuration edit did not complete.
 #[derive(Debug)]
 pub enum EditError {
     /// The controller refused the edit; nothing changed.
-    Rejected(String),
+    Rejected(Refusal),
     /// A write failed before the edit was applied or while restoring the disk state.
     NotSaved(String),
 }
@@ -274,6 +327,21 @@ impl Service {
             self.report_degraded();
             poisoned.into_inner()
         })
+    }
+    /// D1: a publisher is connected on at least one route. Outputs only exist
+    /// while their publisher is connected, so this is also "an output is active";
+    /// the same test guards the desktop Quit and the update installation.
+    pub fn stream_active(&self) -> bool {
+        self.lock_controller().snapshot().is_connected
+    }
+    /// D5: a command result as clients receive it, its `status` being the same
+    /// document as `GET /api/v1/status` and SSE (`snapshot()`, never the LAN secret).
+    pub fn command_response(&self, result: &CommandResult) -> serde_json::Value {
+        let mut value = serde_json::to_value(result).unwrap_or_default();
+        if let Some(status) = self.snapshot() {
+            value["status"] = status;
+        }
+        value
     }
     pub fn degraded_reason(&self) -> Option<&'static str> {
         self.controller.is_poisoned().then_some(CONTROLLER_POISONED)
@@ -350,13 +418,16 @@ impl Service {
     /// revalidates against the current controller before making the edit visible.
     pub async fn edit_config<F>(&self, apply: F) -> Result<(Config, Config), EditError>
     where
-        F: Fn(&mut Controller) -> Result<(), String> + Send + 'static,
+        F: Fn(&mut Controller) -> Result<(), Refusal> + Send + 'static,
     {
         let service = self.clone();
         tokio::task::spawn_blocking(move || {
             let _gate = config_write_gate().blocking_lock();
             if service.shutdown.is_cancelled() {
-                return Err(EditError::Rejected("The service is shutting down".into()));
+                return Err(EditError::Rejected(Refusal::new(
+                    RefusalKind::ShuttingDown,
+                    "The service is shutting down",
+                )));
             }
             let mut draft = service.lock_controller().clone();
             let before = draft.config().clone();
@@ -378,7 +449,10 @@ impl Service {
                         Err(reason) => reason,
                     }
                 } else {
-                    "Configuration changed concurrently; reload and retry".into()
+                    Refusal::new(
+                        RefusalKind::Conflict,
+                        "Configuration changed concurrently; reload and retry",
+                    )
                 };
                 (reason, controller.config().clone())
             };
@@ -444,7 +518,7 @@ impl Service {
             preferences.lan_secret.clone_from(&secret);
             controller
                 .update_preferences(preferences)
-                .map_err(|e| e.to_string())
+                .map_err(Refusal::from)
         })
         .await?;
         {

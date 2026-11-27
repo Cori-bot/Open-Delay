@@ -79,6 +79,7 @@ describe('U-I1 / U-I4 localized errors', () => {
   });
   it('maps HTTP status codes to explanations and keeps the engine detail', () => {
     const conflict = describeError(new ApiError('Route ids and local paths must be unique', 409));
+    // An older engine answered validation refusals with a bare 409: still explained.
     expect(conflict.fr).toMatch(/refus/);
     expect(conflict.fr).toContain('Route ids and local paths must be unique');
     expect(describeError(new ApiError('Invalid session token', 401)).fr).toMatch(/session/i);
@@ -104,6 +105,21 @@ describe('U-I1 / U-I4 localized errors', () => {
     expect(partial?.fr).toMatch(/reconnexion/i);
     expect(partial?.en).toMatch(/reconnect/i);
     expect(commandProblem({ ...base, success: false, reason: 'stream_disconnected', message: 'No connected routes selected' })?.fr).toMatch(/connect/);
+  });
+  it('D3: a refused value (422) keeps the engine detail; state conflicts are explained', () => {
+    const invalid = describeError(new ApiError('Invalid upstream URL', 422, 'invalid_route'));
+    expect(invalid.fr).toMatch(/refusée/);
+    expect(invalid.fr).toContain('Invalid upstream URL');
+    expect(invalid.en).toMatch(/rejected the value/);
+    expect(describeError(new ApiError('Invalid preferences', 422, 'invalid_preferences')).en).toContain('Invalid preferences');
+    expect(describeError(new ApiError('Route is currently connected', 409, 'route_connected')).fr).toMatch(/connectée/);
+    expect(describeError(new ApiError('Route is currently connected', 409, 'stream_active')).en).toMatch(/stream is active/);
+    expect(describeError(new ApiError('Configuration changed concurrently; reload and retry', 409, 'routes_conflict')).en).toMatch(/changed elsewhere/);
+  });
+  it('D4: a malformed request (400 invalid_command) keeps the engine detail', () => {
+    const malformed = describeError(new ApiError('Request body is not valid', 400, 'invalid_command'));
+    expect(malformed.fr).toMatch(/refusé/);
+    expect(malformed.en).toContain('Request body is not valid');
   });
   it('U-I3: explains a preferences conflict instead of a generic refusal', () => {
     const conflict = describeError(new ApiError('Preferences changed since they were read', 409, 'preferences_conflict'));

@@ -277,7 +277,7 @@ def main() -> int:
     finally:
         if ctx["base"] and ctx["token"]:
             try:
-                api("/shutdown", {})
+                api("/shutdown", {"force": True})
             except Exception as error:  # report, still clean up
                 print("Graceful shutdown request failed:", type(error).__name__, flush=True)
         for proc in reversed(processes):

@@ -34,3 +34,9 @@ test('K6: Dump inspector shows a seconds field (default 5) and saves dump_second
   nodes.get('dump').value='0'; listeners.get('dump')();
   assert.match(nodes.get('message').textContent,/1–600/);
 });
+
+test('D5: the inspector explains when Dump/Panic show N/A (capability reported by the engine)', async () => {
+  const html=await readFile(new URL('../dev.opendelay.sdPlugin/ui/settings.html',import.meta.url),'utf8');
+  assert.doesNotMatch(html,/until Open-Delay supports it/);
+  assert.match(html,/Dump and Panic show N\/A only when the running Open-Delay engine does not report the dump or panic capability/);
+});

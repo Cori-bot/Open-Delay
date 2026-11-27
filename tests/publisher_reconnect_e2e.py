@@ -111,7 +111,7 @@ def api(base, token, path, body=None):
 
 def shutdown(base, token):
     try:
-        api(base, token, '/shutdown', {})
+        api(base, token, '/shutdown', {'force': True})
     except OSError:
         pass
 

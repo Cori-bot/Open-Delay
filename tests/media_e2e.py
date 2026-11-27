@@ -270,7 +270,7 @@ try:
 finally:
     if base and token:
         try:
-            api('/shutdown', {})
+            api('/shutdown', {'force': True})
         except Exception as error:
             print('Graceful shutdown request failed:', type(error).__name__, flush=True)
     for proc in reversed(processes):

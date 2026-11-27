@@ -1,6 +1,6 @@
 use crate::Service;
 use axum::{
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{
@@ -25,6 +25,45 @@ fn failure(code: StatusCode, message: impl ToString) -> Response {
     (
         code,
         Json(json!({"success":false,"message":message.to_string()})),
+    )
+        .into_response()
+}
+
+/// `{success:false,reason,message}` refusal.
+fn refusal(code: StatusCode, reason: &str, message: impl ToString) -> Response {
+    (
+        code,
+        Json(json!({"success":false,"reason":reason,"message":message.to_string()})),
+    )
+        .into_response()
+}
+
+/// D4: `reason` of a malformed `POST /api/v1/commands` body.
+const INVALID_COMMAND: &str = "invalid_command";
+/// D4: `reason` of a malformed body on the other JSON endpoints.
+const INVALID_BODY: &str = "invalid_body";
+
+/// D4: Axum's JSON rejection as the engine's JSON refusal: `415` without a JSON
+/// `Content-Type`, the extractor's own status for an unreadable or oversized
+/// body (`413`), `400` for invalid JSON or a body of the wrong shape (unknown
+/// `action`, missing field). `detail` is the extractor's explanation.
+fn bad_body(rejection: JsonRejection, reason: &str) -> Response {
+    let (code, message) = match &rejection {
+        JsonRejection::MissingJsonContentType(_) => (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+        ),
+        JsonRejection::BytesRejection(_) => (rejection.status(), "Request body unreadable"),
+        _ => (StatusCode::BAD_REQUEST, "Request body is not valid"),
+    };
+    malformed(code, reason, message, rejection.body_text())
+}
+fn malformed(code: StatusCode, reason: &str, message: &str, detail: impl ToString) -> Response {
+    (
+        code,
+        Json(
+            json!({"success":false,"reason":reason,"message":message,"detail":detail.to_string()}),
+        ),
     )
         .into_response()
 }
@@ -235,7 +274,37 @@ async fn status(State(service): State<Service>) -> Response {
         None => failure(StatusCode::INTERNAL_SERVER_ERROR, "Controller unavailable"),
     }
 }
-async fn shutdown(State(service): State<Service>) -> Response {
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ShutdownRequest {
+    #[serde(default)]
+    force: bool,
+}
+/// D1: refused while a stream is active, unless `{"force":true}`. A request
+/// without a body (and without `Content-Type`) is the unforced form.
+async fn shutdown(
+    State(service): State<Service>,
+    body: Result<Option<Json<ShutdownRequest>>, JsonRejection>,
+) -> Response {
+    let request = match body {
+        Ok(body) => body.map(|Json(request)| request).unwrap_or_default(),
+        Err(rejection) => return bad_body(rejection, INVALID_BODY),
+    };
+    if !request.force && service.stream_active() {
+        return refusal(
+            StatusCode::CONFLICT,
+            "stream_active",
+            r#"A stream is active; stopping the engine would cut the output. Send {"force":true} to stop anyway"#,
+        );
+    }
+    service.record(
+        "info",
+        if request.force {
+            "Engine stop requested through the API (forced)"
+        } else {
+            "Engine stop requested through the API"
+        },
+    );
     service.shutdown.cancel();
     Json(json!({"success":true})).into_response()
 }
@@ -293,8 +362,12 @@ async fn overlay_control(State(service): State<Service>) -> Response {
 }
 async fn save_overlay_control(
     State(service): State<Service>,
-    Json(config): Json<crate::overlay::OverlayConfig>,
+    body: Result<Json<crate::overlay::OverlayConfig>, JsonRejection>,
 ) -> Response {
+    let config = match body {
+        Ok(Json(config)) => config,
+        Err(rejection) => return bad_body(rejection, INVALID_BODY),
+    };
     if let Err(error) = config.validate() {
         return failure(StatusCode::BAD_REQUEST, error);
     }
@@ -313,8 +386,12 @@ async fn save_overlay_control(
 }
 async fn test_overlay(
     State(service): State<Service>,
-    Json(request): Json<crate::overlay::TestRequest>,
+    body: Result<Json<crate::overlay::TestRequest>, JsonRejection>,
 ) -> Response {
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejection) => return bad_body(rejection, INVALID_BODY),
+    };
     overlay_response(
         access_overlay(&service, move |control| {
             control
@@ -395,7 +472,14 @@ async fn overlay_status(
     result.extend(control);
     Json(Value::Object(result)).into_response()
 }
-async fn command(State(service): State<Service>, Json(command): Json<Command>) -> Response {
+async fn command(
+    State(service): State<Service>,
+    body: Result<Json<Command>, JsonRejection>,
+) -> Response {
+    let command = match body {
+        Ok(Json(command)) => command,
+        Err(rejection) => return bad_body(rejection, INVALID_COMMAND),
+    };
     let result = service.execute_and_persist(command).await;
     service.record(
         if result.success { "info" } else { "warning" },
@@ -411,12 +495,47 @@ async fn command(State(service): State<Service>, Json(command): Json<Command>) -
     } else {
         StatusCode::OK
     };
-    (code, Json(result)).into_response()
+    (code, Json(service.command_response(&result))).into_response()
 }
-fn edit_response(result: Result<Value, crate::EditError>) -> Response {
+/// What a refused configuration edit is about, for its HTTP answer (D3).
+#[derive(Clone, Copy)]
+enum Section {
+    Routes,
+    Preferences,
+}
+/// D3: a refused value is `422`, a state conflict `409`, each with its `reason`.
+fn edit_response(result: Result<Value, crate::EditError>, section: Section) -> Response {
+    use crate::RefusalKind;
     match result {
         Ok(value) => Json(value).into_response(),
-        Err(crate::EditError::Rejected(e)) => failure(StatusCode::CONFLICT, e),
+        Err(crate::EditError::Rejected(refused)) => {
+            let (code, reason) = match (refused.kind, section) {
+                (RefusalKind::Invalid, Section::Routes) => {
+                    (StatusCode::UNPROCESSABLE_ENTITY, "invalid_route")
+                }
+                (RefusalKind::Invalid, Section::Preferences) => {
+                    (StatusCode::UNPROCESSABLE_ENTITY, "invalid_preferences")
+                }
+                (RefusalKind::Connected, Section::Routes) => {
+                    (StatusCode::CONFLICT, "route_connected")
+                }
+                (RefusalKind::Connected, Section::Preferences) => {
+                    (StatusCode::CONFLICT, "stream_active")
+                }
+                (RefusalKind::UnknownRoute, _) => (StatusCode::NOT_FOUND, "unknown_route"),
+                (RefusalKind::Conflict, Section::Routes) => {
+                    (StatusCode::CONFLICT, "routes_conflict")
+                }
+                (RefusalKind::Conflict, Section::Preferences) => {
+                    (StatusCode::CONFLICT, PREFERENCES_CONFLICT)
+                }
+                (RefusalKind::ShuttingDown, _) => {
+                    (StatusCode::SERVICE_UNAVAILABLE, "shutting_down")
+                }
+                (RefusalKind::Other, _) => (StatusCode::CONFLICT, "rejected"),
+            };
+            refusal(code, reason, refused.message)
+        }
         Err(crate::EditError::NotSaved(e)) => failure(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Cannot save the configuration: {e}"),
@@ -428,19 +547,26 @@ async fn routes(State(service): State<Service>) -> Response {
     let revision = crate::revision_of(&routes);
     Json(json!({"routes": routes, "revision": revision})).into_response()
 }
-async fn upsert_route(State(service): State<Service>, Json(route): Json<Route>) -> Response {
+async fn upsert_route(
+    State(service): State<Service>,
+    body: Result<Json<Route>, JsonRejection>,
+) -> Response {
+    let route = match body {
+        Ok(Json(route)) => route,
+        Err(rejection) => return bad_body(rejection, INVALID_BODY),
+    };
     let result = service
-        .edit_config(move |c| c.upsert_route(route.clone()).map_err(|e| e.to_string()))
+        .edit_config(move |c| c.upsert_route(route.clone()).map_err(crate::Refusal::from))
         .await
         .map(|(_, after)| json!({"success":true,"revision":crate::revision_of(&after.routes),"routes":after.routes}));
-    edit_response(result)
+    edit_response(result, Section::Routes)
 }
 async fn remove_route(State(service): State<Service>, Path(id): Path<String>) -> Response {
     let result = service
-        .edit_config(move |c| c.remove_route(&id).map_err(|e| e.to_string()))
+        .edit_config(move |c| c.remove_route(&id).map_err(crate::Refusal::from))
         .await
         .map(|(_, after)| json!({"success":true,"revision":crate::revision_of(&after.routes),"routes":after.routes}));
-    edit_response(result)
+    edit_response(result, Section::Routes)
 }
 /// `ETag` value for a preferences revision (a strong, quoted entity tag).
 fn etag(revision: &str) -> HeaderValue {
@@ -461,7 +587,7 @@ async fn lan(State(service): State<Service>) -> Response {
 async fn regenerate_lan(State(service): State<Service>) -> Response {
     match service.regenerate_lan_secret().await {
         Ok(()) => lan(State(service)).await,
-        Err(error) => edit_response(Err(error)),
+        Err(error) => edit_response(Err(error), Section::Preferences),
     }
 }
 /// C-7: the only call that reaches Twitch, and only when the user asks.
@@ -531,8 +657,12 @@ fn expected_revision(headers: &axum::http::HeaderMap, body: &Value) -> Option<St
 async fn save_preferences(
     State(service): State<Service>,
     headers: axum::http::HeaderMap,
-    Json(body): Json<Value>,
+    body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => return bad_body(rejection, INVALID_BODY),
+    };
     let expected = expected_revision(&headers, &body);
     let preferences: Preferences = match serde_json::from_value(body) {
         // SEC2: this write never sets the LAN secret (`POST /api/v1/lan/regenerate`
@@ -542,8 +672,10 @@ async fn save_preferences(
             ..preferences
         },
         Err(error) => {
-            return failure(
-                StatusCode::UNPROCESSABLE_ENTITY,
+            return malformed(
+                StatusCode::BAD_REQUEST,
+                INVALID_BODY,
+                "Request body is not valid",
                 format!("Invalid preferences: {error}"),
             )
         }
@@ -553,11 +685,14 @@ async fn save_preferences(
             // Checked inside the edit: the write gate makes check-and-save atomic.
             if let Some(expected) = &expected {
                 if &crate::preferences_revision(&c.config().preferences) != expected {
-                    return Err(PREFERENCES_CONFLICT.into());
+                    return Err(crate::Refusal::new(
+                        crate::RefusalKind::Conflict,
+                        PREFERENCES_CONFLICT,
+                    ));
                 }
             }
             c.update_preferences(preferences.clone())
-                .map_err(|e| e.to_string())
+                .map_err(crate::Refusal::from)
         })
         .await
         .map(|(before, after)| {
@@ -570,7 +705,9 @@ async fn save_preferences(
             json!({"success":true,"restart_required":restart,"revision":crate::preferences_revision(new),"preferences":crate::public_preferences(new)})
         });
     match result {
-        Err(crate::EditError::Rejected(reason)) if reason == PREFERENCES_CONFLICT => {
+        Err(crate::EditError::Rejected(refused))
+            if refused.kind == crate::RefusalKind::Conflict =>
+        {
             let current =
                 crate::preferences_revision(&service.lock_controller().config().preferences);
             let mut response = (
@@ -587,7 +724,7 @@ async fn save_preferences(
             response.headers_mut().insert(header::ETAG, etag(&revision));
             response
         }
-        other => edit_response(other),
+        other => edit_response(other, Section::Preferences),
     }
 }
 async fn diagnostics(State(service): State<Service>) -> Response {
