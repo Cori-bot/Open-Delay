@@ -3148,3 +3148,159 @@ async fn k6_panic_without_a_live_keyframe_fails_within_the_freeze_bound() {
     );
     harness.shutdown().await;
 }
+
+/// RR2: a panic in a publisher task still runs its cleanup: the route is
+/// disconnected with a visible error, the stream is no longer active and the
+/// same publisher can connect again.
+#[tokio::test]
+async fn rr2_a_panicking_publisher_is_disconnected_with_a_visible_error() {
+    // Hidden seam: panics only on this test's marked payload.
+    engine::set_media_hook(|_, message| {
+        if message.payload.ends_with(b"RR2-PANIC") {
+            panic!("injected publisher panic");
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = service(dir.path(), upstream.local_addr().unwrap());
+    let (ingest, server) = start_ingest(&service).await;
+    let mut writer = publish(ingest).await;
+    wait_connected(&service, true).await;
+    send(&mut writer, video_config()).await;
+    let mut poisoned = keyframe(0, 0);
+    let mut payload = poisoned.payload.to_vec();
+    payload.extend_from_slice(b"RR2-PANIC");
+    poisoned.payload = payload.into();
+    send(&mut writer, poisoned).await;
+    let status = wait_connected(&service, false).await;
+    assert!(
+        status.error.as_deref().is_some_and(|e| e.contains("panic")),
+        "{status:?}"
+    );
+    assert!(!service.stream_active());
+    let diagnostics: Vec<String> = service
+        .diagnostics
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.level == "error")
+        .map(|entry| entry.message.clone())
+        .collect();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|m| m.contains("custom") && m.contains("panic")),
+        "{diagnostics:?}"
+    );
+    // The route (and its publish name) is free again.
+    let _again = publish(ingest).await;
+    wait_connected(&service, true).await;
+    service.shutdown.cancel();
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// RR9: after a re-anchor, every forwarded track gets its configuration
+/// before its first coded packet, including an audio track configured after
+/// the anchor keyframe (late audio configuration).
+#[tokio::test]
+async fn rr9_reanchor_sends_every_track_configuration_before_its_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = service(dir.path(), upstream.local_addr().unwrap());
+    let (ingest, server) = start_ingest(&service).await;
+    let received = Arc::new(Mutex::new(Vec::<Message>::new()));
+    let log = received.clone();
+    let platform = tokio::spawn(async move {
+        loop {
+            let (mut reader, _writer, _) = accept_publish_recording_connect(&upstream).await;
+            while let Ok(message) = reader.read_message().await {
+                if message.is_media() {
+                    log.lock().unwrap().push(message);
+                }
+            }
+        }
+    });
+    let mut writer = publish(ingest).await;
+    send(&mut writer, video_config()).await;
+    let (mut slot, mut audio, mut audio_configured, mut seeked) = (0u64, 0u64, false, false);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(3200) {
+        let video_at = frame_ms(slot);
+        let audio_at = 700 + audio * 21;
+        let (message, at) = if !audio_configured && video_at >= 700 {
+            audio_configured = true;
+            (audio_config(), 700)
+        } else if !audio_configured || video_at <= audio_at {
+            slot += 1;
+            (
+                twitch_video(0, (slot - 1).is_multiple_of(GOP), video_at),
+                video_at,
+            )
+        } else {
+            audio += 1;
+            (twitch_audio(0, audio_at), audio_at)
+        };
+        tokio::time::sleep_until(started + Duration::from_millis(at)).await;
+        send(&mut writer, message).await;
+        if !seeked && at >= 1600 {
+            // Target source 400: the anchor keyframe (0) precedes the audio
+            // configuration (700).
+            let result = service.lock_controller().execute(Command {
+                id: "rr9-seek".into(),
+                route_ids: None,
+                action: Action::SetDelay { delay_ms: 1200 },
+            });
+            assert!(result.success, "{result:?}");
+            seeked = true;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let status = route_status(&service);
+    assert!(status.error.is_none(), "{:?}", status.error);
+    let events: Vec<_> = received
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(track_event)
+        .collect();
+    // A video configuration opens each segment (start, then every re-anchor).
+    let mut segments = 0;
+    let mut configured = std::collections::HashSet::new();
+    let mut coded_audio_after_reanchor = 0;
+    for (key, event) in &events {
+        match event {
+            TrackEvent::Config if *key == (rtmp::VIDEO, 0) => {
+                segments += 1;
+                configured.clear();
+                configured.insert(*key);
+            }
+            TrackEvent::Config => {
+                configured.insert(*key);
+            }
+            TrackEvent::Coded { .. } => {
+                assert!(
+                    configured.contains(key),
+                    "{key:?} coded before its configuration in segment {segments}"
+                );
+                if segments > 1 && key.0 == rtmp::AUDIO {
+                    coded_audio_after_reanchor += 1;
+                }
+            }
+        }
+    }
+    assert!(segments >= 2, "no re-anchor observed ({segments} segments)");
+    assert!(
+        coded_audio_after_reanchor > 0,
+        "no audio forwarded after the re-anchor"
+    );
+    service.shutdown.cancel();
+    drop(writer);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+    platform.abort();
+}

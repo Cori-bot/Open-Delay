@@ -188,7 +188,30 @@ impl RunningService {
     pub async fn stop(self) {
         self.service.shutdown.cancel();
         for task in self.tasks {
-            let _ = task.await;
+            // RR12: a task that panicked is reported, never ignored.
+            if let Err(error) = task.await {
+                let outcome = if error.is_panic() {
+                    "panicked"
+                } else {
+                    "was cancelled"
+                };
+                let message = format!("Engine task {outcome} while stopping");
+                eprintln!("{message}");
+                self.service.record("error", &message);
+            }
+        }
+        // RR7: the last history owner is dropped off the runtime workers and
+        // waited for (bounded), so the ring file is gone when `stop` returns.
+        let history = self.service.history.clone();
+        drop(self.service);
+        if let Ok(history) = std::sync::Arc::try_unwrap(history) {
+            let closing = tokio::task::spawn_blocking(move || history.close());
+            if tokio::time::timeout(std::time::Duration::from_secs(10), closing)
+                .await
+                .is_err()
+            {
+                eprintln!("History writer did not finish within 10 seconds");
+            }
         }
         if let Err(error) = std::fs::remove_file(&self.runtime_path) {
             if error.kind() != std::io::ErrorKind::NotFound {
@@ -334,6 +357,18 @@ impl Service {
     pub fn stream_active(&self) -> bool {
         self.lock_controller().snapshot().is_connected
     }
+    /// RR3 (D1): stops the engine unless a stream is active (or `force`).
+    /// The check and the cancellation share the controller lock, under which
+    /// publisher admission refuses a cancelled engine: a publisher is either
+    /// seen here (refusal) or never admitted.
+    pub fn stop_unless_streaming(&self, force: bool) -> bool {
+        let controller = self.lock_controller();
+        if !force && controller.snapshot().is_connected {
+            return false;
+        }
+        self.shutdown.cancel();
+        true
+    }
     /// D5: a command result as clients receive it, its `status` being the same
     /// document as `GET /api/v1/status` and SSE (`snapshot()`, never the LAN secret).
     pub fn command_response(&self, result: &CommandResult) -> serde_json::Value {
@@ -401,8 +436,11 @@ impl Service {
     /// leave an older configuration on disk.
     async fn persist_latest(&self) -> Result<(), String> {
         let service = self.clone();
+        // RR1: waiting for the gate holds no blocking-pool thread; the guard
+        // moves into the blocking write and is released when it ends.
+        let gate = config_write_gate().lock().await;
         tokio::task::spawn_blocking(move || {
-            let _gate = config_write_gate().blocking_lock();
+            let _gate = gate;
             if service.shutdown.is_cancelled() {
                 return Err("The service is shutting down".into());
             }
@@ -421,15 +459,18 @@ impl Service {
         F: Fn(&mut Controller) -> Result<(), Refusal> + Send + 'static,
     {
         let service = self.clone();
+        // RR1: see `persist_latest`.
+        let gate = config_write_gate().lock().await;
         tokio::task::spawn_blocking(move || {
-            let _gate = config_write_gate().blocking_lock();
+            let _gate = gate;
             if service.shutdown.is_cancelled() {
                 return Err(EditError::Rejected(Refusal::new(
                     RefusalKind::ShuttingDown,
                     "The service is shutting down",
                 )));
             }
-            let mut draft = service.lock_controller().clone();
+            // RR6: configuration and route state only, not the command history.
+            let mut draft = service.lock_controller().edit_draft();
             let before = draft.config().clone();
             apply(&mut draft).map_err(EditError::Rejected)?;
             let after = draft.config().clone();

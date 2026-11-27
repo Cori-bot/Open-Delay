@@ -265,13 +265,29 @@ impl Controller {
     pub fn config(&self) -> &Config {
         &self.config
     }
+    /// RR6: a copy to try a configuration edit on: configuration and route
+    /// state, without the command deduplication history or pending actions.
+    pub fn edit_draft(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            runtime: self.runtime.clone(),
+            sequence: self.sequence,
+            overlay_hidden: self.overlay_hidden,
+            actions: Vec::new(),
+            dedup: VecDeque::new(),
+            entry_capacity: self.entry_capacity,
+        }
+    }
     pub fn snapshot(&self) -> Status {
         let routes: Vec<_> = self
             .config
             .routes
             .iter()
             .map(|r| {
-                let s = &self.runtime[&r.id];
+                // RR10: every configured route has a runtime entry; a missing
+                // one reads as idle instead of panicking.
+                let idle = Runtime::default();
+                let s = self.runtime.get(&r.id).unwrap_or(&idle);
                 let available = Self::available(s);
                 let target = if s.desired > 0 {
                     s.desired
@@ -777,8 +793,9 @@ impl Controller {
                 .routes
                 .iter()
                 .filter(|r| {
-                    let s = &self.runtime[&r.id];
-                    r.include_in_group && (s.connected || (return_live && s.resume.is_some()))
+                    self.runtime.get(&r.id).is_some_and(|s| {
+                        r.include_in_group && (s.connected || (return_live && s.resume.is_some()))
+                    })
                 })
                 .map(|r| r.id.clone())
                 .collect()
@@ -855,7 +872,14 @@ impl Controller {
                 continue;
             }
             let mode = self.config.preferences.mode;
-            let s = self.runtime.get_mut(&id).expect("route checked");
+            let Some(s) = self.runtime.get_mut(&id) else {
+                results.push(RouteResult {
+                    route_id: id,
+                    success: false,
+                    reason: Some("unknown_route".into()),
+                });
+                continue;
+            };
             s.revision += 1;
             s.desired = target;
             s.seeking = false;
@@ -1057,7 +1081,9 @@ impl Controller {
             self.config
                 .routes
                 .iter()
-                .filter(|r| r.include_in_group && self.runtime[&r.id].connected)
+                .filter(|r| {
+                    r.include_in_group && self.runtime.get(&r.id).is_some_and(|s| s.connected)
+                })
                 .map(|r| r.id.clone())
                 .collect()
         });
@@ -1093,7 +1119,14 @@ impl Controller {
                 });
                 continue;
             }
-            let s = self.runtime.get_mut(&id).expect("route checked");
+            let Some(s) = self.runtime.get_mut(&id) else {
+                results.push(RouteResult {
+                    route_id: id,
+                    success: false,
+                    reason: Some("unknown_route".into()),
+                });
+                continue;
+            };
             s.revision += 1;
             s.dump_target = Some(s.desired.max(s.effective));
             s.pending = None;

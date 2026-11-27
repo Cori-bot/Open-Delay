@@ -133,11 +133,8 @@ fn secure_config(config: &tauri_plugin_updater::Config) -> bool {
         && !config.allow_downgrades
 }
 fn any_route_connected(service: &open_delay_service::Service) -> Result<bool, String> {
-    let controller = service
-        .controller
-        .lock()
-        .map_err(|_| "Controller unavailable")?;
-    Ok(active_output(&controller.snapshot()))
+    // RR11: a poisoned controller is recovered (and reported) as everywhere else.
+    Ok(active_output(&service.lock_controller().snapshot()))
 }
 fn active_output(status: &open_delay_core::Status) -> bool {
     status.routes.iter().any(|route| route.is_connected)
@@ -283,9 +280,7 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<Snapshot, NativePro
             .lock()
             .map_err(|_| NativeProblem::state_unavailable())?;
         if let Some(running) = guard.as_ref() {
-            let controller = running.service.controller.lock().map_err(|_| {
-                NativeProblem::new("controller_unavailable", "Controller unavailable")
-            })?;
+            let controller = running.service.lock_controller();
             if active_output(&controller.snapshot()) {
                 return state.failure(&app, "A streaming output started during download. Stop every output and retry the installation");
             }

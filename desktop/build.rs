@@ -5,7 +5,6 @@ const COMMANDS: &[&str] = &[
     "desktop_status",
     "retry_service",
     "apply_desktop_preferences",
-    "quit_app",
     "update_status",
     "check_update",
     "install_update",

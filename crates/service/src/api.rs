@@ -58,6 +58,53 @@ fn bad_body(rejection: JsonRejection, reason: &str) -> Response {
     };
     malformed(code, reason, message, rejection.body_text())
 }
+/// RR8: a POST preferences/routes body as its type, refusing (`400`
+/// `invalid_body`) any field the type does not have (a typo would otherwise
+/// be dropped silently). `extras` are top-level fields the endpoint reads
+/// itself. Loading `config.json` stays tolerant of unknown fields.
+fn strict_body<T>(body: Value, extras: &[&str], what: &str) -> Result<T, String>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let parsed: T =
+        serde_json::from_value(body.clone()).map_err(|error| format!("Invalid {what}: {error}"))?;
+    let known = serde_json::to_value(&parsed).unwrap_or_default();
+    let mut unknown = Vec::new();
+    unknown_fields(&body, &known, "", &mut unknown);
+    unknown.retain(|path| !extras.contains(&path.as_str()));
+    if unknown.is_empty() {
+        Ok(parsed)
+    } else {
+        Err(format!("Unknown {what} field(s): {}", unknown.join(", ")))
+    }
+}
+/// RR8: `400` `invalid_body` with the `strict_body` detail.
+fn invalid_body(detail: String) -> Response {
+    malformed(
+        StatusCode::BAD_REQUEST,
+        INVALID_BODY,
+        "Request body is not valid",
+        detail,
+    )
+}
+/// Paths of `body` object keys that `known` (the parsed value, serialised)
+/// does not have, at any depth.
+fn unknown_fields(body: &Value, known: &Value, prefix: &str, found: &mut Vec<String>) {
+    let (Value::Object(body), Value::Object(known)) = (body, known) else {
+        return;
+    };
+    for (key, value) in body {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match known.get(key) {
+            Some(known) => unknown_fields(value, known, &path, found),
+            None => found.push(path),
+        }
+    }
+}
 fn malformed(code: StatusCode, reason: &str, message: &str, detail: impl ToString) -> Response {
     (
         code,
@@ -290,7 +337,8 @@ async fn shutdown(
         Ok(body) => body.map(|Json(request)| request).unwrap_or_default(),
         Err(rejection) => return bad_body(rejection, INVALID_BODY),
     };
-    if !request.force && service.stream_active() {
+    // RR3: checked and cancelled under the controller lock that admission takes.
+    if !service.stop_unless_streaming(request.force) {
         return refusal(
             StatusCode::CONFLICT,
             "stream_active",
@@ -305,7 +353,6 @@ async fn shutdown(
             "Engine stop requested through the API"
         },
     );
-    service.shutdown.cancel();
     Json(json!({"success":true})).into_response()
 }
 #[derive(serde::Deserialize)]
@@ -549,10 +596,13 @@ async fn routes(State(service): State<Service>) -> Response {
 }
 async fn upsert_route(
     State(service): State<Service>,
-    body: Result<Json<Route>, JsonRejection>,
+    body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let route = match body {
-        Ok(Json(route)) => route,
+    let route: Route = match body {
+        Ok(Json(body)) => match strict_body(body, &[], "route") {
+            Ok(route) => route,
+            Err(detail) => return invalid_body(detail),
+        },
         Err(rejection) => return bad_body(rejection, INVALID_BODY),
     };
     let result = service
@@ -664,22 +714,16 @@ async fn save_preferences(
         Err(rejection) => return bad_body(rejection, INVALID_BODY),
     };
     let expected = expected_revision(&headers, &body);
-    let preferences: Preferences = match serde_json::from_value(body) {
-        // SEC2: this write never sets the LAN secret (`POST /api/v1/lan/regenerate`
-        // does); an empty one keeps the current secret.
-        Ok(preferences) => Preferences {
-            lan_secret: String::new(),
-            ..preferences
-        },
-        Err(error) => {
-            return malformed(
-                StatusCode::BAD_REQUEST,
-                INVALID_BODY,
-                "Request body is not valid",
-                format!("Invalid preferences: {error}"),
-            )
-        }
-    };
+    let preferences: Preferences =
+        match strict_body(body, &["revision", "lan_secret"], "preferences") {
+            // SEC2: this write never sets the LAN secret (`POST /api/v1/lan/regenerate`
+            // does); an empty one keeps the current secret.
+            Ok(preferences) => Preferences {
+                lan_secret: String::new(),
+                ..preferences
+            },
+            Err(detail) => return invalid_body(detail),
+        };
     let result = service
         .edit_config(move |c| {
             // Checked inside the edit: the write gate makes check-and-save atomic.

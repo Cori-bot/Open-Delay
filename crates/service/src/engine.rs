@@ -109,6 +109,17 @@ const MEDIA_EXPIRED: &str = "Selected media expired; delay protection stopped";
 #[doc(hidden)]
 pub type WriteHook = Box<dyn Fn(&PacketMeta) + Send + Sync>;
 
+/// Hidden test seam: runs on the publisher task for each ingested media
+/// message (route id, message), e.g. to inject a panic in one publisher.
+#[doc(hidden)]
+pub type MediaHook = fn(&str, &Message);
+static MEDIA_HOOK: std::sync::OnceLock<MediaHook> = std::sync::OnceLock::new();
+/// Installs the process-wide media hook once; later calls are ignored.
+#[doc(hidden)]
+pub fn set_media_hook(hook: MediaHook) {
+    let _ = MEDIA_HOOK.set(hook);
+}
+
 /// Shared media history. The index lock only guards metadata: payloads are
 /// written by one dedicated thread fed by a bounded queue (in ring order) and
 /// read through a separate handle on the blocking pool, so a slow disk never
@@ -252,15 +263,31 @@ impl History {
     }
 }
 
-/// T11b: closing the queue ends the writer thread, which releases its share of
-/// the index; the ring file is then removed when this value finishes dropping,
-/// instead of depending on a detached thread outliving the process.
-impl Drop for History {
-    fn drop(&mut self) {
+impl History {
+    /// T11b: closes the write queue and waits for the writer thread, which
+    /// releases its share of the index, so the ring file is removed when this
+    /// returns. Blocking: call it off the runtime workers (`spawn_blocking`).
+    #[doc(hidden)]
+    pub fn close(mut self) {
+        self.finish(true);
+    }
+    fn finish(&mut self, wait: bool) {
         drop(std::mem::replace(&mut self.queue, mpsc::channel().0));
-        if let Some(worker) = self.worker.take() {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        // RR7: never wait for the disk on a runtime thread. The writer drains
+        // its queue, then drops the last share of the index, which removes
+        // the ring file; `RunningService::stop` waits for it with `close`.
+        if wait || tokio::runtime::Handle::try_current().is_err() {
             let _ = worker.join();
         }
+    }
+}
+
+impl Drop for History {
+    fn drop(&mut self) {
+        self.finish(false);
     }
 }
 
@@ -445,7 +472,15 @@ pub(crate) async fn serve_ingest<L: Ingest>(
                     Err(_)=>{}
                 }
             }
-            _=tasks.join_next(), if !tasks.is_empty()=>{}
+            joined=tasks.join_next(), if !tasks.is_empty()=>{
+                // RR2: the route of a panicked publisher is already released
+                // by its cleanup guard; the panic itself is never silent.
+                if let Some(Err(error))=joined {
+                    if error.is_panic() {
+                        service.record("error","RTMP publisher task panicked; its route was released");
+                    }
+                }
+            }
         }
     }
     if let Ok(registry) = sessions.lock() {
@@ -866,6 +901,14 @@ async fn publisher(
         .await?;
         return Err(Fault("A different publisher already owns this route"));
     };
+    let cleanup = PublisherCleanup {
+        service: service.clone(),
+        sessions: sessions.clone(),
+        route_id: route.id.clone(),
+        generation,
+        cancel: cancel.clone(),
+        armed: true,
+    };
     service.record("info", &format!("Route {}: publisher admitted", route.id));
     let media = Arc::new(Mutex::new(SessionMedia::default()));
     let notify = Arc::new(Notify::new());
@@ -924,6 +967,9 @@ async fn publisher(
                         rtmp::AUDIO|rtmp::VIDEO|rtmp::DATA_AMF0|rtmp::DATA_AMF3|rtmp::AGGREGATE=>{
                             if message.stream_id!=stream_id{return Err(Fault("Multiple message streams per route are unsupported"));}
                             for part in media_messages(message)? {
+                                if let Some(hook) = MEDIA_HOOK.get() {
+                                    hook(&route.id, &part);
+                                }
                                 append_media(&service,&route.id,generation,&media,&mut clock,&part,received)?;
                             }
                             notify.notify_one();
@@ -944,61 +990,84 @@ async fn publisher(
     if !output_joined {
         stop_output(&service, &route.id, output).await;
     }
-    if let Ok(mut registry) = sessions.lock() {
-        if registry
-            .get(&route.id)
-            .is_some_and(|s| s.generation == generation)
-        {
-            registry.remove(&route.id);
-        }
-    } else {
-        service.record(
-            "error",
-            &format!(
-                "Route {}: session registry unavailable during publisher cleanup",
-                route.id
-            ),
-        );
-    }
-    {
-        let mut controller = service.lock_controller();
-        match &result {
-            Err(fault) => {
-                let _ = controller.disconnect_with_error(
-                    &route.id,
-                    generation,
-                    fault.message.clone().into_owned(),
-                );
-            }
-            Ok(()) => {
-                let _ = controller.disconnect(&route.id, generation);
-            }
-        }
-    }
-    if let Ok(mut history) = service.history.index() {
-        history.remove_route(&route.id, generation);
-    } else {
-        service.record(
-            "error",
-            &format!(
-                "Route {}: history unavailable during publisher cleanup",
-                route.id
-            ),
-        );
-    }
-    service.record(
-        if result.is_err() { "error" } else { "info" },
-        &format!(
-            "Route {}: {}",
-            route.id,
-            match &result {
-                Err(fault) => &fault.message,
-                Ok(()) => "publisher disconnected",
-            }
-        ),
-    );
-    service.publish();
+    cleanup.finish(&result);
     result
+}
+
+const PUBLISHER_PANICKED: &str = "Publisher task panicked; the route was released, reconnect OBS";
+
+/// RR2: the end of an admitted publisher session (registry, controller,
+/// history, journal). It runs on every exit; if the task panics it runs from
+/// `Drop` during unwinding, with an explicit route error.
+struct PublisherCleanup {
+    service: Service,
+    sessions: Sessions,
+    route_id: String,
+    generation: u64,
+    cancel: CancellationToken,
+    armed: bool,
+}
+impl PublisherCleanup {
+    fn finish(mut self, result: &EngineResult<()>) {
+        self.armed = false;
+        self.release(result);
+    }
+    fn release(&self, result: &EngineResult<()>) {
+        let (service, id, generation) = (&self.service, self.route_id.as_str(), self.generation);
+        if let Ok(mut registry) = self.sessions.lock() {
+            if registry.get(id).is_some_and(|s| s.generation == generation) {
+                registry.remove(id);
+            }
+        } else {
+            service.record(
+                "error",
+                &format!("Route {id}: session registry unavailable during publisher cleanup"),
+            );
+        }
+        {
+            let mut controller = service.lock_controller();
+            match result {
+                Err(fault) => {
+                    let _ = controller.disconnect_with_error(
+                        id,
+                        generation,
+                        fault.message.clone().into_owned(),
+                    );
+                }
+                Ok(()) => {
+                    let _ = controller.disconnect(id, generation);
+                }
+            }
+        }
+        if let Ok(mut history) = service.history.index() {
+            history.remove_route(id, generation);
+        } else {
+            service.record(
+                "error",
+                &format!("Route {id}: history unavailable during publisher cleanup"),
+            );
+        }
+        service.record(
+            if result.is_err() { "error" } else { "info" },
+            &format!(
+                "Route {id}: {}",
+                match result {
+                    Err(fault) => &fault.message,
+                    Ok(()) => "publisher disconnected",
+                }
+            ),
+        );
+        service.publish();
+    }
+}
+impl Drop for PublisherCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.cancel.cancel();
+            self.release(&Err(Fault(PUBLISHER_PANICKED)));
+        }
+    }
 }
 
 async fn stop_output(
@@ -2128,7 +2197,8 @@ async fn connect_upstream(
         ("videoFunction", Value::Number(1.0)),
         ("objectEncoding", Value::Number(0.0)),
     ]) else {
-        unreachable!("Value::object builds an object");
+        // RR10: `Value::object` always builds an object; never panic here.
+        return Err(Fault("Upstream connect encoding failed"));
     };
     // E-RTMP: without the announced FourCCs platforms refuse HEVC/AV1/VP9.
     properties.extend(enhanced.connect_fields());
@@ -2896,6 +2966,8 @@ fn ensure_announced(
 /// `None` drops coded media older than the cut keyframe but interleaved after
 /// it (RTMP has no cross-track order): it belongs to the previous segment's
 /// interval, and stacking it on the anchor repeated that track's DTS.
+/// RR5: coded media of a track follows its previous output strictly (a
+/// repeated or regressive source timestamp moves 1 ms after it).
 /// Metadata and configuration keep the former clamping.
 fn output_timestamp(
     anchor_source: u64,
@@ -2904,11 +2976,15 @@ fn output_timestamp(
     coded: bool,
     last: Option<u64>,
 ) -> Option<u64> {
-    let last = last.unwrap_or(0);
+    let floor = match last {
+        Some(last) if coded => last.saturating_add(1),
+        Some(last) => last,
+        None => 0,
+    };
     match source.checked_sub(anchor_source) {
-        Some(delta) => Some(anchor_output.saturating_add(delta).max(last)),
+        Some(delta) => Some(anchor_output.saturating_add(delta).max(floor)),
         None if coded => None,
-        None => Some(anchor_output.max(last)),
+        None => Some(anchor_output.max(floor)),
     }
 }
 
@@ -4482,5 +4558,61 @@ mod tests {
             .iter()
             .any(|message| message.contains("internal panic")));
         assert!(service.degraded_reason().is_some());
+    }
+
+    #[test]
+    fn rr5_segment_mapping_keeps_each_track_dts_strictly_increasing() {
+        let map = |source, coded, last| output_timestamp(1000, 5000, source, coded, last);
+        // Two coded packets of one track with the same source timestamp.
+        assert_eq!(map(1021, true, Some(5021)), Some(5022));
+        // Then a regressive source timestamp on that track.
+        assert_eq!(map(1010, true, Some(5022)), Some(5023));
+        // First packet of the track in the segment: the plain mapping.
+        assert_eq!(map(1000, true, None), Some(5000));
+        // Configuration and metadata may share the previous DTS.
+        assert_eq!(map(1001, false, Some(5003)), Some(5003));
+    }
+
+    /// RR7: the last `History` dropped on a runtime thread does not wait for
+    /// the disk writer; the ring is still removed once the writer is done.
+    #[test]
+    fn rr7_dropping_history_on_a_runtime_thread_does_not_wait_for_the_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let ring = directory.path().join("rr7.ring");
+        let hook: WriteHook = Box::new(|_| std::thread::sleep(Duration::from_millis(1500)));
+        let history = History::with_writer(
+            DiskHistory::new(&ring, 1024 * 1024, 4096).unwrap(),
+            1024 * 1024,
+            Some(hook),
+        )
+        .unwrap();
+        history
+            .append(
+                "custom",
+                1,
+                0,
+                &media_message(rtmp::VIDEO, &[0x17, 0, 0, 0, 0, 1]),
+                false,
+                true,
+            )
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let elapsed = runtime.block_on(async move {
+            let started = std::time::Instant::now();
+            drop(history);
+            started.elapsed()
+        });
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "drop blocked the runtime thread for {elapsed:?}"
+        );
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while ring.exists() {
+            assert!(std::time::Instant::now() < end, "ring never removed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

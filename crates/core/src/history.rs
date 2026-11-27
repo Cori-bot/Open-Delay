@@ -471,10 +471,12 @@ impl DiskHistory {
             if sequence >= first_sequence {
                 break;
             }
-            let meta = self
-                .entries
-                .remove(&sequence)
-                .expect("route index matches entries");
+            // RR10: an index entry without its packet (never expected) is
+            // dropped instead of panicking under the history lock.
+            let Some(meta) = self.entries.remove(&sequence) else {
+                index.sequences.pop_front();
+                continue;
+            };
             index.pop_front(&meta);
             Self::release_parts(
                 &meta,

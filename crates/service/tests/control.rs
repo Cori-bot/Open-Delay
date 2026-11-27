@@ -26,7 +26,14 @@ fn local_service(dir: &std::path::Path) -> Service {
         controller: Arc::new(Mutex::new(Controller::new(config).unwrap())),
         history: Arc::new(
             open_delay_service::engine::History::new(
-                DiskHistory::new(dir.join("test.ring"), 1024 * 1024, 4096).unwrap(),
+                // Unique per service: a History dropped on a runtime thread
+                // removes its ring once its writer ends (RR7), not at once.
+                DiskHistory::new(
+                    dir.join(format!("test-{}.ring", uuid::Uuid::new_v4().simple())),
+                    1024 * 1024,
+                    4096,
+                )
+                .unwrap(),
             )
             .unwrap(),
         ),
@@ -1839,4 +1846,167 @@ async fn d5_command_status_is_the_full_status_document() {
         assert!(value["status"].get(key).is_some(), "status lacks {key}");
     }
     assert!(!value.to_string().contains("lan_secret"));
+}
+
+/// RR1: config writers waiting for the write gate hold no blocking-pool
+/// thread, so a blocked disk never starves history reads (`spawn_blocking`).
+#[test]
+fn rr1_blocked_config_writes_do_not_starve_the_blocking_pool() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let service = local_service(dir.path());
+        // Hook: holding the gate simulates a blocked disk write.
+        let gate = open_delay_service::config_write_gate().lock().await;
+        let mut writers = Vec::new();
+        for index in 0..6 {
+            let worker = service.clone();
+            writers.push(tokio::spawn(async move {
+                if index % 2 == 0 {
+                    let mode = if index % 4 == 0 {
+                        open_delay_core::Mode::Overlay
+                    } else {
+                        open_delay_core::Mode::Instant
+                    };
+                    let _ = worker
+                        .execute_and_persist(set_mode(&format!("rr1-{index}"), mode))
+                        .await;
+                } else {
+                    let _ = worker.edit_config(|_| Ok(())).await;
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // `History::read` runs its disk read on the same blocking pool.
+        let read =
+            tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| 42)).await;
+        drop(gate);
+        assert!(
+            matches!(read, Ok(Ok(42))),
+            "a blocking read starved behind config writers waiting for the gate"
+        );
+        for writer in writers {
+            tokio::time::timeout(Duration::from_secs(5), writer)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    });
+}
+
+/// RR3: the stop decision (no stream active, then cancel) is taken under the
+/// controller lock that publisher admission holds, so a publisher admitted
+/// while the decision waits is seen and the engine is not stopped under it.
+#[test]
+fn rr3_stop_decision_waits_for_an_admission_in_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let mut admission = service.controller.lock().unwrap();
+    let stopper = {
+        let service = service.clone();
+        std::thread::spawn(move || service.stop_unless_streaming(false))
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !service.shutdown.is_cancelled(),
+        "the stop decision must wait for the admission holding the controller lock"
+    );
+    admission.connect("twitch").unwrap();
+    drop(admission);
+    assert!(
+        !stopper.join().unwrap(),
+        "an active stream refuses the stop"
+    );
+    assert!(!service.shutdown.is_cancelled());
+    assert!(service.stop_unless_streaming(true));
+    assert!(service.shutdown.is_cancelled());
+}
+
+/// RR8: a typo in a POST preferences/routes body is refused (400
+/// `invalid_body`) instead of being silently dropped; loading `config.json`
+/// stays tolerant (r6_unknown_fields_are_tolerated_and_not_persisted).
+#[tokio::test]
+async fn rr8_unknown_fields_in_route_and_preference_writes_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let config = service.lock_controller().config().clone();
+    let route = config.routes.iter().find(|r| r.id == "custom").unwrap();
+    let mut body = serde_json::to_value(route).unwrap();
+    body["enabeld"] = true.into();
+    let (status, _, value) = send(&app, "POST", "/api/v1/routes", JSON, &body.to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["reason"], "invalid_body");
+    assert!(
+        value["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("enabeld")),
+        "{value}"
+    );
+    let mut preferences = api_preferences(&config.preferences);
+    preferences["bufer_ms"] = 5000.into();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/preferences",
+        JSON,
+        &preferences.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["reason"], "invalid_body");
+    assert!(
+        value["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("bufer_ms")),
+        "{value}"
+    );
+    let mut nested = api_preferences(&config.preferences);
+    nested["hotkeys"]["go_lve"] = "Ctrl+L".into();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/preferences",
+        JSON,
+        &nested.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert!(
+        value["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("hotkeys.go_lve")),
+        "{value}"
+    );
+    assert_eq!(
+        service.lock_controller().config(),
+        &config,
+        "nothing changed"
+    );
+    // Documented extras stay accepted: `revision`, and an ignored `lan_secret`.
+    let mut accepted = api_preferences(&config.preferences);
+    accepted["revision"] = open_delay_service::preferences_revision(&config.preferences).into();
+    accepted["lan_secret"] = "".into();
+    accepted["buffer_ms"] = 5000.into();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/preferences",
+        JSON,
+        &accepted.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let mut renamed = serde_json::to_value(route).unwrap();
+    renamed["name"] = "Renamed".into();
+    let (status, _, value) = send(&app, "POST", "/api/v1/routes", JSON, &renamed.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+}
+fn api_preferences(preferences: &open_delay_core::Preferences) -> serde_json::Value {
+    open_delay_service::public_preferences(preferences)
 }

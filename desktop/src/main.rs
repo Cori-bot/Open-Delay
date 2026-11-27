@@ -58,8 +58,11 @@ struct DesktopState {
     data: PathBuf,
     web: PathBuf,
     lifecycle: tokio::sync::Mutex<()>,
-    native_commands: tokio::sync::mpsc::UnboundedSender<NativeCommand>,
+    native_commands: tokio::sync::mpsc::Sender<NativeCommand>,
 }
+
+/// RR11: native commands (shortcuts, tray) waiting for the single worker.
+const NATIVE_COMMAND_QUEUE: usize = 32;
 
 struct NativeCommand {
     service: Service,
@@ -121,17 +124,10 @@ async fn retry_service(
             .running
             .lock()
             .map_err(|_| NativeProblem::state_unavailable())?;
+        // RR3: the idle check and the stop share the controller lock that
+        // publisher admission takes, so no publisher is admitted in between.
         if let Some(running) = guard.as_ref() {
-            if running
-                .service
-                .controller
-                .lock()
-                .map_err(|_| NativeProblem::state_unavailable())?
-                .snapshot()
-                .routes
-                .iter()
-                .any(|route| route.is_connected)
-            {
+            if !running.service.stop_unless_streaming(false) {
                 return Err(NativeProblem::new(
                     "stream_active",
                     "Stop the stream before restarting the local engine",
@@ -336,18 +332,25 @@ fn run_native_command(app: &tauri::AppHandle, label: &'static str, name: &'stati
         label,
         name,
     };
-    if let Err(error) = app.state::<DesktopState>().native_commands.send(command) {
-        report_native_failure(
+    // RR11: bounded queue; a refused command is reported, never queued forever.
+    match app.state::<DesktopState>().native_commands.try_send(command) {
+        Ok(()) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Full(command)) => report_native_failure(
             app,
-            Some(&error.0.service),
+            Some(&command.service),
+            &format!("{label}: trop de commandes en attente, ignorée / too many pending commands, ignored"),
+        ),
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(command)) => report_native_failure(
+            app,
+            Some(&command.service),
             "Commande native indisponible / Native command worker unavailable",
-        );
+        ),
     }
 }
 
 async fn dispatch_native_commands(
     app: tauri::AppHandle,
-    mut commands: tokio::sync::mpsc::UnboundedReceiver<NativeCommand>,
+    mut commands: tokio::sync::mpsc::Receiver<NativeCommand>,
 ) {
     // A single receiver preserves input order, including a Go Live after Prepare.
     while let Some(NativeCommand {
@@ -503,11 +506,6 @@ fn request_quit(app: &tauri::AppHandle) {
     }
 }
 
-#[tauri::command]
-fn quit_app(app: tauri::AppHandle) {
-    request_quit(&app);
-}
-
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -523,7 +521,6 @@ fn main() {
             desktop_status,
             retry_service,
             apply_desktop_preferences,
-            quit_app,
             updates::update_status,
             updates::check_update,
             updates::install_update
@@ -557,7 +554,7 @@ fn main() {
                     },
                 ),
             };
-            let (native_commands, commands) = tokio::sync::mpsc::unbounded_channel();
+            let (native_commands, commands) = tokio::sync::mpsc::channel(NATIVE_COMMAND_QUEUE);
             app.manage(DesktopState {
                 running: Mutex::new(running),
                 info: Mutex::new(info),
@@ -630,7 +627,12 @@ fn main() {
     app.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
             let state = handle.state::<DesktopState>();
-            let running = state.running.lock().ok().and_then(|mut r| r.take());
+            // RR11: the engine is stopped even if a panic poisoned the state.
+            let running = state
+                .running
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
             if let Some(running) = running {
                 tauri::async_runtime::block_on(running.stop());
             }

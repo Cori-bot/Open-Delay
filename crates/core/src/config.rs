@@ -244,7 +244,9 @@ impl Config {
         let mut ids = HashSet::new();
         let mut apps = HashSet::new();
         for route in &self.routes {
-            Self::validate_route(route)?;
+            // RR4: SEC7 (key-like server path) is checked when a route is
+            // written (`validate_route`), not on the whole configuration.
+            Self::validate_route_shape(route)?;
             if !ids.insert(&route.id) || !apps.insert(&route.local_app) {
                 return Err(CoreError::Invalid(
                     "Route ids and local paths must be unique".into(),
@@ -253,7 +255,16 @@ impl Config {
         }
         Ok(())
     }
+    /// Validation of a route being written: its shape, and SEC7 (no stream
+    /// key pasted in the server URL path).
     pub fn validate_route(route: &Route) -> Result<(), CoreError> {
+        Self::validate_route_shape(route)?;
+        if server_path_has_stream_key(route) {
+            return Err(CoreError::Invalid(STREAM_KEY_IN_URL.into()));
+        }
+        Ok(())
+    }
+    fn validate_route_shape(route: &Route) -> Result<(), CoreError> {
         for value in [&route.id, &route.local_app] {
             if value.is_empty()
                 || value.len() > 64
@@ -284,17 +295,6 @@ impl Config {
         {
             return Err(CoreError::Invalid(
                 "Upstream must be an RTMP(S) server URL without credentials, query or fragment"
-                    .into(),
-            ));
-        }
-        if url
-            .path_segments()
-            .into_iter()
-            .flatten()
-            .any(looks_like_stream_key)
-        {
-            return Err(CoreError::Invalid(
-                "The server URL path looks like it contains a stream key; enter only the server URL here and the stream key in its own field"
                     .into(),
             ));
         }
@@ -333,14 +333,32 @@ impl Config {
         if let Err(error) = config.validate() {
             return Self::quarantine(path, error);
         }
-        let mut warning = None;
-        if needs_secret {
-            if let Err(error) = config.save(path) {
-                warning = Some(format!(
-                    "A new LAN secret was generated but could not be saved: {error}"
-                ));
+        // RR4: a saved route that trips SEC7 (older file) is kept but
+        // disabled until it is corrected; the rest of the file is used.
+        let mut disabled = Vec::new();
+        for route in &mut config.routes {
+            if route.enabled && server_path_has_stream_key(route) {
+                route.enabled = false;
+                disabled.push(route.id.clone());
             }
         }
+        let mut warnings = Vec::new();
+        if !disabled.is_empty() {
+            warnings.push(format!(
+                "Route(s) {} disabled: the server URL path looks like it contains a stream key; enter only the server URL there and the stream key in its own field",
+                disabled.join(", ")
+            ));
+        }
+        if needs_secret || !disabled.is_empty() {
+            if let Err(error) = config.save(path) {
+                warnings.push(if disabled.is_empty() {
+                    format!("A new LAN secret was generated but could not be saved: {error}")
+                } else {
+                    format!("The recovered configuration could not be saved: {error}")
+                });
+            }
+        }
+        let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         LoadOutcome { config, warning }
     }
     fn quarantine(path: &Path, error: CoreError) -> LoadOutcome {
@@ -413,6 +431,18 @@ impl Config {
         }
         result
     }
+}
+
+const STREAM_KEY_IN_URL: &str = "The server URL path looks like it contains a stream key; enter only the server URL here and the stream key in its own field";
+
+/// SEC7: a path segment of the route's server URL looks like a stream key.
+fn server_path_has_stream_key(route: &Route) -> bool {
+    url::Url::parse(&route.upstream_url).is_ok_and(|url| {
+        url.path_segments()
+            .into_iter()
+            .flatten()
+            .any(looks_like_stream_key)
+    })
 }
 
 /// Heuristic for SEC7: a path segment that is long and random-looking, or uses

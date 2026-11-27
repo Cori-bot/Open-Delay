@@ -1301,3 +1301,53 @@ fn d2_set_mode_is_global_and_returns_every_connected_route_to_live() {
         );
     }
 }
+
+/// RR4: SEC7 (a stream key pasted in the server URL) is refused when a route
+/// is written, but an older saved route that trips the heuristic only
+/// disables that route at load, with a warning; the rest of the file
+/// (other routes, preferences, LAN secret) is kept, never quarantined.
+#[test]
+fn rr4_saved_route_with_a_key_like_path_is_disabled_not_quarantined() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut config = Config::initial();
+    config.preferences.buffer_ms = 42_000;
+    let secret = config.preferences.lan_secret.clone();
+    let custom = config.routes.iter_mut().find(|r| r.id == "custom").unwrap();
+    custom.enabled = true;
+    custom.upstream_url = "rtmp://example.com/app/live_123456789_AbCdEfGhIjKlMnOpQrStUv".into();
+    custom.name = "Legacy".into();
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let outcome = Config::load_recovering(&path);
+    let warning = outcome.warning.expect("the disabled route is reported");
+    assert!(warning.contains("custom"), "{warning}");
+    assert!(warning.contains("stream key"), "{warning}");
+    assert!(
+        !warning.contains("live_123456789"),
+        "never echo the key: {warning}"
+    );
+    let loaded = outcome.config;
+    assert_eq!(loaded.preferences.buffer_ms, 42_000);
+    assert_eq!(loaded.preferences.lan_secret, secret);
+    let route = loaded.routes.iter().find(|r| r.id == "custom").unwrap();
+    assert!(!route.enabled, "the suspicious route is disabled");
+    assert_eq!(route.name, "Legacy");
+    assert_eq!(loaded.routes.len(), config.routes.len());
+    assert!(path.exists(), "the file is not quarantined");
+    assert!(std::fs::read_dir(dir.path()).unwrap().all(|e| !e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .contains(".bad-")));
+    // The disabled state is saved and the rest of the controller works.
+    let mut controller = Controller::new(loaded.clone()).unwrap();
+    assert!(loaded.save(&path).is_ok());
+    let mut twitch = loaded.routes[0].clone();
+    twitch.name = "Twitch main".into();
+    controller.save_route(twitch).unwrap();
+    // Writing the route keeps refusing the key-like path (SEC7 at write).
+    let mut rewrite = route.clone();
+    rewrite.enabled = true;
+    let error = controller.save_route(rewrite).unwrap_err().to_string();
+    assert!(error.contains("stream key"), "{error}");
+}
