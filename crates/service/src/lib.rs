@@ -27,6 +27,37 @@ pub struct DiagnosticEntry {
     pub message: String,
 }
 
+type Diagnostics = Mutex<std::collections::VecDeque<DiagnosticEntry>>;
+
+/// Appends one bounded journal entry (`Service::record`), usable where no
+/// `Service` exists any more (shutdown) or not yet (history set-up).
+fn push_diagnostic(diagnostics: &Diagnostics, level: &str, message: &str) {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        % 86400;
+    let entry = DiagnosticEntry {
+        at: format!(
+            "{:02}:{:02}:{:02} UTC",
+            seconds / 3600,
+            (seconds / 60) % 60,
+            seconds % 60
+        ),
+        level: level.chars().take(12).collect(),
+        message: message.chars().take(512).collect(),
+    };
+    let mut logs = diagnostics.lock().unwrap_or_else(PoisonError::into_inner);
+    if logs.len() >= 256 {
+        logs.pop_front();
+    }
+    logs.push_back(entry);
+}
+
+fn mebibytes(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
 #[derive(Clone)]
 pub struct Service {
     pub controller: Arc<Mutex<Controller>>,
@@ -73,14 +104,19 @@ impl LanRefusal {
     }
 }
 
+type RefusalWindows =
+    std::collections::HashMap<(std::net::IpAddr, String), (std::time::Instant, u32)>;
+const LAN_REFUSAL_GROUP: &str = "lan";
+
 /// LAN ingest state that lives as long as one running engine.
 #[derive(Default)]
 pub struct LanState {
     /// Whether the RTMP listener was bound on every interface at startup. A saved
     /// `lan_ingest` preference only takes effect at the next start.
     pub bound: bool,
-    /// Per address: start of the current logging window and refusals not logged in it.
-    refusals: Mutex<std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>>,
+    /// Per address and reason group: start of the current logging window and
+    /// refusals not logged in it. LAN refusals share one group per address.
+    refusals: Mutex<RefusalWindows>,
     /// SEC11: the secret the current LAN sessions were admitted with, and the
     /// token that ends them all once that secret is no longer the current one.
     admissions: Mutex<Option<(String, CancellationToken)>>,
@@ -223,15 +259,31 @@ impl RunningService {
         // RR7: the last history owner is dropped off the runtime workers and
         // waited for (bounded), so the ring file is gone when `stop` returns.
         let history = self.service.history.clone();
+        let diagnostics = self.service.diagnostics.clone();
         drop(self.service);
-        if let Ok(history) = std::sync::Arc::try_unwrap(history) {
-            let closing = tokio::task::spawn_blocking(move || history.close());
-            if tokio::time::timeout(std::time::Duration::from_secs(10), closing)
-                .await
-                .is_err()
-            {
-                eprintln!("History writer did not finish within 10 seconds");
+        // SF3: kept in the journal of the stopped engine (the desktop and
+        // tests read it) besides stderr.
+        let report = |message: &str| {
+            eprintln!("{message}");
+            push_diagnostic(&diagnostics, "warning", message);
+        };
+        match std::sync::Arc::try_unwrap(history) {
+            Ok(history) => {
+                let closing = tokio::task::spawn_blocking(move || history.close());
+                match tokio::time::timeout(std::time::Duration::from_secs(10), closing).await {
+                    Err(_) => report(
+                        "History writer did not finish within 10 seconds; the ring file is removed when it ends, or at the next start",
+                    ),
+                    Ok(Err(_)) => report(
+                        "History shutdown panicked; the ring file is removed at the next start",
+                    ),
+                    Ok(Ok(())) => {}
+                }
             }
+            Err(history) => report(&format!(
+                "History still in use by {} other owner(s) at stop; the ring file is removed when the last one ends, or at the next start",
+                std::sync::Arc::strong_count(&history) - 1
+            )),
         }
         if let Err(error) = std::fs::remove_file(&self.runtime_path) {
             if error.kind() != std::io::ErrorKind::NotFound {
@@ -533,6 +585,65 @@ impl Service {
     pub fn record_lan_refusal(&self, ip: std::net::IpAddr, reason: LanRefusal) {
         self.note_lan_refusal_because(ip, reason, std::time::Instant::now());
     }
+    /// SF1: logs a publisher session that ended before admission at most once
+    /// per address, `reason` and `LAN_REFUSAL_WINDOW`. `reason` is a fixed
+    /// engine text (or a route name), never the application the peer sent.
+    pub fn record_publisher_failure(&self, ip: std::net::IpAddr, reason: &str) {
+        self.note_publisher_failure(ip, reason, std::time::Instant::now());
+    }
+    /// Test seam of `record_publisher_failure` with an explicit clock.
+    #[doc(hidden)]
+    pub fn note_publisher_failure(
+        &self,
+        ip: std::net::IpAddr,
+        reason: &str,
+        now: std::time::Instant,
+    ) {
+        let Some(left_out) = self.refusal_window(ip, reason, now) else {
+            return;
+        };
+        let mut message = format!("Publisher {ip} not admitted: {reason}");
+        if left_out > 0 {
+            message.push_str(&format!(
+                " ({left_out} more attempts with this reason were not logged)"
+            ));
+        }
+        self.record("warning", &message);
+    }
+    /// T11 grouping: `None` inside the current window of `(ip, group)`,
+    /// otherwise the attempts left out of the previous window.
+    fn refusal_window(
+        &self,
+        ip: std::net::IpAddr,
+        group: &str,
+        now: std::time::Instant,
+    ) -> Option<u32> {
+        let mut refusals = self
+            .lan
+            .refusals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = (ip, group.to_owned());
+        if let Some((start, left_out)) = refusals.get_mut(&key) {
+            if now.saturating_duration_since(*start) < LAN_REFUSAL_WINDOW {
+                *left_out = left_out.saturating_add(1);
+                return None;
+            }
+        }
+        if refusals.len() >= LAN_REFUSAL_ADDRESSES {
+            refusals
+                .retain(|_, (start, _)| now.saturating_duration_since(*start) < LAN_REFUSAL_WINDOW);
+            if refusals.len() >= LAN_REFUSAL_ADDRESSES {
+                refusals.clear();
+            }
+        }
+        Some(
+            refusals
+                .insert(key, (now, 0))
+                .map(|(_, left_out)| left_out)
+                .unwrap_or(0),
+        )
+    }
     /// Test seam of `record_lan_refusal` with an explicit clock.
     #[doc(hidden)]
     pub fn note_lan_refusal(&self, ip: std::net::IpAddr, now: std::time::Instant) {
@@ -544,30 +655,8 @@ impl Service {
         reason: LanRefusal,
         now: std::time::Instant,
     ) {
-        let left_out = {
-            let mut refusals = self
-                .lan
-                .refusals
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some((start, left_out)) = refusals.get_mut(&ip) {
-                if now.saturating_duration_since(*start) < LAN_REFUSAL_WINDOW {
-                    *left_out = left_out.saturating_add(1);
-                    return;
-                }
-            }
-            if refusals.len() >= LAN_REFUSAL_ADDRESSES {
-                refusals.retain(|_, (start, _)| {
-                    now.saturating_duration_since(*start) < LAN_REFUSAL_WINDOW
-                });
-                if refusals.len() >= LAN_REFUSAL_ADDRESSES {
-                    refusals.clear();
-                }
-            }
-            refusals
-                .insert(ip, (now, 0))
-                .map(|(_, left_out)| left_out)
-                .unwrap_or(0)
+        let Some(left_out) = self.refusal_window(ip, LAN_REFUSAL_GROUP, now) else {
+            return;
         };
         // Never log the requested application: it carries the proof.
         let mut message = format!("LAN publisher {ip} refused: {}", reason.text());
@@ -648,29 +737,7 @@ impl Service {
         })
     }
     pub fn record(&self, level: &str, message: &str) {
-        let seconds = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            % 86400;
-        let entry = DiagnosticEntry {
-            at: format!(
-                "{:02}:{:02}:{:02} UTC",
-                seconds / 3600,
-                (seconds / 60) % 60,
-                seconds % 60
-            ),
-            level: level.chars().take(12).collect(),
-            message: message.chars().take(512).collect(),
-        };
-        let mut logs = self
-            .diagnostics
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if logs.len() >= 256 {
-            logs.pop_front();
-        }
-        logs.push_back(entry);
+        push_diagnostic(&self.diagnostics, level, message);
     }
     pub fn publish(&self) {
         match self
@@ -773,7 +840,7 @@ async fn start_with_config(
     let config_gate = config_write_gate().lock().await;
     let (mut config, warning) = load(&config_path);
     config.validate()?;
-    clean_abandoned_history(&data_dir)?;
+    let orphans = clean_abandoned_history(&data_dir)?;
     let lan_bound = config.preferences.lan_ingest;
     let api = bind_available(std::net::Ipv4Addr::LOCALHOST, config.preferences.api_port).await?;
     let ingest_ip = if config.preferences.lan_ingest {
@@ -788,15 +855,33 @@ async fn start_with_config(
     config.preferences.rtmp_port = rtmp_addr.port();
     config.save(&config_path)?;
     drop(config_gate);
-    let history = engine::open_history(&data_dir, &config)?;
+    let diagnostics: Arc<Diagnostics> = Arc::default();
+    let mut history = engine::open_history(&data_dir, &config)?;
+    let cleanup_log = diagnostics.clone();
+    history.on_cleanup_failure(Box::new(move |_, size, error| {
+        push_diagnostic(
+            &cleanup_log,
+            "warning",
+            &format!(
+                "History ring file could not be removed ({}, {:?}: {error}); it is removed at the next start",
+                mebibytes(size),
+                error.kind()
+            ),
+        );
+    }));
     let mut controller = Controller::new(config)?;
     // Delay admission must use the real packet bound of the shared history.
     controller.set_entry_capacity(history.entry_capacity());
     let (events, _) = broadcast::channel(32);
     let (wake, _) = watch::channel(0);
+    let history = engine::History::new(history)?;
+    let history_log = diagnostics.clone();
+    history.set_reporter(Arc::new(move |level, message| {
+        push_diagnostic(&history_log, level, message)
+    }));
     let service = Service {
         controller: Arc::new(Mutex::new(controller)),
-        history: Arc::new(engine::History::new(history)?),
+        history: Arc::new(history),
         token: Arc::new(uuid::Uuid::new_v4().to_string()),
         config_path: Arc::new(config_path),
         ui_dir: Arc::new(ui_dir),
@@ -808,7 +893,7 @@ async fn start_with_config(
         overlay: Arc::new(Mutex::new(overlay::OverlayControl::load(
             data_dir.join("overlay.json"),
         )?)),
-        diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        diagnostics,
         lan: Arc::new(LanState::new(lan_bound)),
         twitch: Default::default(),
         metrics: Default::default(),
@@ -823,6 +908,16 @@ async fn start_with_config(
     if let Some(warning) = warning {
         eprintln!("{CONFIG_WARNING_PREFIX}{warning}");
         service.record("warning", &format!("{CONFIG_WARNING_PREFIX}{warning}"));
+    }
+    if let Some(orphans) = orphans {
+        let message = format!(
+            "{} abandoned history ring file(s) ({}) could not be removed from the data directory ({:?}); close the program holding them, the next start retries",
+            orphans.count,
+            mebibytes(orphans.bytes),
+            orphans.kind
+        );
+        eprintln!("{message}");
+        service.record("warning", &message);
     }
     service.record(
         "info",
@@ -868,8 +963,17 @@ async fn bind_available(ip: std::net::Ipv4Addr, preferred: u16) -> std::io::Resu
     }
 }
 
+/// Abandoned rings that could not be removed at start (SF3).
+struct Orphans {
+    count: usize,
+    bytes: u64,
+    kind: std::io::ErrorKind,
+}
+
 /// Only our strictly named ephemeral rings, while holding the data-directory lock.
-fn clean_abandoned_history(directory: &std::path::Path) -> std::io::Result<()> {
+/// A ring that cannot be removed never blocks the start: it is reported.
+fn clean_abandoned_history(directory: &std::path::Path) -> std::io::Result<Option<Orphans>> {
+    let mut orphans: Option<Orphans> = None;
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
@@ -887,11 +991,22 @@ fn clean_abandoned_history(directory: &std::path::Path) -> std::io::Result<()> {
         };
         if let Ok(uuid) = uuid::Uuid::parse_str(id) {
             if uuid.get_version_num() == 4 && uuid.to_string() == id {
-                std::fs::remove_file(entry.path())?;
+                let size = entry.metadata().map_or(0, |m| m.len());
+                if let Err(error) = std::fs::remove_file(entry.path()) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        let left = orphans.get_or_insert(Orphans {
+                            count: 0,
+                            bytes: 0,
+                            kind: error.kind(),
+                        });
+                        left.count += 1;
+                        left.bytes += size;
+                    }
+                }
             }
         }
     }
-    Ok(())
+    Ok(orphans)
 }
 
 pub fn default_data_dir() -> PathBuf {

@@ -232,6 +232,9 @@ pub struct StreamProbe {
     audio_codecs: Codecs,
     multitrack: bool,
     metadata: Metadata,
+    /// SF4: the last AMF data message was unreadable, or an `onMetaData`
+    /// without its object; cleared by the next readable `onMetaData`.
+    metadata_unreadable: bool,
     slots: [Slot; BITRATE_SLOTS],
     current_second: Option<u64>,
     measured_video_kbps: Option<u64>,
@@ -320,7 +323,9 @@ impl StreamProbe {
 
     /// Records an AMF data message; only `onMetaData` is used.
     pub fn observe_metadata(&mut self, payload: &[u8]) {
+        use open_delay_rtmp::amf0::Value;
         let Ok(values) = open_delay_rtmp::amf0::decode(payload) else {
+            self.metadata_unreadable = true;
             return;
         };
         let Some(position) = values
@@ -329,9 +334,12 @@ impl StreamProbe {
         else {
             return;
         };
-        let Some(object) = values.get(position + 1) else {
+        let Some(object @ (Value::Object(_) | Value::EcmaArray(_))) = values.get(position + 1)
+        else {
+            self.metadata_unreadable = true;
             return;
         };
+        self.metadata_unreadable = false;
         let number = |key: &str| {
             object
                 .get(key)
@@ -382,6 +390,14 @@ impl StreamProbe {
                     ));
                 }
             }
+        }
+        if self.metadata_unreadable {
+            out.push(warning(
+                "metadata_unreadable",
+                WarningSeverity::Info,
+                "Encoder metadata (onMetaData) unreadable: bitrate diagnostics unavailable".into(),
+                vec![],
+            ));
         }
         if let Some((peak, at)) = self.spike {
             if self.latest_source.saturating_sub(at) < SPIKE_HOLD_MS {
@@ -842,13 +858,32 @@ mod tests {
     }
 
     #[test]
-    fn non_metadata_data_messages_and_garbage_are_ignored() {
+    fn non_metadata_data_messages_are_ignored() {
         let mut probe = StreamProbe::default();
-        probe.observe_metadata(&[0xff, 0x00, 0x13]);
         probe.observe_metadata(
             &amf0::encode(&[Value::String("onCuePoint".into()), Value::Null]).unwrap(),
         );
         assert!(probe.report("twitch").is_empty());
+    }
+
+    /// SF4: unreadable metadata is an informative warning, cleared by the
+    /// next readable `onMetaData`.
+    #[test]
+    fn unreadable_metadata_is_reported_until_readable_metadata_arrives() {
+        for payload in [
+            vec![0xff, 0x00, 0x13],
+            amf0::encode(&[Value::String("onMetaData".into())]).unwrap(),
+            amf0::encode(&[Value::String("onMetaData".into()), Value::Number(3.0)]).unwrap(),
+        ] {
+            let mut probe = StreamProbe::default();
+            probe.observe_metadata(&payload);
+            let report = probe.report("custom");
+            let warning = find(&report, "metadata_unreadable");
+            assert_eq!(warning.severity, WarningSeverity::Info);
+            assert!(warning.detail.contains("bitrate diagnostics unavailable"));
+            probe.observe_metadata(&metadata(&[("videodatarate", 4000.0)]));
+            assert!(probe.report("custom").is_empty(), "{payload:?}");
+        }
     }
 
     #[test]

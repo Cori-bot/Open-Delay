@@ -175,7 +175,12 @@ pub struct DiskHistory {
     cache_bytes: usize,
     /// Payloads indexed by `begin_append` and not yet confirmed on disk.
     pending: HashMap<u64, Arc<[u8]>>,
+    /// SF3: told why the ring file could not be removed on drop.
+    cleanup_failure: Option<CleanupFailureHandler>,
 }
+/// Receives the ring path, its size and the removal error when a dropped
+/// [`DiskHistory`] cannot remove its file.
+pub type CleanupFailureHandler = Box<dyn FnOnce(&Path, u64, &std::io::Error) + Send>;
 impl DiskHistory {
     pub fn new(
         path: impl AsRef<Path>,
@@ -212,7 +217,13 @@ impl DiskHistory {
             cache_capacity,
             cache_bytes: 0,
             pending: HashMap::new(),
+            cleanup_failure: None,
         })
+    }
+    /// SF3: `handler` runs (besides the standard error line) if the ring file
+    /// cannot be removed when this history is dropped.
+    pub fn on_cleanup_failure(&mut self, handler: CleanupFailureHandler) {
+        self.cleanup_failure = Some(handler);
     }
     /// Synchronous [`Self::begin_append`] + write + [`Self::finish_append`]
     /// on the owned handle. Blocks on disk I/O: never call it under a lock
@@ -689,6 +700,10 @@ impl Drop for DiskHistory {
             if let Err(error) = std::fs::remove_file(&self.path) {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     eprintln!("Open-Delay history cleanup failed: {error}");
+                    if let Some(handler) = self.cleanup_failure.take() {
+                        let size = std::fs::metadata(&self.path).map_or(0, |m| m.len());
+                        handler(&self.path, size, &error);
+                    }
                 }
             }
         }

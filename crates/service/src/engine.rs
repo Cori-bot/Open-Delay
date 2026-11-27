@@ -62,6 +62,9 @@ const LOOPBACK_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_SECONDS: [u64; 6] = [1, 2, 4, 8, 15, 30];
 const UPSTREAM_TRANSPORT_FAILED: &str = "Upstream transport failed";
 const UPSTREAM_REJECTED: &str = "Upstream publication was rejected or stopped";
+/// Already logged by `record_lan_refusal`, with the T11 grouping.
+const LAN_SECRET_REFUSED: &str = "LAN publisher refused: invalid LAN secret";
+const UNKNOWN_LOCAL_APP: &str = "Unknown local application";
 
 /// `message` is a fixed text, except for the few faults naming an offending
 /// value (an unsupported FourCC); built with [`Fault()`] or [`Fault::owned`].
@@ -127,6 +130,24 @@ pub fn set_media_hook(hook: MediaHook) {
     let _ = MEDIA_HOOK.set(hook);
 }
 
+/// SF3: where the history reports failures nobody waits for (writer thread,
+/// ring removal): `(level, message)`, normally `Service::record`.
+pub type Reporter = Arc<dyn Fn(&str, &str) + Send + Sync>;
+type SharedReporter = Arc<std::sync::OnceLock<Reporter>>;
+fn report(reporter: &SharedReporter, level: &str, message: &str) {
+    eprintln!("{message}");
+    if let Some(reporter) = reporter.get() {
+        reporter(level, message);
+    }
+}
+/// SF4: the io cause of a history failure (kind and message, never a path).
+fn history_cause(error: &HistoryError) -> String {
+    match error {
+        HistoryError::Io(error) => format!("{:?}: {error}", error.kind()),
+        other => other.to_string(),
+    }
+}
+
 /// Shared media history. The index lock only guards metadata: payloads are
 /// written by one dedicated thread fed by a bounded queue (in ring order) and
 /// read through a separate handle on the blocking pool, so a slow disk never
@@ -136,6 +157,9 @@ pub struct History {
     queued_bytes: Arc<AtomicUsize>,
     queue_limit: usize,
     failed: Arc<AtomicBool>,
+    /// SF4: io cause of the first failed disk write.
+    failure: Arc<Mutex<Option<String>>>,
+    reporter: SharedReporter,
     reader: HistoryReader,
     index: Arc<Mutex<DiskHistory>>,
     /// Joined on drop so the ring file is removed before the process exits.
@@ -157,6 +181,8 @@ impl History {
         let index = Arc::new(Mutex::new(disk));
         let queued_bytes = Arc::new(AtomicUsize::new(0));
         let failed = Arc::new(AtomicBool::new(false));
+        let failure = Arc::new(Mutex::new(None));
+        let reporter: SharedReporter = Arc::default();
         let (queue, pending) = mpsc::channel();
         let worker = HistoryWorker {
             writer,
@@ -164,6 +190,8 @@ impl History {
             index: index.clone(),
             queued_bytes: queued_bytes.clone(),
             failed: failed.clone(),
+            failure: failure.clone(),
+            reporter: reporter.clone(),
         };
         let worker = std::thread::Builder::new()
             .name("open-delay-history-writer".into())
@@ -173,10 +201,17 @@ impl History {
             queued_bytes,
             queue_limit: queue_bytes,
             failed,
+            failure,
+            reporter,
             reader,
             index,
             worker: Some(worker),
         })
+    }
+    /// SF3: failures of the writer thread and of the shutdown are reported
+    /// here as well as on stderr. The first reporter set is kept.
+    pub fn set_reporter(&self, reporter: Reporter) {
+        let _ = self.reporter.set(reporter);
     }
     /// Metadata only: never hold it across disk I/O or an `.await`.
     fn index(&self) -> EngineResult<std::sync::MutexGuard<'_, DiskHistory>> {
@@ -194,7 +229,15 @@ impl History {
         configuration: bool,
     ) -> EngineResult<u64> {
         if self.failed.load(Ordering::SeqCst) {
-            return Err(Fault(HISTORY_WRITE_FAILED));
+            let cause = self
+                .failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            return Err(match cause {
+                Some(cause) => Fault::owned(format!("{HISTORY_WRITE_FAILED} ({cause})")),
+                None => Fault(HISTORY_WRITE_FAILED),
+            });
         }
         let size = message.payload.len();
         // Reserve room first so a refused packet leaves no trace in the index.
@@ -249,7 +292,12 @@ impl History {
         let bytes = tokio::task::spawn_blocking(move || reader.read(&target))
             .await
             .map_err(|_| Fault("History read was interrupted"))?
-            .map_err(|_| Fault("History disk read failed"))?;
+            .map_err(|error| {
+                Fault::owned(format!(
+                    "History disk read failed ({})",
+                    history_cause(&error)
+                ))
+            })?;
         // Bytes read while the packet was being overwritten are refused here.
         Ok(self
             .index()?
@@ -286,8 +334,12 @@ impl History {
         // RR7: never wait for the disk on a runtime thread. The writer drains
         // its queue, then drops the last share of the index, which removes
         // the ring file; `RunningService::stop` waits for it with `close`.
-        if wait || tokio::runtime::Handle::try_current().is_err() {
-            let _ = worker.join();
+        if (wait || tokio::runtime::Handle::try_current().is_err()) && worker.join().is_err() {
+            report(
+                &self.reporter,
+                "error",
+                "History writer thread panicked; media written after the panic may be missing",
+            );
         }
     }
 }
@@ -304,23 +356,50 @@ struct HistoryWorker {
     index: Arc<Mutex<DiskHistory>>,
     queued_bytes: Arc<AtomicUsize>,
     failed: Arc<AtomicBool>,
+    failure: Arc<Mutex<Option<String>>>,
+    reporter: SharedReporter,
 }
 impl HistoryWorker {
     /// Ends when the `History` (the only sender) is dropped.
     fn run(self, pending: mpsc::Receiver<PendingWrite>) {
+        let mut poison_reported = false;
         for write in pending {
             if let Some(hook) = &self.hook {
                 hook(&write.meta);
             }
-            if self.writer.write(&write).is_ok() {
-                // A poisoned index already stops every route explicitly.
-                if let Ok(mut index) = self.index.lock() {
-                    index.finish_append(&write);
+            match self.writer.write(&write) {
+                Ok(()) => {
+                    // A poisoned index already stops every route explicitly.
+                    if let Ok(mut index) = self.index.lock() {
+                        index.finish_append(&write);
+                    } else if !poison_reported {
+                        poison_reported = true;
+                        report(
+                            &self.reporter,
+                            "error",
+                            "History index unavailable after an internal panic; written media is no longer indexed",
+                        );
+                    }
                 }
-            } else {
-                // The payload stays in memory (still readable); new media is
-                // refused with an explicit error instead of being lost.
-                self.failed.store(true, Ordering::SeqCst);
+                Err(error) => {
+                    // The payload stays in memory (still readable); new media is
+                    // refused with an explicit error instead of being lost.
+                    let mut failure = self
+                        .failure
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if failure.is_none() {
+                        let cause = history_cause(&error);
+                        report(
+                            &self.reporter,
+                            "error",
+                            &format!("{HISTORY_WRITE_FAILED} ({cause})"),
+                        );
+                        *failure = Some(cause);
+                    }
+                    drop(failure);
+                    self.failed.store(true, Ordering::SeqCst);
+                }
             }
             self.queued_bytes
                 .fetch_sub(write.meta.size, Ordering::SeqCst);
@@ -499,6 +578,9 @@ pub(crate) async fn serve_ingest<L: Ingest>(
     let mut dispatcher = tokio::time::interval(Duration::from_millis(20));
     dispatcher.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_accept_warning: Option<Instant> = None;
+    // SF2: per pool (loopback, LAN), start of the logging window and the
+    // refusals left out of it.
+    let mut pool_full: [Option<(Instant, u32)>; 2] = [None, None];
     let mut dispatch_failure_reported = false;
     loop {
         tokio::select! {
@@ -542,9 +624,23 @@ pub(crate) async fn serve_ingest<L: Ingest>(
                     None=>None,
                 };
                 let pool=if lan_peer.is_some() {&lan_permits} else {&loopback_permits};
-                let Ok(permit)=pool.clone().try_acquire_owned() else {drop(socket);continue;};
+                let Ok(permit)=pool.clone().try_acquire_owned() else {
+                    drop(socket);
+                    note_pool_full(&service,&mut pool_full[usize::from(lan_peer.is_some())],lan_peer.is_some());
+                    continue;
+                };
                 let child=service.clone();let registry=sessions.clone();
-                tasks.spawn(async move {let _permit=permit;let _=publisher(socket,child,registry,lan_peer,address_slot).await;});
+                tasks.spawn(async move {
+                    let _permit=permit;
+                    let mut admitted=false;
+                    // SF1: failures after admission are logged by the
+                    // publisher cleanup; those before it are logged here.
+                    if let Err(fault)=publisher(socket,child.clone(),registry,lan_peer,address_slot,&mut admitted).await {
+                        if !admitted && fault.message!=LAN_SECRET_REFUSED {
+                            child.record_publisher_failure(ip,&fault.message);
+                        }
+                    }
+                });
             }
             _=dispatcher.tick()=>{
                 // S4: a poisoned controller is recovered (and reported as degraded)
@@ -589,6 +685,27 @@ pub(crate) async fn serve_ingest<L: Ingest>(
             break;
         }
     }
+}
+
+/// SF2: a refused connection of a full publisher pool, logged at most once
+/// per `LAN_REFUSAL_WINDOW` and pool; the next entry counts those left out.
+fn note_pool_full(service: &Service, window: &mut Option<(Instant, u32)>, lan: bool) {
+    if let Some((start, left_out)) = window {
+        if start.elapsed() < crate::LAN_REFUSAL_WINDOW {
+            *left_out = left_out.saturating_add(1);
+            return;
+        }
+    }
+    let left_out = window.map_or(0, |(_, left_out)| left_out);
+    *window = Some((Instant::now(), 0));
+    let mut message = format!(
+        "Publisher refused: too many simultaneous connections ({})",
+        if lan { "LAN" } else { "loopback" }
+    );
+    if left_out > 0 {
+        message.push_str(&format!(" ({left_out} more were not logged)"));
+    }
+    service.record("warning", &message);
 }
 
 /// A media track: RTMP message type and E-RTMP trackId (0 for legacy and
@@ -765,6 +882,7 @@ async fn publisher(
     sessions: Sessions,
     lan_peer: Option<std::net::IpAddr>,
     address_slot: Option<AddressSlot>,
+    admitted: &mut bool,
 ) -> EngineResult<()> {
     let _ = socket.set_nodelay(true);
     // SR2: a LAN peer gets one short window for handshake, connect and publish.
@@ -830,7 +948,7 @@ async fn publisher(
                         config
                             .routes
                             .iter()
-                            .find(|r| r.local_app == local_app && r.enabled)
+                            .find(|r| r.local_app == local_app)
                             .cloned()
                     });
                     // SEC11: registered under the lock that read the secret.
@@ -854,9 +972,18 @@ async fn publisher(
                         .map_err(|_| Fault("Command encoding failed"))?,
                     )
                     .await?;
-                    return Err(Fault("LAN publisher refused: invalid LAN secret"));
+                    return Err(Fault(LAN_SECRET_REFUSED));
                 };
-                let Some(chosen) = chosen else {
+                // SF1: the journal names a known route, never the path sent.
+                let refusal = match &chosen {
+                    None => Some(Fault(UNKNOWN_LOCAL_APP)),
+                    Some(route) if !route.enabled => Some(Fault::owned(format!(
+                        "Local route is disabled: {}",
+                        route.name
+                    ))),
+                    Some(_) => None,
+                };
+                if let Some(refusal) = refusal {
                     write(
                         &mut writer,
                         &rtmp::on_status(
@@ -867,7 +994,10 @@ async fn publisher(
                         .map_err(|_| Fault("Command encoding failed"))?,
                     )
                     .await?;
-                    return Err(Fault("Local route is disabled or unknown"));
+                    return Err(refusal);
+                }
+                let Some(chosen) = chosen else {
+                    return Err(Fault(UNKNOWN_LOCAL_APP));
                 };
                 write(
                     &mut writer,
@@ -997,6 +1127,7 @@ async fn publisher(
         .await?;
         return Err(Fault("A different publisher already owns this route"));
     };
+    *admitted = true;
     let cleanup = PublisherCleanup {
         service: service.clone(),
         sessions: sessions.clone(),
@@ -1076,9 +1207,10 @@ async fn publisher(
             }
         }
     }.await;
-    if let Ok(mut shared) = media.lock() {
-        shared.publisher_closed = true;
-    }
+    media
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .publisher_closed = true;
     // Notify before cancellation so a final complete message can be observed;
     // termination intentionally does not drain an obsolete delayed session.
     notify.notify_waiters();
@@ -1890,20 +2022,26 @@ impl EnhancedCaps {
         !self.video.is_empty() || !self.audio.is_empty()
     }
     /// Adds what the received media requires: the FourCC of every retained
-    /// context (all tracks) and capsEx Multitrack.
-    fn observe(&mut self, media: &SessionMedia) {
+    /// context (all tracks) and capsEx Multitrack. Returns how many retained
+    /// contexts could not be parsed (SF4: their codecs are not announced).
+    fn observe(&mut self, media: &SessionMedia) -> usize {
         let mut contexts: Vec<&(u64, Message)> = media.contexts.values().flatten().collect();
         contexts.sort_by_key(|(at, _)| *at);
+        let mut unreadable = 0;
         for (_, message) in contexts {
-            if let Ok(header) = parse_media(message.type_id, &message.payload) {
-                for fourcc in header.tracks.iter().filter_map(|track| track.fourcc) {
-                    self.add(fourcc, FOURCC_CAN_FORWARD);
+            match parse_media(message.type_id, &message.payload) {
+                Ok(header) => {
+                    for fourcc in header.tracks.iter().filter_map(|track| track.fourcc) {
+                        self.add(fourcc, FOURCC_CAN_FORWARD);
+                    }
                 }
+                Err(_) => unreadable += 1,
             }
         }
         if media.multitrack {
             self.caps_ex |= CAPS_EX_MULTITRACK;
         }
+        unreadable
     }
     /// Fields added to the destination `connect` command object.
     fn connect_fields(&self) -> Vec<(String, Value)> {
@@ -2607,6 +2745,8 @@ async fn playback(
         state.pending = None;
     }
     let mut retry = 0usize;
+    // SF4: an unreadable retained header is reported once per session.
+    let mut caps_warned = false;
     loop {
         if cancel.is_cancelled() {
             return Ok(());
@@ -2656,7 +2796,18 @@ async fn playback(
         // its received sequence starts (every track); if one arrives only
         // after this connect, forwarding it reconnects to announce it.
         let mut caps = enhanced.clone();
-        caps.observe(&*media.lock().map_err(|_| Fault("Media state unavailable"))?);
+        let unreadable =
+            caps.observe(&*media.lock().map_err(|_| Fault("Media state unavailable"))?);
+        if unreadable > 0 && !caps_warned {
+            caps_warned = true;
+            service.record(
+                "warning",
+                &format!(
+                    "Route {}: {unreadable} codec header(s) unreadable; their Enhanced RTMP codecs are not announced to the destination",
+                    route.id
+                ),
+            );
+        }
         let connection = tokio::select! {_ = cancel.cancelled()=>return Ok(()),result=connect_upstream(&route,&key,&caps)=>result};
         let mut upstream = match connection {
             Ok(upstream) => upstream,
@@ -3313,7 +3464,7 @@ mod tests {
         let sessions = registry.clone();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            publisher(socket, server_service, sessions, None, None).await
+            publisher(socket, server_service, sessions, None, None, &mut false).await
         });
         let mut socket = TcpStream::connect(address).await.unwrap();
         rtmp::client_handshake(&mut socket).await.unwrap();
@@ -4769,5 +4920,64 @@ mod tests {
             assert!(std::time::Instant::now() < end, "ring never removed");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// SF3: a panic of the writer thread is reported when the history closes.
+    #[test]
+    fn sf3_writer_thread_panic_is_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        let hook: WriteHook = Box::new(|_| panic!("injected writer panic"));
+        let history = History::with_writer(
+            DiskHistory::new(directory.path().join("sf3.ring"), 1024 * 1024, 4096).unwrap(),
+            1024 * 1024,
+            Some(hook),
+        )
+        .unwrap();
+        let logged = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = logged.clone();
+        history.set_reporter(Arc::new(move |level, message| {
+            sink.lock().unwrap().push(format!("{level}: {message}"));
+        }));
+        history
+            .append(
+                "custom",
+                1,
+                0,
+                &media_message(rtmp::VIDEO, &[0x17, 0, 0, 0, 0, 1]),
+                false,
+                true,
+            )
+            .unwrap();
+        history.close();
+        let logged = logged.lock().unwrap().clone();
+        assert!(
+            logged
+                .iter()
+                .any(|m| m.starts_with("error") && m.contains("writer thread panicked")),
+            "{logged:?}"
+        );
+    }
+
+    /// SF4: the io cause (kind and message) of a history failure is kept.
+    #[test]
+    fn sf4_history_failures_keep_their_io_cause() {
+        let error = HistoryError::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "disk full",
+        ));
+        assert_eq!(history_cause(&error), "StorageFull: disk full");
+    }
+
+    /// SF4: a retained header that no longer parses is counted, not skipped
+    /// silently, when the destination capabilities are negotiated.
+    #[test]
+    fn sf4_unreadable_retained_header_is_counted_in_caps_negotiation() {
+        let mut media = SessionMedia::default();
+        media.contexts.insert(
+            (rtmp::VIDEO, 0, Slot::Decoder),
+            VecDeque::from([(1, media_message(rtmp::VIDEO, &[0x12, 0]))]),
+        );
+        let mut caps = EnhancedCaps::default();
+        assert_eq!(caps.observe(&media), 1);
     }
 }

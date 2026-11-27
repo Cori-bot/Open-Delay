@@ -49,6 +49,7 @@ describe('C-3 route warnings', () => {
       { code: 'bitrate_platform_limit', severity: 'warning', params: { kbps: 12000, max_kbps: 8000, source: 'measured' } },
       { code: 'bitrate_spike', severity: 'warning', params: { peak_kbps: 9000, declared_kbps: 4000 } },
       { code: 'audio_sample_rate', severity: 'info', params: { sample_rate: 96000 } },
+      { code: 'metadata_unreadable', severity: 'info', params: {} },
     ];
     for (const warning of cases) {
       for (const t of [fr, en]) {
@@ -60,6 +61,8 @@ describe('C-3 route warnings', () => {
     expect(describeWarning(cases[1], fr, 'twitch').title).toBe('Résolution 2560×1440 au-delà de 1920×1080 pour Twitch');
     expect(describeWarning(cases[1], fr, 'twitch').action).toBe('Dans OBS : Paramètres → Vidéo → Résolution de sortie (mise à l’échelle) = 1920×1080 au plus');
     expect(describeWarning(cases[3], en, 'kick').title).toBe('Video bitrate 12000 kbps (measured) above 8000 kbps');
+    expect(describeWarning(cases[6], fr, 'twitch').title).toBe('Métadonnées de l’encodeur illisibles : diagnostics de débit indisponibles');
+    expect(describeWarning(cases[6], en, 'twitch').title).toBe('Encoder metadata unreadable: bitrate diagnostics unavailable');
     expect(describeWarning({ code: 'future_check', severity: 'warning', detail: 'Engine text' }, fr, 'twitch')).toMatchObject({ title: 'Engine text', action: '' });
   });
   it('renders a labelled badge distinct from the delay state, or nothing', () => {

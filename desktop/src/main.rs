@@ -318,6 +318,29 @@ fn report_native_failure(app: &tauri::AppHandle, service: Option<&Service>, mess
     }
 }
 
+/// SF4: tray "Open": a missing window or a failed `show` is reported, never
+/// silent (unminimize and focus are cosmetic once the window is shown).
+fn show_main_window(app: &tauri::AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        report_native_failure(
+            app,
+            service(app).as_ref(),
+            "Ouvrir / Open: the Open-Delay window is unavailable; restart the application",
+        );
+        return;
+    };
+    if let Err(error) = window.show() {
+        report_native_failure(
+            app,
+            service(app).as_ref(),
+            &format!("Ouvrir / Open: the Open-Delay window could not be shown: {error}"),
+        );
+        return;
+    }
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+}
+
 fn run_native_command(app: &tauri::AppHandle, label: &'static str, name: &'static str) {
     let Some(service) = service(app) else {
         report_native_failure(
@@ -587,13 +610,7 @@ fn main() {
                 tray = tray.icon(icon.clone());
             }
             tray.on_menu_event(|app, event| match event.id.as_ref() {
-                "show" => {
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.unminimize();
-                        let _ = window.set_focus();
-                    }
-                }
+                "show" => show_main_window(app),
                 "live" => run_native_command(app, "Retour au direct / Go live", "go_live"),
                 "quit" => request_quit(app),
                 _ => {}
@@ -603,9 +620,11 @@ fn main() {
                 let prefs = s.lock_controller().config().preferences.clone();
                 let errors = apply_engine_preferences(app.handle(), &s, &prefs);
                 emit_desktop_status(app.handle(), &errors);
-                if let Ok(mut info) = app.state::<DesktopState>().info.lock() {
-                    info.native_errors = errors;
-                }
+                app.state::<DesktopState>()
+                    .info
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .native_errors = errors;
             }
             Ok(())
         })

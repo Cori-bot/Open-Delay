@@ -3413,3 +3413,83 @@ async fn rr9_reanchor_sends_every_track_configuration_before_its_media() {
         .unwrap();
     platform.abort();
 }
+
+/// SF1: a publisher refused before admission (unknown application, disabled
+/// route) is logged once per address, reason and window, without the path it
+/// sent; the next window counts the attempts left out.
+#[tokio::test]
+async fn sf1_publisher_failures_before_admission_are_logged_and_grouped() {
+    const SENT: &str = "unknown-app-sf1-private-path";
+    let lan = LanIngest::new().await;
+    let refused = try_publish(lan.connect_loopback().await, SENT).await;
+    assert_eq!(
+        refused.err().as_deref(),
+        Some("NetConnection.Connect.Rejected")
+    );
+    let failures = |lan: &LanIngest| -> Vec<String> {
+        lan.diagnostics()
+            .into_iter()
+            .filter(|message| message.contains("not admitted"))
+            .collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while failures(&lan).is_empty() {
+        assert!(Instant::now() < deadline, "{:?}", lan.diagnostics());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let logged = failures(&lan);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(
+        logged[0].contains("127.0.0.1") && logged[0].contains("Unknown local application"),
+        "{logged:?}"
+    );
+    for _ in 0..9 {
+        let _ = try_publish(lan.connect_loopback().await, SENT).await;
+    }
+    // "kick" exists but is disabled: its own reason, named.
+    let _ = try_publish(lan.connect_loopback().await, "kick").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let logged = failures(&lan);
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    assert!(
+        logged[1].contains("Local route is disabled: Kick"),
+        "{logged:?}"
+    );
+    for message in lan.diagnostics() {
+        assert!(!message.contains(SENT), "sent path logged: {message}");
+    }
+    lan.service.note_publisher_failure(
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        "Unknown local application",
+        std::time::Instant::now() + open_delay_service::LAN_REFUSAL_WINDOW,
+    );
+    let logged = failures(&lan);
+    assert_eq!(logged.len(), 3, "{logged:?}");
+    assert!(logged[2].contains("9 more"), "{logged:?}");
+    lan.shutdown().await;
+}
+
+/// SF2: a full loopback publisher pool is logged, once per window.
+#[tokio::test]
+async fn sf2_exhausted_publisher_pool_is_logged_once_per_window() {
+    let lan = LanIngest::new().await;
+    let mut silent = Vec::new();
+    for _ in 0..40 {
+        silent.push(lan.connect_loopback().await);
+    }
+    let full = |lan: &LanIngest| -> Vec<String> {
+        lan.diagnostics()
+            .into_iter()
+            .filter(|message| message.contains("too many simultaneous connections (loopback)"))
+            .collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while full(&lan).is_empty() {
+        assert!(Instant::now() < deadline, "{:?}", lan.diagnostics());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(full(&lan).len(), 1, "{:?}", lan.diagnostics());
+    drop(silent);
+    lan.shutdown().await;
+}

@@ -134,6 +134,10 @@ Quand **Autoriser l'entrée RTMP depuis le réseau local** (`preferences.lan_ing
 
 Le secret n'apparaît ni dans `status`, ni dans les événements SSE, ni dans les réponses de `commands`, `preferences` ou `diagnostics`, ni dans `overlay-status`, ni dans les journaux. Un refus LAN est journalisé (adresse de l'éditeur, jamais l'application demandée) au plus une fois par adresse et par minute ; l'entrée suivante indique combien de refus ont été regroupés.
 
+**Journal des éditeurs non admis (SF1/SF2).** Toute session d'éditeur (loopback ou LAN) terminée avant admission est journalisée en `warning` : `Publisher <adresse> not admitted: <raison>`, au plus une fois par adresse, raison et minute (l'entrée suivante compte les tentatives regroupées). Raisons : `Unknown local application`, `Local route is disabled: <nom de route>`, poignée de main ou mise en place en échec ou expirée, route déjà tenue par un autre éditeur. L'application envoyée n'est jamais journalisée (elle peut porter le secret LAN) ; le refus de secret LAN garde son entrée propre. Pool de connexions plein : `Publisher refused: too many simultaneous connections (loopback|LAN)`, une entrée par pool et par minute.
+
+**Historique (SF3/SF4).** Une écriture ou lecture disque d'historique en échec garde sa cause (`<ErrorKind>: <message>`, jamais un chemin) dans l'erreur de route et le journal. Une panique du thread d'écriture, un anneau encore utilisé ou une fermeture de plus de 10 s à l'arrêt, ou un fichier d'anneau non supprimable sont journalisés (`warning`/`error`). Au démarrage, les anneaux abandonnés non supprimables ne bloquent plus le moteur : `N abandoned history ring file(s) (X MiB) could not be removed…` en `warning`.
+
 ### Serveurs Twitch (`POST /api/v1/twitch/ingests`, C-7)
 
 Le moteur n'émet aucune requête sortante au démarrage, sur `status`, les événements SSE ou en arrière-plan. Ce POST authentifié (corps ignoré, déclenché par le bouton « Choisir un serveur Twitch ») fait un unique `GET https://ingest.twitch.tv/ingests` : TLS avec certificats vérifiés (racines `webpki-roots`), `User-Agent: Open-Delay`, aucun cookie, jeton, clé ni donnée de l'utilisateur ; 6 s au total (connexion, TLS, réponse) ; réponse bornée à 256 Kio (`Transfer-Encoding: chunked` ou `Content-Length`, encodage `identity` seulement). Le résultat est gardé **en mémoire** 5 minutes (`cached:true`) ; un échec n'est jamais mis en cache.
@@ -204,6 +208,7 @@ Chaque `RouteStatus` porte `warnings` : liste des diagnostics mesurés en direct
 | `bitrate_platform_limit` | `videodatarate` annoncé > maximum, sinon débit vidéo mesuré (moyenne glissante 5 s, horloge source) > 1,1 × maximum → `warning` | `kbps`, `max_kbps`, `source` (`declared`/`measured`) |
 | `bitrate_spike` | Débit total mesuré sur 5 s > 1,5 × `videodatarate + audiodatarate` annoncés ; affiché 10 s après le dernier dépassement → `warning` (toutes plateformes) | `peak_kbps`, `declared_kbps` |
 | `audio_sample_rate` | `audiosamplerate` annoncé hors 44,1/48 kHz → `info` | `sample_rate` |
+| `metadata_unreadable` | Dernier message de données AMF0 indécodable, ou `onMetaData` sans objet de propriétés → `info` (« diagnostics de débit indisponibles » : débit annoncé, résolution et fréquence inconnus ; le flux est relayé normalement). Effacé par le prochain `onMetaData` lisible. Un flux sans `onMetaData` ne le déclenche pas : le débit mesuré reste vérifié | — |
 
 Les limites par plateforme (`twitch`, `youtube`, `kick`, `tiktok`, `restream` ; `custom` et plateformes inconnues : aucune limite de plateforme) sont une table datée dans `crates/service/src/diagnostics.rs` (`PLATFORM_LIMITS`, `LIMITS_REVIEWED`), avec leurs sources.
 

@@ -2037,3 +2037,107 @@ async fn rr8_unknown_fields_in_route_and_preference_writes_are_refused() {
 fn api_preferences(preferences: &open_delay_core::Preferences) -> serde_json::Value {
     open_delay_service::public_preferences(preferences)
 }
+
+fn test_start_config() -> Config {
+    let mut config = Config::initial();
+    config.preferences.api_port = 0;
+    config.preferences.rtmp_port = 0;
+    config.preferences.disk_bytes = 1024 * 1024;
+    config
+}
+fn messages(
+    diagnostics: &Mutex<std::collections::VecDeque<open_delay_service::DiagnosticEntry>>,
+) -> Vec<String> {
+    diagnostics
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|entry| format!("{}: {}", entry.level, entry.message))
+        .collect()
+}
+
+/// SF3: a ring that cannot be removed at stop is reported, and the next start
+/// warns about the orphan it cannot remove, with its size.
+#[cfg(windows)]
+#[tokio::test]
+async fn sf3_unremovable_history_ring_is_reported_at_stop_and_next_start() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    let dir = tempfile::tempdir().unwrap();
+    let running = start(
+        test_start_config(),
+        dir.path().join("config.json"),
+        dir.path().into(),
+        dir.path().into(),
+    )
+    .await
+    .unwrap();
+    let ring = history_rings(dir.path()).pop().expect("a live ring");
+    // Held open without delete sharing: the engine cannot remove it.
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(dir.path().join(&ring))
+        .unwrap();
+    let diagnostics = running.service.diagnostics.clone();
+    tokio::time::timeout(Duration::from_secs(15), running.stop())
+        .await
+        .unwrap();
+    let logged = messages(&diagnostics);
+    assert!(
+        logged
+            .iter()
+            .any(|m| m.starts_with("warning")
+                && m.contains("History ring file could not be removed")),
+        "{logged:?}"
+    );
+    assert_eq!(history_rings(dir.path()), vec![ring.clone()]);
+
+    let again = start(
+        test_start_config(),
+        dir.path().join("config.json"),
+        dir.path().into(),
+        dir.path().into(),
+    )
+    .await
+    .expect("an orphan that cannot be removed never blocks the start");
+    let logged = messages(&again.service.diagnostics);
+    assert!(
+        logged.iter().any(|m| m.starts_with("warning")
+            && m.contains("1 abandoned history ring")
+            && m.contains("1.0 MiB")),
+        "{logged:?}"
+    );
+    drop(holder);
+    tokio::time::timeout(Duration::from_secs(15), again.stop())
+        .await
+        .unwrap();
+}
+
+/// SF3: a history still shared when the engine stops is reported, not silent.
+#[tokio::test]
+async fn sf3_history_still_in_use_at_stop_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = start(
+        test_start_config(),
+        dir.path().join("config.json"),
+        dir.path().into(),
+        dir.path().into(),
+    )
+    .await
+    .unwrap();
+    let extra = running.service.history.clone();
+    let diagnostics = running.service.diagnostics.clone();
+    tokio::time::timeout(Duration::from_secs(15), running.stop())
+        .await
+        .unwrap();
+    let logged = messages(&diagnostics);
+    assert!(
+        logged
+            .iter()
+            .any(|m| m.starts_with("warning") && m.contains("History still in use")),
+        "{logged:?}"
+    );
+    drop(extra);
+}

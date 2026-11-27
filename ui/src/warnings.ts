@@ -57,6 +57,8 @@ export function describeWarning(warning: RouteWarning, t: Translate, platform?: 
       return { severity, title: t(`Pic de débit mesuré : ${num(p.peak_kbps)} kb/s pour ${num(p.declared_kbps)} kb/s annoncés`, `Measured bitrate peak: ${num(p.peak_kbps)} kbps for ${num(p.declared_kbps)} kbps declared`), action: inObs('Paramètres → Sortie → Contrôle du débit = CBR', 'Settings → Output → Rate Control = CBR') };
     case 'audio_sample_rate':
       return { severity, title: t(`Audio échantillonné à ${num(p.sample_rate)} Hz`, `Audio sampled at ${num(p.sample_rate)} Hz`), action: inObs('Paramètres → Audio → Fréquence d’échantillonnage = 48 kHz', 'Settings → Audio → Sample Rate = 48 kHz') };
+    case 'metadata_unreadable':
+      return { severity, title: t('Métadonnées de l’encodeur illisibles : diagnostics de débit indisponibles', 'Encoder metadata unreadable: bitrate diagnostics unavailable'), action: t('Le flux est relayé normalement. Vérifiez que l’encodeur envoie des métadonnées onMetaData valides (OBS le fait par défaut).', 'The stream is relayed normally. Check that the encoder sends valid onMetaData metadata (OBS does by default).') };
     default:
       return { severity, title: warning.detail || warning.code, action: '' };
   }
