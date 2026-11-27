@@ -20,7 +20,7 @@ Libellés Aitum relevés dans la traduction anglaise du plugin (`Aitum/obs-verti
 - Une route inactive ne bloque pas l'autre.
 - Si vous utilisez **Aitum Multistream**, Aitum Vertical indique que les sorties verticales se contrôlent depuis les réglages d'Aitum Multistream : faites la même configuration (serveur local + clé) à cet endroit.
 - TikTok renouvelle sa clé de stream à chaque diffusion (avertissement du plugin) : mettez-la à jour dans Aitum, jamais dans Open-Delay.
-- N'activez pas la vidéo multipiste d'OBS avec Aitum Vertical comme canevas supplémentaire : Open-Delay 0.2 ne prend pas en charge la vidéo multipiste.
+- La vidéo multipiste d'OBS avec Aitum Vertical comme canevas supplémentaire n'a pas été testée avec Open-Delay : préférez une sortie verticale séparée vers sa propre route.
 
 ## Sources
 

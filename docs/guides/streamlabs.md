@@ -22,11 +22,11 @@ Relier Streamlabs Desktop à Open-Delay. Le principe est identique à OBS : Stre
 
 Passer par un serveur personnalisé désactive les intégrations natives de Streamlabs liées à la plateforme (Streamlabs le signale dans son aide).
 
-Désactivez toute option de délai intégrée à Streamlabs et toute option de vidéo multipiste ou d'Enhanced Broadcasting : Open-Delay 0.2 n'accepte que H.264/AAC sans Enhanced RTMP.
+Désactivez toute option de délai intégrée à Streamlabs. Open-Delay relaie l'Enhanced RTMP et le multipiste, mais ces chemins n'ont été vérifiés que sur un banc FFmpeg synthétique, jamais avec Streamlabs : préférez H.264/AAC sur une seule piste tant que vous ne les avez pas testés.
 
 ## 3. Réglages d'encodage
 
-Mêmes recommandations que pour OBS (voir [OBS Studio § 3](obs-studio.md#3-réglages-dencodage-recommandés)) : encodeur H.264, audio AAC, débit **CBR**, **intervalle d'images clés 2 s**, profil high ou main, B-frames par défaut puis **0** si une bascule pose problème. Dans Streamlabs, ces champs se trouvent dans **Settings → Output**, en mode de sortie avancé.
+Mêmes recommandations que pour OBS (voir [OBS Studio § 3](obs-studio.md#3-réglages-dencodage-recommandés)) : encodeur H.264, audio AAC, débit **CBR**, **intervalle d'images clés 2 s**, profil high ou main, B-frames par défaut (**0** pour Kick). Dans Streamlabs, ces champs se trouvent dans **Settings → Output**, en mode de sortie avancé.
 
 ## 4. Démarrer
 

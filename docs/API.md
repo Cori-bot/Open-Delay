@@ -4,28 +4,77 @@ Le port est attribué par l'OS, puis mémorisé. Lire `runtime.json` ou le `serv
 
 ## Authentification
 
-`GET /api/v1/session` avec `Origin` égal à l'origine locale de l'API retourne `{token, instance_id}`. Un navigateur de même origine est également admis via `Sec-Fetch-Site: same-origin`. Le jeton va dans l'en-tête `X-OpenDelay-Token`, jamais une URL ou un fichier. Host est limité aux noms loopback et au port lié. Les origines étrangères et requêtes navigateur cross-site sont refusées. Les quotas publics et authentifiés sont séparés.
+`GET /api/v1/session` avec `Origin` égal à l'origine locale de l'API retourne `{token, instance_id}`. Un navigateur de même origine est également admis via `Sec-Fetch-Site: same-origin`. Le jeton va dans l'en-tête `X-OpenDelay-Token`, jamais une URL ou un fichier. Host est limité à `127.0.0.1:<port>` et `localhost:<port>` (port lié), sinon `403`. Origines admises : l'origine locale de l'API (`127.0.0.1` ou `localhost`), les origines Tauri (`tauri://localhost`, `http(s)://tauri.localhost`) et, en build debug uniquement, le serveur Vite `:5173`. Toute autre `Origin`, et toute requête `/api/` marquée `Sec-Fetch-Site: cross-site` sans `Origin`, reçoit `403`. Jeton absent ou faux : `401`.
+
+Seules `health`, `session` et `overlay-status` sont publiques (sans jeton). Les quotas publics et authentifiés sont séparés : 120 requêtes `/api/` par seconde et par catégorie, au-delà `429`. Corps de requête limité à 64 Kio. Toutes les réponses portent `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` et une CSP same-origin.
+
+Les erreurs produites par le moteur ont la forme `{success:false,message}` (plus `reason` quand il existe). Un corps JSON illisible ou de mauvaise forme (par exemple une `action` inconnue ou un champ obligatoire manquant dans `commands`) est rejeté par l'extracteur Axum avant le moteur : statut `400`, `415` ou `422` et corps **texte**, pas l'objet JSON ci-dessus.
 
 ## Interfaces
 
-| Méthode | Chemin | Contrat |
-|---|---|---|
-| GET | `/api/v1/health` | Nom, version et `instance_id`, public |
-| GET | `/api/v1/status` | Instantané authentifié : séquence, préférences (sans `lan_secret`), routes, état et endpoints réellement liés |
-| GET | `/api/v1/events` | SSE authentifié `event: status`, instantané initial, séquences croissantes et keepalive ; fermeture à l'arrêt |
-| POST | `/api/v1/commands` | Commande identifiée, réponse `{success,reason,message,status,results}` |
-| GET/POST | `/api/v1/routes` | Lecture `{routes,revision}` ; POST d'une route complète pour ajout/modification, réponse `{success,routes,revision}` |
-| DELETE | `/api/v1/routes/:id` | Suppression hors stream ; Twitch par défaut conservée |
-| GET/POST | `/api/v1/preferences` | Lecture directe (sans `lan_secret`) avec en-tête `ETag` ; POST complet, conditionnel si `If-Match` (ou champ `revision`), réponse `{success,restart_required,revision,preferences}` ; un `lan_secret` envoyé est ignoré |
-| GET | `/api/v1/lan` | Entrée réseau local (C-6) : `{enabled,configured,restart_required,rtmp_port,addresses,routes}` ; seul endroit où le secret LAN apparaît (dans les URLs) |
-| POST | `/api/v1/lan/regenerate` | Nouveau secret LAN, enregistré ; réponse identique à `GET /api/v1/lan` |
-| POST | `/api/v1/twitch/ingests` | Serveurs d'ingest Twitch (C-7), **seule** requête sortante de l'API, uniquement sur ce POST explicite : `{source,cached,ingests:[{name,url_template,rtmps_url,priority,default}]}` ; 502/504 `{success:false,reason,message}` sinon |
-| GET | `/api/v1/metrics` | Ressources mesurées (C-8) : `{process,history}`, chaque partie `null` si non mesurée |
-| GET | `/api/v1/overlay-status` | État public expurgé, aucune route/clé/préférence/URL upstream |
-| GET | `/api/v1/diagnostics` | Version, statut, capacités et journaux bornés expurgés |
-| POST | `/api/v1/shutdown` | Arrêt propre authentifié du moteur headless |
+| Méthode | Chemin | Auth | Contrat |
+|---|---|---|---|
+| GET | `/api/v1/health` | public | `{name,version,instance_id}` |
+| GET | `/api/v1/session` | public, `Origin` locale exigée | `{token,instance_id}` (voir Authentification) |
+| GET | `/api/v1/status` | jeton | Instantané (voir « Instantané de statut ») ; `500` si le contrôleur est indisponible |
+| GET | `/api/v1/events` | jeton | SSE `event: status`, instantané initial, séquences croissantes, keepalive 15 s ; fermeture à l'arrêt |
+| POST | `/api/v1/commands` | jeton | Commande identifiée, réponse `{success,reason,message,status,results}` ; HTTP 200 même en cas de refus, `500` si `reason:"config_not_saved"` (commande exécutée, configuration non enregistrée) |
+| GET/POST | `/api/v1/routes` | jeton | Lecture `{routes,revision}` ; POST d'une route complète pour ajout/modification, réponse `{success,routes,revision}` ; refus (validation ou route connectée) `409`, échec d'écriture disque `500` |
+| DELETE | `/api/v1/routes/{id}` | jeton | Suppression hors stream, même réponse ; la route `twitch` ne peut pas être supprimée (`409`) |
+| GET/POST | `/api/v1/preferences` | jeton | Lecture directe (sans `lan_secret`) avec en-tête `ETag` ; POST complet, conditionnel si `If-Match` (ou champ `revision`), réponse `{success,restart_required,revision,preferences}` ; un `lan_secret` envoyé est ignoré. Corps non conforme `422` ; valeur refusée par la validation `409` sans `reason` ; conflit de révision `409` avec `reason:"preferences_conflict"` |
+| GET | `/api/v1/lan` | jeton | Entrée réseau local (C-6) : `{enabled,configured,restart_required,rtmp_port,addresses,routes}` ; seul endroit où le secret LAN apparaît (dans les URLs) |
+| POST | `/api/v1/lan/regenerate` | jeton | Nouveau secret LAN, enregistré ; réponse identique à `GET /api/v1/lan` |
+| POST | `/api/v1/twitch/ingests` | jeton | Serveurs d'ingest Twitch (C-7), **seule** requête sortante de l'API, uniquement sur ce POST explicite : `{source,cached,ingests:[{name,url_template,rtmps_url,priority,default}]}` ; 502/504 `{success:false,reason,message}` sinon |
+| GET | `/api/v1/metrics` | jeton | Ressources mesurées (C-8) : `{process,history}`, chaque partie `null` si non mesurée |
+| GET | `/api/v1/overlay-status` | public | État expurgé, aucune route/clé/préférence/URL upstream (voir « Overlay piloté ») |
+| GET/POST | `/api/v1/overlay-control` | jeton | Configuration de l'overlay piloté (voir « Overlay piloté ») |
+| POST | `/api/v1/overlay-test` | jeton | Test visuel borné de l'overlay (voir « Overlay piloté ») |
+| GET | `/api/v1/diagnostics` | jeton | `{version,status,degraded,diagnostics_degraded,capabilities,logs}` : raison de dégradation du moteur (ou `null`), indicateur de journal corrompu, capacités et journaux bornés expurgés |
+| POST | `/api/v1/shutdown` | jeton | Arrêt propre du moteur, `{success:true}`. Aucune vérification de stream actif. Fonctionne aussi dans l'application de bureau : le moteur s'arrête et la fenêtre indique qu'il faut le relancer depuis les réglages |
 
-Commande : `id` unique (1–128 caractères), `action`, `route_ids` facultatif ; `delay_ms` pour les délais et `mode` pour le mode. Actions : `set_delay`, `prepare_delay`, `go_live`, `toggle_delay`, `set_mode`, `toggle_overlay`, `dump` (`seconds`), `panic`. Délai entier 0–600000 ms ; zéro revient toujours au direct. Mode `instant` ou `overlay`.
+Toute autre adresse sert les fichiers de l'interface (`index.html` par défaut).
+
+### Instantané de statut (`status`, événements SSE, `commands[].status`)
+
+`{sequence, mode, overlay_hidden, buffer_ms, is_connected, effective_mode, desired_delay_ms, effective_delay_ms, transition_in_progress, routes, preferences, worst_route_state, route_state_counts, retention_ms}`. `status` et les événements SSE ajoutent `version`, `instance_id`, `routes_revision`, `preferences_revision`, `endpoints` (`{api_base, rtmp_port}`, ports réellement liés) et, seulement s'ils existent, `degraded` (par exemple `controller_lock_poisoned`) et `configuration_warning` (configuration restaurée au démarrage). `preferences` n'inclut jamais `lan_secret`. Le `status` d'une réponse de `commands` est l'instantané brut du contrôleur, sans ces champs ajoutés.
+
+`worst_route_state` : `state` le plus grave parmi les routes sélectionnées (`recovering` > `degraded` > `building_delay` > `transitioning` > `delayed`/`instant_delayed` > `live`), `idle` si aucune. `route_state_counts` : nombre de routes par `state`.
+
+`RouteStatus` (chaque élément de `routes`) :
+
+| Champ | Sens |
+|---|---|
+| `id`, `name`, `platform`, `enabled`, `include_in_group` | Configuration de la route |
+| `is_connected`, `generation`, `revision` | Session de l'éditeur ; `generation` change à chaque connexion, `revision` à chaque commande appliquée |
+| `transport_state` | `connected`, `recovering`, `error` ou `disconnected` |
+| `effective_mode` | `live`, `building_delay`, `transitioning`, `instant_delayed` (mode Instant), `delayed` (mode Overlay) ou `degraded` |
+| `state` | `recovering` pendant une reprise vers la plateforme, sinon `effective_mode` (une route déconnectée garde la valeur par défaut `live` : lire `is_connected`) |
+| `desired_delay_ms`, `effective_delay_ms`, `actual_latency_ms` | Consigne, délai volontaire réellement appliqué, écart mesuré source → sortie |
+| `buffer` | `{fill_ms, target_ms, ready, degraded, capacity_reason, size_bytes}` ; `capacity_reason` vaut `byte_budget` ou `entry_budget` quand la capacité limite le délai |
+| `bytes_received`, `bytes_sent` | Compteurs de la session |
+| `recovery` | `retrying` ou `idle` |
+| `error`, `error_kind` | Dernier message (anglais) et sa nature : `transport` ou `capacity` |
+| `recovery_reason` | `publisher_reconnect` pendant la reconstruction du délai après reconnexion d'OBS, `upstream_retry` pendant les nouvelles tentatives vers la plateforme |
+| `resume_build` | Vrai tant que le délai conservé lors d'une reconnexion d'OBS est reconstruit (la route n'est jamais présentée en direct ni protégée pendant ce temps) |
+| `cleartext_transport` | Serveur de destination en `rtmp://` : la clé de stream circule en clair |
+| `warnings` | Diagnostics du flux reçu (voir « Diagnostic du flux OBS ») |
+
+Commande : `id` unique (1–128 caractères), `action`, `route_ids` facultatif (32 au plus). Actions acceptées (`Action` dans `crates/core/src/controller.rs`) :
+
+| `action` | Champs | Effet |
+|---|---|---|
+| `set_delay` | `delay_ms` | Délai cible ; `0` revient au direct |
+| `prepare_delay` | `delay_ms` | Même traitement que `set_delay` (préparation puis activation) ; envoyé par le plugin Stream Deck |
+| `go_live` | — | Retour au direct ; annule une préparation et l'intention de reprise K1 |
+| `toggle_delay` | `delay_ms` (facultatif, 15000 par défaut) | Direct si un délai est demandé ou effectif, sinon `delay_ms` |
+| `set_mode` | `mode` (`instant` ou `overlay`) | Préférence globale : `route_ids` est ignoré. Si le mode change, **toutes** les routes connectées ou en reprise reviennent au direct, y compris hors groupe |
+| `toggle_overlay` | — | Masque ou affiche l'overlay (`overlay_hidden`), global, sans effet média |
+| `dump` | `seconds` (1–600) | Voir ci-dessous |
+| `panic` | — | Voir ci-dessous |
+
+Délai entier 0–600000 ms ; zéro revient toujours au direct.
+
+Refus globaux (`reason`, `results` vide) : `invalid_command_id`, `command_id_conflict` (même `id`, autre contenu), `invalid_delay`, `invalid_dump`, `stream_disconnected` (aucune route ciblée), `invalid_routes` (plus de 32 sélecteurs). Si au moins une route refuse : `success:false`, `reason:"partial_failure"`. Refus par route (`results[].reason`) : `unknown_route`, `stream_disconnected`, `recovering`, `buffer_degraded`, `byte_budget` ou `entry_budget` (le délai ne tient pas dans l'historique partagé), `activation_failed`, plus ceux propres à `dump` ci-dessous.
 
 ### `dump` et `panic` (K6, `capabilities.dump` / `capabilities.panic`)
 
@@ -39,9 +88,9 @@ Commande : `id` unique (1–128 caractères), `action`, `route_ids` facultatif ;
 
 Préférences : `hotkeys.dump`, `hotkeys.panic` (raccourcis globaux du bureau, facultatifs) et `hotkeys.dump_seconds` (1–600, défaut 5 : durée coupée par le raccourci et proposée par le bouton « Couper »).
 
-Sans sélection explicite, les commandes média ciblent les routes connectées incluses dans le groupe. Chaque résultat de route est vérifiable séparément ; HTTP 200 n'implique pas `success:true`. Un retry avec le même identifiant/contenu ne rejoue pas l'action ; un identifiant réutilisé pour une autre action est refusé. Le cache des 1024 dernières commandes est borné et propre au lancement : ne pas rejouer automatiquement une commande ambiguë après redémarrage.
+Sans sélection explicite, les commandes média ciblent les routes connectées incluses dans le groupe (et, pour `go_live`, `panic` et un délai 0, aussi les routes déconnectées du groupe qui gardent une intention de reprise K1). Chaque résultat de route est vérifiable séparément ; HTTP 200 n'implique pas `success:true`. Un retry avec le même identifiant/contenu ne rejoue pas l'action ; un identifiant réutilisé pour une autre action est refusé. Le cache des 1024 dernières commandes est borné et propre au lancement : ne pas rejouer automatiquement une commande ambiguë après redémarrage.
 
-Une route est `{id,name,platform,local_app,upstream_url,enabled,include_in_group}`. Aucun champ stream key. URL RTMP(S) de serveur sans credentials/query/fragment ; identité et chemin local uniques. Modification/suppression interdite pendant une session.
+Une route est `{id,name,platform,local_app,upstream_url,enabled,include_in_group}`. Aucun champ stream key. URL RTMP(S) de serveur sans credentials/query/fragment, sans segment ressemblant à une clé (SEC7) ; identité et chemin local uniques. Modification/suppression interdite pendant une session. Une destination `rtmp://` est acceptée mais signalée par `cleartext_transport`.
 
 ### Entrée réseau local (`/api/v1/lan`, K3/C-6)
 

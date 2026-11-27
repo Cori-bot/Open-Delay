@@ -9,7 +9,8 @@ Libellés OBS relevés dans les traductions officielles d'OBS Studio 31.1 (fran�
 1. Ouvrez Open-Delay. Au premier lancement, **Configurer mon stream** (*Set up my stream*) ouvre l'assistant ; sinon, page **Configuration** (*Setup*) → **Ouvrir l'assistant** (*Open setup assistant*).
 2. Étape **Logiciel** (*Software*) : choisissez **OBS Studio**.
 3. Étape **Destination** (*Output*) : choisissez la **Plateforme** (*Platform*) et vérifiez le **Serveur** (*Server*).
-   - Twitch et YouTube ont un serveur prérempli (`rtmp://live.twitch.tv/app`, `rtmp://a.rtmp.youtube.com/live2`).
+   - Twitch et YouTube ont un serveur prérempli en RTMPS (`rtmps://ingest.global-contribute.live-video.net/app`, `rtmps://a.rtmps.youtube.com:443/live2`). Pour Twitch, **Choisir un serveur Twitch** propose la liste des serveurs d'ingest dans l'ordre que Twitch recommande pour votre connexion (requête faite uniquement sur ce clic).
+   - Une adresse `rtmp://` (sans « s ») est acceptée mais signalée : la clé de stream circule alors en clair.
    - Pour les autres, collez l'adresse du serveur fournie par la plateforme. Elle doit commencer par `rtmp://` ou `rtmps://`, **sans identifiants ni clé de stream**.
 4. Étape **Relier votre sortie** (*Connect your output*) : copiez l'adresse locale affichée, de la forme `rtmp://127.0.0.1:<port>/<chemin>` (par exemple `.../twitch`).
 
@@ -26,7 +27,7 @@ Le port est attribué automatiquement au premier lancement puis réutilisé. S'i
 | **Clé de stream** (*Stream Key*) | votre clé habituelle de la plateforme (inchangée) |
 | **Utiliser l'authentification** (*Use authentication*) | désactivé |
 
-Si l'option **Vidéo multipiste** (*Multitrack Video*) est proposée, laissez-la désactivée : Open-Delay 0.2 n'accepte pas l'Enhanced RTMP ni la vidéo multipiste.
+Open-Delay relaie l'Enhanced RTMP (HEVC, AV1, VP9, audio Opus, FLAC, AC-3, E-AC-3, MP3) et le multipiste, y compris la disposition de Twitch Enhanced Broadcasting (option **Vidéo multipiste**, *Multitrack Video*). Ces chemins sont vérifiés sur un banc FFmpeg synthétique, **pas encore avec un vrai OBS en Enhanced Broadcasting** : testez avant un stream public. Sur la vidéo multipiste, les pistes supplémentaires ne sont vérifiées de bout en bout que jusqu'à la première coupe (activation du délai, retour au direct, **Couper**).
 
 Dans **Paramètres → Avancé** (*Settings → Advanced*), laissez **Retard du stream** (*Stream Delay*) désactivé : c'est Open-Delay qui gère le délai.
 
@@ -36,17 +37,34 @@ Dans **Paramètres → Avancé** (*Settings → Advanced*), laissez **Retard du 
 
 | Réglage OBS (FR / EN) | Recommandation | Pourquoi |
 |---|---|---|
-| **Encodeur vidéo** (*Video Encoder*) | un encodeur **H.264** : x264, NVIDIA NVENC H.264, AMD H.264 ou QuickSync H.264 | Open-Delay 0.2 refuse HEVC et AV1 (voir [Dépannage](depannage.md#sortie-refusée-codec)) |
-| Encodeur audio | **AAC** (par défaut) | Seul l'AAC est accepté |
-| **Contrôle du débit** / **Contrôle du taux** (*Rate Control*) | **CBR** | Débit régulier, recommandé par les plateformes |
-| **Débit** (*Bitrate*) | selon votre plateforme et votre connexion | Open-Delay ne transcode pas : le débit envoyé est celui d'OBS |
-| **Intervalle d'images clés** (*Keyframe Interval*, en secondes, 0 = auto) | **2** | Les bascules (activation du délai, retour au direct) se font sur une image clé |
+| **Encodeur vidéo** (*Video Encoder*) | un encodeur **H.264** : x264, NVIDIA NVENC H.264, AMD H.264 ou QuickSync H.264 ; HEVC ou AV1 seulement si la plateforme l'accepte (tableau ci-dessous) | Open-Delay ne transcode pas : la plateforme reçoit le codec d'OBS |
+| Encodeur audio | **AAC** (par défaut) | Seul codec audio accepté par toutes les plateformes du tableau |
+| **Contrôle du débit** / **Contrôle du taux** (*Rate Control*) | **CBR** | Débit régulier ; un pic au-delà de 1,5 × le débit annoncé est signalé |
+| **Débit** (*Bitrate*) | sous la limite de votre plateforme (tableau ci-dessous) | Le débit envoyé est celui d'OBS |
+| **Intervalle d'images clés** (*Keyframe Interval*, en secondes, 0 = auto) | **2** | Les bascules (activation du délai, retour au direct, **Couper**, **Panique**) se font sur une image clé. Au-delà de 2 s, avertissement ; au-delà de 4 s, refus probable par la plateforme |
 | **Profil** (*Profile*) | **high** (ou **main**) | Profils H.264 standard |
-| **Images-B** / **B-frames** (*B-Frames*, NVENC ; *Max B-frames*, AMD) | valeur par défaut ; **0** si une bascule pose problème | Recommandation de l'écran **Aide** d'Open-Delay |
+| **Images-B** / **B-frames** (*B-Frames*, NVENC ; *Max B-frames*, AMD) | valeur par défaut ; **0** pour Kick | Les B-frames sont prises en charge (horodatages préservés au retour au direct). Kick demande un réglage faible latence : un avertissement **Info** s'affiche si des B-frames lui sont envoyées |
 
-Avec x264, il n'y a pas de champ B-frames dédié : pour tester sans B-frames, ajoutez `bframes=0` dans **Options x264 (séparées par un espace)** (*x264 Options*).
+Avec x264, il n'y a pas de champ B-frames dédié : pour envoyer sans B-frames, ajoutez `bframes=0` dans **Options x264 (séparées par un espace)** (*x264 Options*).
+
+En HEVC, préférez un encodeur à **GOP fermé** (images clés IDR) : avec un GOP ouvert (images clés CRA), quelques images suivant une coupe ne sont pas décodables (limite connue, voir [Dépannage](depannage.md#image-figée-ou-corrompue-après-une-coupe-hevc)).
 
 En **Mode de Sortie Simple**, choisissez un encodeur H.264 (par exemple **Logiciel (x264)**) ; l'intervalle d'images clés n'y est pas réglable directement, d'où la recommandation du mode Avancé.
+
+### Limites par plateforme
+
+Open-Delay compare en direct le flux reçu à ce tableau et affiche un badge **Réglages OBS** sur la destination en cas d'écart (voir [Dépannage](depannage.md#avertissements-des-réglages-obs)). Valeurs relevées le 26/11/2026 dans `crates/service/src/diagnostics.rs` (`PLATFORM_LIMITS`, sources citées dans le code) ; une plateforme peut les avoir changées depuis.
+
+| Plateforme | Vidéo (une seule piste) | Audio | Résolution max | i/s max | Débit vidéo max | Images clés |
+|---|---|---|---|---|---|---|
+| Twitch | H.264 | AAC | 1920×1080 | 60 | 7 500 kb/s (à confirmer) | 2 s recommandé, 4 s max |
+| YouTube | H.264, HEVC, AV1 | AAC, MP3 | 3840×2160 | 60 | 51 000 kb/s | 2 s recommandé, 4 s max |
+| Kick | H.264, sans B-frames conseillé | AAC | 1920×1080 | 60 | 8 000 kb/s | 2 s recommandé, 4 s max |
+| TikTok (liste non officielle : avertissements seulement) | H.264 | AAC | 1920×1080 | 60 | — | 2 s recommandé, 4 s max |
+| Restream | H.264 | AAC | 3840×2160 | 60 | 15 000 kb/s | 2 s recommandé, 4 s max |
+| Serveur personnalisé | aucune limite de plateforme | — | — | — | — | info au-delà de 4 s |
+
+Fréquence audio : 44,1 ou 48 kHz pour toutes. Twitch n'accepte HEVC qu'en Enhanced Broadcasting (multipiste) ; en session multipiste, Open-Delay ne vérifie pas les codecs, négociés entre OBS et la plateforme.
 
 ## 4. Démarrer et préparer le délai
 
@@ -56,7 +74,9 @@ En **Mode de Sortie Simple**, choisissez un encodeur H.264 (par exemple **Logici
 4. Choisissez un preset (**DIRECT** 0 s, **COURT**, **MOYEN**, **LONG**) ou un **Délai personnalisé en secondes**, puis **Préparer puis activer** (*Prepare & enable*) ou **Appliquer le délai** (*Apply delay*).
 5. Vérifiez le **DÉLAI EFFECTIF** (*EFFECTIVE DELAY*). La consigne seule ne garantit pas que le délai est actif.
 
-Pour revenir au direct : preset **0 s** ou **Revenir au direct** (*Go live*). Cela annule aussi une préparation en cours.
+Pour revenir au direct : preset **0 s** ou **Revenir au direct** (*Go live*). Cela annule aussi une préparation en cours. **Revenir au direct** continue le différé jusqu'à la prochaine image clé du direct ; **Panique** (*Panic*) revient au direct sans plus rien émettre du différé (la sortie est gelée jusqu'à cette image clé). **Couper** (*Cut*) retire les N prochaines secondes du différé sans revenir au direct. Ces deux boutons demandent une confirmation (second clic).
+
+Si OBS se déconnecte puis se reconnecte avec un délai actif, le délai est reconstruit : la plateforme ne reçoit rien tant que l'historique ne couvre pas le délai (voir [Dépannage](depannage.md#reconnexion-dobs-avec-un-délai-actif)).
 
 Plusieurs destinations : chaque route exige sa propre sortie OBS (par exemple avec Aitum Multistream). Open-Delay ne duplique pas une entrée.
 
@@ -98,4 +118,5 @@ Si aucune adresse n'est affichée, le PC n'a pas d'adresse IPv4 privée sur une 
 ## Sources
 
 - Traductions officielles d'OBS Studio 31.1 : `UI/data/locale/{en-US,fr-FR}.ini`, `plugins/obs-x264` et `plugins/obs-nvenc` (dépôt `obsproject/obs-studio`, tag `31.1.2`) ; `data/locale` du dépôt `obsproject/obs-browser`.
-- Interface Open-Delay : `ui/src/App.tsx`, `ui/src/components/OverlayEditor.tsx`, `ui/src/components/LanAccess.tsx`.
+- Interface Open-Delay : `ui/src/App.tsx`, `ui/src/components/OverlayEditor.tsx`, `ui/src/components/LanAccess.tsx`, `ui/src/types.ts` (serveurs préremplis), `ui/src/warnings.ts`.
+- Limites par plateforme : `crates/service/src/diagnostics.rs`.
