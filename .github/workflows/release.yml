@@ -21,6 +21,9 @@ jobs:
   release:
     runs-on: windows-latest
     timeout-minutes: 60
+    # SR4: signing secrets live in the protected `release` environment
+    # (required reviewers, `v*` tags only); see docs/RELEASING.md.
+    environment: release
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
       CARGO_TERM_COLOR: always
@@ -88,6 +91,16 @@ jobs:
       - run: npm --prefix integrations/streamdeck run pack
       - name: Install pinned Tauri CLI
         run: cargo install tauri-cli --version 2.12.3 --locked
+      # SR4: everything that runs third-party code (npm build and notices of
+      # beforeBuildCommand, Cargo build scripts and proc macros) runs here,
+      # WITHOUT any signing secret and before the certificate is imported.
+      # `cargo tauri bundle` below only packages and signs this binary.
+      - name: Build desktop binary without signing secrets
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          cargo tauri build --no-bundle -- --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Tauri build failed' }
       # C-9: Authenticode is optional. With the PFX secrets, the certificate is
       # imported into the runner's user store and Tauri's native signing
       # (bundle.windows.certificateThumbprint: signtool /fd sha256 /tr RFC 3161)
@@ -128,7 +141,9 @@ jobs:
           "AUTHENTICODE_THUMBPRINT=$($signing[0].Thumbprint)" >> $env:GITHUB_ENV
           "AUTHENTICODE_CONFIG=$overridePath" >> $env:GITHUB_ENV
           "### Authenticode: enabled`n`nSubject ``$($signing[0].Subject)``, expires $($signing[0].NotAfter.ToString('yyyy-MM-dd')), SHA-256 digest, RFC 3161 timestamp ``$timestamp``." >> $env:GITHUB_STEP_SUMMARY
-      - name: Build signed Windows installer
+      # Only bundling (Authenticode via signtool, then the minisign .sig of
+      # the signed installer) sees the updater key; nothing is compiled here.
+      - name: Bundle and sign Windows installer
         working-directory: desktop
         shell: pwsh
         env:
@@ -136,8 +151,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           $override = if ($env:AUTHENTICODE -eq 'true') { @('--config', $env:AUTHENTICODE_CONFIG) } else { @() }
-          cargo tauri build --bundles nsis @override -- --locked
-          if ($LASTEXITCODE -ne 0) { throw 'Tauri build failed' }
+          cargo tauri bundle --bundles nsis @override
+          if ($LASTEXITCODE -ne 0) { throw 'Tauri bundling failed' }
       - name: Verify Authenticode signatures and RFC 3161 timestamps
         if: env.AUTHENTICODE == 'true'
         shell: pwsh

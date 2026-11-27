@@ -9,15 +9,40 @@ The Tauri public key is committed in `desktop/tauri.conf.json`. The private key
 must remain outside Git and source archives. Keep a separate secure backup:
 losing it prevents existing installations from trusting future updates.
 
-Configure GitHub repository Actions secrets:
+Store the signing secrets in the protected **`release` environment** (SR4),
+not as repository secrets. The release job declares `environment: release`.
+
+1. **Settings → Environments → New environment** `release`.
+2. **Required reviewers**: at least one maintainer (enable *Prevent
+   self-review* when there are two or more). Every release run then waits for
+   an explicit approval before any secret reaches the runner.
+3. **Deployment branches and tags**: *Selected branches and tags*, with the
+   single tag rule `v*`. Branches, pull requests and other tags cannot use it.
+4. Add the environment secrets below, then **delete** the repository-level
+   copies (Settings → Secrets and variables → Actions) so that no other job
+   can read them.
+5. **Settings → Rules → Rulesets**: protect `v*` tags (creation, update and
+   deletion restricted to maintainers).
+
+Secrets of the `release` environment:
 
 - `TAURI_SIGNING_PRIVATE_KEY`: the private signing-key file contents.
 - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`: its password, empty when the key is unencrypted.
 
 The private key lives **only** in these GitHub secrets and in the maintainer's
 offline backup. It is never written to the repository, the runner workspace
-or a source archive, and no script reads it: `cargo tauri build` receives it
+or a source archive, and no script reads it: `cargo tauri bundle` receives it
 through the environment of that single step.
+
+**Exposure (SR4).** The workflow builds in two steps. `cargo tauri build
+--no-bundle` runs all third-party code (the UI `npm run build` and
+`scripts/notices.py` of `beforeBuildCommand`, Cargo build scripts and proc
+macros) **without** any signing secret and before the certificate is imported.
+`cargo tauri bundle --bundles nsis` then only packages that binary: Tauri
+Authenticode-signs it while bundling, then writes the minisign `.sig`. Only
+this step and the presence check at the start see the updater key. Limit: the
+bundling step itself still runs the Tauri CLI and NSIS with the key in its
+environment, since Tauri signs during bundling.
 
 Updater signatures protect the downloaded update package. They are separate from
 Windows Authenticode certificates (see below).
@@ -60,7 +85,7 @@ skips Authenticode, emits a warning and adds an "Authenticode: skipped" section
 to the job summary. `release.json` records `"authenticode_signed": false`.
 Windows SmartScreen then shows an unknown publisher on first installation.
 
-**Main path: PFX certificate.** Add these repository Actions secrets:
+**Main path: PFX certificate.** Add these secrets to the `release` environment:
 
 - `WINDOWS_CERTIFICATE`: the base64-encoded `.pfx`
   (`[Convert]::ToBase64String([IO.File]::ReadAllBytes('cert.pfx'))`).
@@ -121,9 +146,11 @@ The manual workflow entry accepts an existing matching tag for retries.
 
 The checks and release jobs pin third-party actions by verified commit. Review
 dependency and action updates before changing those references. Updater
-signing secrets are only exposed to the build step and a presence check.
-Authenticode secrets are only exposed to the certificate import step. Neither
-is ever exposed to pull-request jobs.
+signing secrets are only exposed to the bundling step and a presence check.
+Authenticode secrets are only exposed to the certificate import step, placed
+right before bundling; the imported certificate is removed by an `always()`
+step. Both live in the `release` environment: never exposed to pull-request
+jobs, and every run waits for a reviewer.
 
 ## Build locally
 

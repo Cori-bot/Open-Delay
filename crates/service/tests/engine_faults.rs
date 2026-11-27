@@ -1221,10 +1221,21 @@ async fn r4_full_history_write_queue_stops_the_route_explicitly() {
 // peer through the engine's loopback-classification seam.
 
 const LAN_PEER: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+/// SR2: a second LAN address, distinct from the attacking one.
+const OTHER_LAN_PEER: std::net::IpAddr =
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 4));
+/// SR3: stands in for a public (non-private) peer.
+const PUBLIC_PEER: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 3));
 const PUBLISH_KEY: &str = "local-test-key";
 
-fn only_localhost(ip: std::net::IpAddr) -> bool {
-    ip == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+fn test_peers(ip: std::net::IpAddr) -> engine::PeerClass {
+    if ip == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
+        engine::PeerClass::Loopback
+    } else if ip == PUBLIC_PEER {
+        engine::PeerClass::Public
+    } else {
+        engine::PeerClass::Lan
+    }
 }
 
 struct LanIngest {
@@ -1255,10 +1266,10 @@ impl LanIngest {
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ingest = listener.local_addr().unwrap();
-        let server = tokio::spawn(engine::serve_with_loopback_check(
+        let server = tokio::spawn(engine::serve_with_peer_classifier(
             listener,
             service.clone(),
-            only_localhost,
+            test_peers,
         ));
         Self {
             service,
@@ -1269,8 +1280,11 @@ impl LanIngest {
         }
     }
     async fn connect_lan(&self) -> TcpStream {
+        self.connect_from(LAN_PEER).await
+    }
+    async fn connect_from(&self, ip: std::net::IpAddr) -> TcpStream {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind(SocketAddr::new(LAN_PEER, 0)).unwrap();
+        socket.bind(SocketAddr::new(ip, 0)).unwrap();
         socket.connect(self.ingest).await.unwrap()
     }
     async fn connect_loopback(&self) -> TcpStream {
@@ -1530,8 +1544,11 @@ async fn r21_idle_lan_connections_cannot_starve_loopback() {
     const IDLE: usize = 40;
     let lan = LanIngest::new().await;
     let mut idle = Vec::new();
-    for _ in 0..IDLE {
-        idle.push(lan.connect_lan().await);
+    // SR2: one address per connection, so the pool limit (not the
+    // per-address cap) is what closes them.
+    for index in 0..IDLE {
+        let ip = std::net::Ipv4Addr::new(127, 0, 1, 10 + index as u8);
+        idle.push(lan.connect_from(ip.into()).await);
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     let _obs = timeout(
@@ -1558,6 +1575,98 @@ async fn r21_idle_lan_connections_cannot_starve_loopback() {
         closed >= IDLE - 8,
         "LAN pool is larger than 8: closed {closed}"
     );
+    lan.shutdown().await;
+}
+
+/// Whether the engine closed `socket` within `wait` (EOF or reset).
+async fn closed_within(socket: &mut TcpStream, wait: Duration) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut byte = [0u8; 1];
+    match timeout(wait, socket.read(&mut byte)).await {
+        Ok(read) => read.map_or(true, |n| n == 0),
+        Err(_) => false,
+    }
+}
+
+/// SR2: one LAN address holds at most two connections before admission; the
+/// third is closed at once and logged (grouped), while a publisher from
+/// another LAN address is still admitted during the attack.
+#[tokio::test]
+async fn sr2_lan_connections_are_capped_per_address() {
+    let lan = LanIngest::new().await;
+    let secret = lan.secret();
+    let mut first = lan.connect_lan().await;
+    let mut second = lan.connect_lan().await;
+    let mut third = lan.connect_lan().await;
+    assert!(
+        closed_within(&mut third, Duration::from_secs(1)).await,
+        "the third connection from one LAN address must be refused at once"
+    );
+    assert!(!closed_within(&mut first, Duration::from_millis(200)).await);
+    assert!(!closed_within(&mut second, Duration::from_millis(200)).await);
+    let _admitted = try_publish(
+        lan.connect_from(OTHER_LAN_PEER).await,
+        &format!("custom~{secret}"),
+    )
+    .await
+    .expect("a LAN publisher from another address is still admitted");
+    wait_connected(&lan.service, true).await;
+    for _ in 0..5 {
+        let mut extra = lan.connect_lan().await;
+        assert!(closed_within(&mut extra, Duration::from_secs(1)).await);
+    }
+    let refusals: Vec<_> = lan
+        .diagnostics()
+        .into_iter()
+        .filter(|message| message.contains("127.0.0.2") && message.contains("refused"))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(refusals[0].contains("too many"), "{refusals:?}");
+    lan.shutdown().await;
+}
+
+/// SR2: a LAN peer that completes the handshake and then stays silent is
+/// closed about 10 s after it connected (handshake included), not 40 s.
+#[tokio::test]
+async fn sr2_silent_lan_connection_is_closed_after_ten_seconds() {
+    let lan = LanIngest::new().await;
+    let started = Instant::now();
+    let mut socket = lan.connect_lan().await;
+    rtmp::client_handshake(&mut socket).await.unwrap();
+    assert!(
+        closed_within(&mut socket, Duration::from_secs(14)).await,
+        "silent LAN connection still open after 14 s"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(9) && elapsed <= Duration::from_secs(12),
+        "closed after {elapsed:?}"
+    );
+    lan.shutdown().await;
+}
+
+/// SR3: a non-private, non-loopback peer is closed before the handshake and
+/// logged; a private LAN peer with the secret is still admitted.
+#[tokio::test]
+async fn sr3_public_peer_is_refused_before_the_handshake() {
+    let lan = LanIngest::new().await;
+    let secret = lan.secret();
+    let mut public = lan.connect_from(PUBLIC_PEER).await;
+    assert!(
+        closed_within(&mut public, Duration::from_secs(1)).await,
+        "a public peer must be closed before the handshake"
+    );
+    let diagnostics = lan.diagnostics();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|message| message.contains("127.0.0.3") && message.contains("private")),
+        "{diagnostics:?}"
+    );
+    let _admitted = try_publish(lan.connect_lan().await, &format!("custom~{secret}"))
+        .await
+        .expect("a private LAN peer is still admitted");
+    wait_connected(&lan.service, true).await;
     lan.shutdown().await;
 }
 

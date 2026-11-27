@@ -290,8 +290,7 @@ struct RawDirectory {
 #[derive(Deserialize)]
 struct RawIngest {
     name: String,
-    #[serde(default)]
-    url_template: Option<String>,
+    // SR5: the plain `url_template` is ignored (unknown fields are skipped).
     #[serde(default)]
     url_template_secure: Option<String>,
     #[serde(default)]
@@ -304,7 +303,8 @@ struct RawIngest {
 
 /// Keeps the servers whose address passes the route validation (scheme,
 /// no credentials, SEC7 stream-key check) once `/{stream_key}` is removed.
-/// RTMPS is used whenever Twitch publishes it.
+/// SR5: only `rtmps://` servers (`url_template_secure`) are kept; plain
+/// `rtmp://` entries would send the stream key in clear text.
 pub fn parse_ingests(body: &[u8]) -> Result<Vec<Ingest>, IngestError> {
     let raw: RawDirectory = serde_json::from_slice(body).map_err(|_| IngestError::Invalid)?;
     let mut check = Config::initial()
@@ -318,12 +318,11 @@ pub fn parse_ingests(body: &[u8]) -> Result<Vec<Ingest>, IngestError> {
         .into_iter()
         .filter(|raw| raw.availability.is_none_or(|a| a > 0.0))
         .filter_map(|raw| {
-            let template = raw
-                .url_template_secure
-                .filter(|t| !t.trim().is_empty())
-                .or(raw.url_template)?
-                .trim()
-                .to_owned();
+            // SR5: RTMPS only; the stream key never travels in clear text.
+            let template = raw.url_template_secure?.trim().to_owned();
+            if !template.starts_with("rtmps://") {
+                return None;
+            }
             let server = template.strip_suffix("/{stream_key}")?.to_owned();
             check.upstream_url.clone_from(&server);
             Config::validate_route(&check).ok()?;
@@ -373,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_valid_rtmps_servers_in_priority_order() {
+    fn keeps_only_valid_rtmps_servers_in_priority_order() {
         let body = br#"{"ingests":[
             {"_id":2,"availability":1.0,"default":false,"name":"Europe (Paris)","url_template":"rtmp://euw30.contribute.live-video.net/app/{stream_key}","url_template_secure":"rtmps://euw30.contribute.live-video.net/app/{stream_key}","priority":1},
             {"_id":0,"availability":1.0,"default":false,"name":"Default","url_template":"rtmp://ingest.global-contribute.live-video.net/app/{stream_key}","url_template_secure":"rtmps://ingest.global-contribute.live-video.net/app/{stream_key}","priority":0},
@@ -381,11 +380,13 @@ mod tests {
             {"name":"Down","availability":0.0,"url_template_secure":"rtmps://down.example/app/{stream_key}","priority":2},
             {"name":"No key slot","url_template_secure":"rtmps://odd.example/app","priority":3},
             {"name":"Key-like","url_template_secure":"rtmps://odd.example/live_123456789_AbCdEfGhIjKlMnOpQrStUv/{stream_key}","priority":4},
-            {"name":"Credentials","url_template_secure":"rtmps://user:pass@odd.example/app/{stream_key}","priority":4}
+            {"name":"Credentials","url_template_secure":"rtmps://user:pass@odd.example/app/{stream_key}","priority":4},
+            {"name":"Plain as secure","url_template_secure":"rtmp://plain2.example/app/{stream_key}","priority":6}
         ]}"#;
         let ingests = parse_ingests(body).unwrap();
         let names: Vec<_> = ingests.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, ["Default", "Europe (Paris)", "Plain only"]);
+        // SR5: only RTMPS servers; a plain rtmp:// entry is left out.
+        assert_eq!(names, ["Default", "Europe (Paris)"]);
         assert_eq!(
             ingests[0].rtmps_url,
             "rtmps://ingest.global-contribute.live-video.net/app"
@@ -394,7 +395,7 @@ mod tests {
             ingests[0].url_template,
             "rtmps://ingest.global-contribute.live-video.net/app/{stream_key}"
         );
-        assert_eq!(ingests[2].rtmps_url, "rtmp://plain.example/app");
+        assert!(ingests.iter().all(|i| i.rtmps_url.starts_with("rtmps://")));
         assert_eq!(
             parse_ingests(br#"{"ingests":[]}"#),
             Err(IngestError::Invalid)

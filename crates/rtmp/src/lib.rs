@@ -39,6 +39,10 @@ pub const DATA_AMF0: u8 = 18;
 pub const COMMAND_AMF0: u8 = 20;
 pub const AGGREGATE: u8 = 22;
 
+/// SR5: sub-messages one Aggregate may carry (OBS sends none; FMS-era
+/// servers group a few frames).
+pub const MAX_AGGREGATE_PARTS: usize = 1024;
+
 /// Splits an Aggregate message (type 22) into its sub-messages.
 ///
 /// The payload is a sequence of FLV tags: an 11-byte header (type, UI24
@@ -47,13 +51,19 @@ pub const AGGREGATE: u8 = 22;
 /// their offset to the first tag, on the aggregate's own timestamp; they
 /// take the aggregate's chunk stream and message stream. Only audio, video
 /// and AMF data are valid sub-messages; anything else, a truncated tag, a
-/// wrong back pointer or an empty aggregate is a protocol error.
+/// wrong back pointer or an empty aggregate is a protocol error; more than
+/// [`MAX_AGGREGATE_PARTS`] sub-messages is a resource-limit error.
 pub fn split_aggregate(message: &Message) -> Result<Vec<Message>> {
     let payload = &message.payload;
     let mut parts = Vec::new();
     let mut position = 0usize;
     let mut first = None;
     while position < payload.len() {
+        if parts.len() == MAX_AGGREGATE_PARTS {
+            return Err(Error::Limit(
+                "aggregate carries more than 1024 sub-messages",
+            ));
+        }
         let header = payload
             .get(position..position + 11)
             .ok_or(Error::Protocol("truncated aggregate tag header"))?;

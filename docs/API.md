@@ -6,7 +6,14 @@ Le port est attribué par l'OS, puis mémorisé. Lire `runtime.json` ou le `serv
 
 `GET /api/v1/session` avec `Origin` égal à l'origine locale de l'API retourne `{token, instance_id}`. Un navigateur de même origine est également admis via `Sec-Fetch-Site: same-origin`. Le jeton va dans l'en-tête `X-OpenDelay-Token`, jamais une URL ou un fichier. Host est limité à `127.0.0.1:<port>` et `localhost:<port>` (port lié), sinon `403`. Origines admises : l'origine locale de l'API (`127.0.0.1` ou `localhost`), les origines Tauri (`tauri://localhost`, `http(s)://tauri.localhost`) et, en build debug uniquement, le serveur Vite `:5173`. Toute autre `Origin`, et toute requête `/api/` marquée `Sec-Fetch-Site: cross-site` sans `Origin`, reçoit `403`. Jeton absent ou faux : `401`.
 
-Seules `health`, `session` et `overlay-status` sont publiques (sans jeton). Les quotas publics et authentifiés sont séparés : 120 requêtes `/api/` par seconde et par catégorie, au-delà `429`. Corps de requête limité à 64 Kio. Toutes les réponses portent `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` et une CSP same-origin.
+Seules `health`, `session` et `overlay-status` sont publiques (sans jeton). Trois quotas séparés : authentifié, public, et `overlay-status` à part (interrogé en continu par l'overlay d'OBS, il ne peut pas épuiser `health` ni `session`) ; 120 requêtes `/api/` par seconde et par catégorie, au-delà `429`. Le jeton est comparé en temps constant (empreintes SHA-256). Corps de requête limité à 64 Kio. Toutes les réponses portent `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` et une CSP same-origin.
+
+### Modèle de menace (sécurité)
+
+- **Ce que le jeton protège** : l'API n'écoute que sur `127.0.0.1`. Le jeton, le contrôle `Host`/`Origin` et `Sec-Fetch-Site` empêchent une **page web** ouverte dans un navigateur (y compris par rebinding DNS) de lire ou de piloter le moteur : elle ne peut ni obtenir le jeton (`session` exige une `Origin` locale) ni l'envoyer.
+- **Ce qu'il ne protège pas** : un **processus local** du même utilisateur peut appeler `session` en fixant lui-même `Origin`, lire `runtime.json` ou la mémoire du processus. Il a de toute façon accès aux fichiers d'Open-Delay (`config.json`, clés de stream). S'en défendre relève du système (comptes, antivirus), pas de l'API.
+- **CSP de la fenêtre de bureau** : `connect-src` admet `http://127.0.0.1:*` car le port de l'API est attribué par l'OS au démarrage et n'est pas connu à la compilation. La portée reste la boucle locale, et chaque requête y reste soumise au jeton et aux contrôles `Host`/`Origin`. La CSP servie par l'API (dock, overlay) reste `connect-src 'self'`.
+- **Entrée RTMP LAN** : voir « Entrée réseau local » ; flux et secret en clair, réseau privé de confiance uniquement.
 
 Les erreurs produites par le moteur ont la forme `{success:false,message}` (plus `reason` quand il existe). Toujours en JSON :
 
@@ -120,6 +127,10 @@ Quand **Autoriser l'entrée RTMP depuis le réseau local** (`preferences.lan_ing
 - `routes[].urls` suit l'ordre de `addresses` ; `url` est la première (ou `null` sans adresse).
 
 `POST /api/v1/lan/regenerate` (authentifié, corps ignoré) remplace le secret, l'enregistre dans `config.json` puis renvoie la même vue. Les éditeurs LAN (non loopback) admis avec l'ancien secret sont déconnectés immédiatement, avec l'erreur de route `LAN secret regenerated; reconnect with the new URL` (l'intention de délai K1 de la route est conservée pour la reconnexion) ; OBS en loopback n'est jamais coupé. Toute nouvelle connexion LAN doit utiliser la nouvelle URL. La régénération ne change pas `preferences_revision` (le secret est exclu de la révision).
+
+**Admission LAN (SR2/SR3).** Avant tout octet lu, un pair dont l'adresse n'est ni loopback ni privée est fermé aussitôt : RFC 1918 et lien local `169.254.0.0/16` admis ; CGNAT `100.64.0.0/10` (espace partagé d'un FAI ou d'un VPN maillé comme Tailscale), adresses publiques et IPv6 refusés. Une même adresse LAN tient au plus **2** connexions en attente d'admission : la 3ᵉ est fermée aussitôt, et une connexion admise ne compte plus. Ces connexions puisent dans 8 places LAN, distinctes de celles d'OBS en loopback. Un pair LAN a **10 s** au total pour la poignée de main, `connect` et `publish`. Ces refus sont journalisés comme les refus de secret (une entrée par adresse et par minute) avec leur raison : `too many simultaneous connections from this address`, `not a private network address`.
+
+**Limite (SR1).** RTMP n'est pas chiffré : le flux LAN et le secret (dans l'application de `connect`) circulent en clair et peuvent être lus puis rejoués par une machine du même réseau. N'activez l'entrée LAN que sur un réseau privé de confiance. Il n'y a pas d'entrée RTMPS. OBS en loopback publie sans secret : un tunnel local (ngrok, cloudflared…) vers le port RTMP l'exposerait à Internet sans secret ; n'en créez pas.
 
 Le secret n'apparaît ni dans `status`, ni dans les événements SSE, ni dans les réponses de `commands`, `preferences` ou `diagnostics`, ni dans `overlay-status`, ni dans les journaux. Un refus LAN est journalisé (adresse de l'éditeur, jamais l'application demandée) au plus une fois par adresse et par minute ; l'entrée suivante indique combien de refus ont été regroupés.
 

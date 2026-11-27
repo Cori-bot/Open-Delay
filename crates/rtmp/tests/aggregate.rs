@@ -74,3 +74,21 @@ fn malformed_aggregates_are_refused() {
         );
     }
 }
+
+/// SR5: an aggregate carries at most 1024 sub-messages; one more is refused
+/// with an explicit resource-limit error instead of a huge allocation.
+#[test]
+fn aggregate_sub_messages_are_capped() {
+    let one = tag(rtmp::AUDIO, 0, &[0xaf, 1], None);
+    let at_limit: Vec<u8> = one.iter().copied().cycle().take(one.len() * 1024).collect();
+    assert_eq!(
+        rtmp::split_aggregate(&aggregate(0, at_limit))
+            .unwrap()
+            .len(),
+        1024
+    );
+    let over: Vec<u8> = one.iter().copied().cycle().take(one.len() * 1025).collect();
+    let error = rtmp::split_aggregate(&aggregate(0, over)).unwrap_err();
+    assert!(matches!(error, rtmp::Error::Limit(_)), "{error}");
+    assert!(error.to_string().contains("1024"), "{error}");
+}

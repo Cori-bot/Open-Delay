@@ -624,6 +624,8 @@ try {
         assert.equal(await lanCopy.innerText(), 'rtmp://192.168.1.20:49155/youtube~••••••••', `${label}: secret hidden again`);
         assert.match(await page.locator('.route-lan').innerText(), lang === 'fr' ? /Clé de stream inchangée/ : /Stream key unchanged/);
         assert.match(await panel.innerText(), lang === 'fr' ? /réseaux privés uniquement/ : /private networks only/);
+        // SR1: the LAN stream and its secret travel in clear text.
+        assert.match(await panel.innerText(), lang === 'fr' ? /circulent en clair : à utiliser uniquement sur un réseau privé de confiance/ : /travel unencrypted: use them only on a trusted private network/, `${label}: clear-text warning`);
         // The local address stays next to the LAN one.
         await page.locator('.copy-field code', {hasText:'rtmp://127.0.0.1:49155/youtube'}).first().waitFor();
         if (captures && (width === 1280 || width === 360)) await page.screenshot({path:`${captures}/lan-${lang}-${width}.png`, fullPage: width === 360});

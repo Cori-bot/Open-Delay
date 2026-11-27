@@ -335,9 +335,12 @@ impl Config {
         }
         // RR4: a saved route that trips SEC7 (older file) is kept but
         // disabled until it is corrected; the rest of the file is used.
+        // SR5: the key-like path segments are removed too (enabled route or
+        // not), so the key does not stay in the saved file.
         let mut disabled = Vec::new();
         for route in &mut config.routes {
-            if route.enabled && server_path_has_stream_key(route) {
+            if server_path_has_stream_key(route) {
+                route.upstream_url = without_stream_key_segments(&route.upstream_url);
                 route.enabled = false;
                 disabled.push(route.id.clone());
             }
@@ -345,7 +348,7 @@ impl Config {
         let mut warnings = Vec::new();
         if !disabled.is_empty() {
             warnings.push(format!(
-                "Route(s) {} disabled: the server URL path looks like it contains a stream key; enter only the server URL there and the stream key in its own field",
+                "Route(s) {} disabled: the server URL path looked like it contained a stream key, which was removed from the saved configuration; enter only the server URL there and the stream key in its own field",
                 disabled.join(", ")
             ));
         }
@@ -443,6 +446,22 @@ fn server_path_has_stream_key(route: &Route) -> bool {
             .flatten()
             .any(looks_like_stream_key)
     })
+}
+
+/// SR5: the server URL without its key-like path segments.
+fn without_stream_key_segments(upstream: &str) -> String {
+    let Ok(mut url) = url::Url::parse(upstream) else {
+        return String::new();
+    };
+    let kept: Vec<String> = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|segment| !segment.is_empty() && !looks_like_stream_key(segment))
+        .map(str::to_owned)
+        .collect();
+    url.set_path(&kept.join("/"));
+    url.as_str().to_owned()
 }
 
 /// Heuristic for SEC7: a path segment that is long and random-looking, or uses

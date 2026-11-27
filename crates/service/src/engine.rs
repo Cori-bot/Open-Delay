@@ -52,6 +52,13 @@ const ACK_WINDOW: u32 = 5_000_000;
 /// R21: concurrent publisher connections per peer class (handshake included).
 const LOOPBACK_PUBLISHERS: usize = 32;
 const LAN_PUBLISHERS: usize = 8;
+/// SR2: connections one LAN address may hold before admission or while
+/// publishing (OBS uses one per route).
+const LAN_CONNECTIONS_PER_ADDRESS: usize = 2;
+/// SR2: a LAN peer must finish handshake, connect and publish within this.
+const LAN_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Loopback peers keep the longer setup window after the handshake.
+const LOOPBACK_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_SECONDS: [u64; 6] = [1, 2, 4, 8, 15, 30];
 const UPSTREAM_TRANSPORT_FAILED: &str = "Upstream transport failed";
 const UPSTREAM_REJECTED: &str = "Upstream publication was rejected or stopped";
@@ -397,33 +404,97 @@ fn dispatch_actions(sessions: &Sessions, actions: Vec<TimelineAction>) -> Engine
 
 /// All connection work is owned by this server and joined during shutdown.
 pub async fn serve(listener: TcpListener, service: Service) {
-    serve_ingest(listener, service, is_loopback_peer).await
+    serve_ingest(listener, service, classify_peer).await
 }
 
-/// Test seam: `is_loopback` decides which peers may publish without the LAN
-/// secret, so LAN admission is testable on a machine without a LAN address.
+/// How the ingest treats a peer before any byte is read from it.
 #[doc(hidden)]
-pub async fn serve_with_loopback_check(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerClass {
+    /// OBS on this machine: its own pool, no LAN secret.
+    Loopback,
+    /// A private-network peer: LAN secret, per-address cap, short setup.
+    Lan,
+    /// Any other address (public interface, VPN, CGNAT): refused at once.
+    Public,
+}
+
+/// Test seam: `classify` decides how each peer is treated, so LAN admission
+/// is testable on a machine without a LAN address.
+#[doc(hidden)]
+pub async fn serve_with_peer_classifier(
     listener: TcpListener,
     service: Service,
-    is_loopback: fn(std::net::IpAddr) -> bool,
+    classify: fn(std::net::IpAddr) -> PeerClass,
 ) {
-    serve_ingest(listener, service, is_loopback).await
+    serve_ingest(listener, service, classify).await
 }
 
-fn is_loopback_peer(ip: std::net::IpAddr) -> bool {
-    ip.to_canonical().is_loopback()
+/// SR3: loopback, then private IPv4 (RFC 1918) and IPv4 link-local
+/// (169.254/16, a direct cable without DHCP). CGNAT (100.64/10) is shared
+/// address space of an ISP or of a mesh VPN (Tailscale), not a local
+/// network: refused. IPv6 is refused too: the listener binds IPv4 only.
+#[doc(hidden)]
+pub fn classify_peer(ip: std::net::IpAddr) -> PeerClass {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() {
+        return PeerClass::Loopback;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) if v4.is_private() || v4.is_link_local() => PeerClass::Lan,
+        _ => PeerClass::Public,
+    }
+}
+
+type AddressCounts = Arc<Mutex<HashMap<std::net::IpAddr, usize>>>;
+
+/// SR2: one of the `LAN_CONNECTIONS_PER_ADDRESS` places of a LAN address
+/// before admission, released once the peer publishes or the task ends.
+struct AddressSlot {
+    counts: AddressCounts,
+    ip: std::net::IpAddr,
+}
+impl AddressSlot {
+    fn take(counts: &AddressCounts, ip: std::net::IpAddr) -> Option<Self> {
+        let mut map = counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = map.entry(ip).or_insert(0);
+        if *count >= LAN_CONNECTIONS_PER_ADDRESS {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            counts: counts.clone(),
+            ip,
+        })
+    }
+}
+impl Drop for AddressSlot {
+    fn drop(&mut self) {
+        let mut map = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = map.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
 }
 
 pub(crate) async fn serve_ingest<L: Ingest>(
     listener: L,
     service: Service,
-    is_loopback: fn(std::net::IpAddr) -> bool,
+    classify: fn(std::net::IpAddr) -> PeerClass,
 ) {
     let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
     // R21: separate pools, so idle LAN sockets never take a place of local OBS.
     let loopback_permits = Arc::new(Semaphore::new(LOOPBACK_PUBLISHERS));
     let lan_permits = Arc::new(Semaphore::new(LAN_PUBLISHERS));
+    let per_address = Arc::new(Mutex::new(HashMap::new()));
     let mut tasks = JoinSet::new();
     let mut dispatcher = tokio::time::interval(Duration::from_millis(20));
     dispatcher.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -450,11 +521,30 @@ pub(crate) async fn serve_ingest<L: Ingest>(
                     }
                 };
                 let Ok(peer)=socket.peer_addr() else {drop(socket);continue;};
-                let lan_peer=(!is_loopback(peer.ip())).then_some(peer.ip());
+                let ip=peer.ip();
+                let class=classify(ip);
+                if class==PeerClass::Public {
+                    // SR3: closed before any byte is read.
+                    drop(socket);
+                    service.record_lan_refusal(ip,crate::LanRefusal::NotPrivate);
+                    continue;
+                }
+                let lan_peer=(class==PeerClass::Lan).then_some(ip);
+                let address_slot=match lan_peer {
+                    Some(ip)=>match AddressSlot::take(&per_address,ip) {
+                        Some(slot)=>Some(slot),
+                        None=>{
+                            drop(socket);
+                            service.record_lan_refusal(ip,crate::LanRefusal::TooManyConnections);
+                            continue;
+                        }
+                    },
+                    None=>None,
+                };
                 let pool=if lan_peer.is_some() {&lan_permits} else {&loopback_permits};
                 let Ok(permit)=pool.clone().try_acquire_owned() else {drop(socket);continue;};
                 let child=service.clone();let registry=sessions.clone();
-                tasks.spawn(async move {let _permit=permit;let _=publisher(socket,child,registry,lan_peer).await;});
+                tasks.spawn(async move {let _permit=permit;let _=publisher(socket,child,registry,lan_peer,address_slot).await;});
             }
             _=dispatcher.tick()=>{
                 // S4: a poisoned controller is recovered (and reported as degraded)
@@ -674,11 +764,15 @@ async fn publisher(
     service: Service,
     sessions: Sessions,
     lan_peer: Option<std::net::IpAddr>,
+    address_slot: Option<AddressSlot>,
 ) -> EngineResult<()> {
     let _ = socket.set_nodelay(true);
+    // SR2: a LAN peer gets one short window for handshake, connect and publish.
+    let lan_deadline = lan_peer.map(|_| Instant::now() + LAN_SETUP_TIMEOUT);
+    let handshake_deadline = lan_deadline.unwrap_or_else(|| Instant::now() + HANDSHAKE_TIMEOUT);
     tokio::select! {
         _=service.shutdown.cancelled()=>return Ok(()),
-        result=timeout(HANDSHAKE_TIMEOUT,rtmp::server_handshake(&mut socket))=>{
+        result=timeout_at(handshake_deadline,rtmp::server_handshake(&mut socket))=>{
             result.map_err(|_|Fault("Publisher handshake timed out"))?.map_err(|_|Fault("Invalid publisher handshake"))?;
         }
     }
@@ -695,7 +789,7 @@ async fn publisher(
     // SEC11: set once a LAN peer is admitted; cancelled when its secret is regenerated.
     let mut revoked: Option<CancellationToken> = None;
     // A client must connect and publish within a bounded setup window.
-    let setup_deadline = Instant::now() + Duration::from_secs(30);
+    let setup_deadline = lan_deadline.unwrap_or_else(|| Instant::now() + LOOPBACK_SETUP_TIMEOUT);
     while published.is_none() {
         let message = tokio::select! {
             _=service.shutdown.cancelled()=>return Ok(()),
@@ -748,7 +842,7 @@ async fn publisher(
                 let Some(chosen) = authorized else {
                     // Rate-limited per address; never logs the requested application.
                     if let Some(ip) = lan_peer {
-                        service.record_lan_refusal(ip);
+                        service.record_lan_refusal(ip, crate::LanRefusal::Secret);
                     }
                     write(
                         &mut writer,
@@ -853,6 +947,8 @@ async fn publisher(
             _ => {}
         }
     }
+    // SR2: an admitted LAN publisher no longer counts against its address.
+    drop(address_slot);
     let route = route.ok_or(Fault("Publisher route missing"))?;
     let (key, stream_id) = published.ok_or(Fault("Publisher name missing"))?;
     let cancel = service.shutdown.child_token();
@@ -1135,7 +1231,9 @@ fn same_lan_secret(proof: &str, secret: &str) -> bool {
         )
 }
 
-fn same_publish_name(left: &[u8; 32], right: &[u8; 32]) -> bool {
+/// Constant-time equality of two SHA-256 digests (publish names, LAN
+/// secret, API token).
+pub(crate) fn same_publish_name(left: &[u8; 32], right: &[u8; 32]) -> bool {
     left.iter()
         .zip(right)
         .fold(0u8, |difference, (a, b)| difference | (a ^ b))
@@ -1334,7 +1432,13 @@ fn media_messages(message: Message) -> EngineResult<Vec<Message>> {
         if message.payload.len() > MAX_PACKET_BYTES {
             return Err(Fault(PACKET_BUDGET_EXCEEDED));
         }
-        rtmp::split_aggregate(&message).map_err(|_| Fault("Malformed RTMP aggregate message"))
+        rtmp::split_aggregate(&message).map_err(|error| match error {
+            // SR5: the sub-message cap is named, not reported as malformed.
+            rtmp::Error::Limit(_) => {
+                Fault("RTMP aggregate message carries more than 1024 sub-messages")
+            }
+            _ => Fault("Malformed RTMP aggregate message"),
+        })
     } else {
         Ok(vec![message])
     }
@@ -3209,7 +3313,7 @@ mod tests {
         let sessions = registry.clone();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            publisher(socket, server_service, sessions, None).await
+            publisher(socket, server_service, sessions, None, None).await
         });
         let mut socket = TcpStream::connect(address).await.unwrap();
         rtmp::client_handshake(&mut socket).await.unwrap();
@@ -3925,6 +4029,23 @@ mod tests {
         let error = media_messages(aggregate).unwrap_err();
         assert!(error.message.contains("packet budget"), "{error}");
     }
+    /// SR5: an aggregate over the sub-message cap is an explicit fault.
+    #[test]
+    fn aggregate_over_the_sub_message_cap_is_an_explicit_fault() {
+        let tag = flv_tag(rtmp::AUDIO, 0, &[0xaf, 1]);
+        let payload: Vec<u8> = tag
+            .iter()
+            .copied()
+            .cycle()
+            .take(tag.len() * (rtmp::MAX_AGGREGATE_PARTS + 1))
+            .collect();
+        let aggregate = Message {
+            type_id: rtmp::AGGREGATE,
+            ..media_message(rtmp::AUDIO, &payload)
+        };
+        let error = media_messages(aggregate).unwrap_err();
+        assert!(error.message.contains("1024 sub-messages"), "{error}");
+    }
     /// SEC9: a publisher cannot open an unbounded number of tracks.
     #[test]
     fn too_many_tracks_of_one_type_is_a_fault() {
@@ -4269,6 +4390,40 @@ mod tests {
         }
     }
 
+    /// SR3: only loopback and private IPv4 (RFC 1918, link-local) peers
+    /// reach the LAN admission; CGNAT, public and IPv6 peers are refused.
+    #[test]
+    fn peers_are_classified_loopback_private_or_public() {
+        let class = |text: &str| classify_peer(text.parse().unwrap());
+        for loopback in ["127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1"] {
+            assert_eq!(class(loopback), PeerClass::Loopback, "{loopback}");
+        }
+        for lan in [
+            "10.0.0.5",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.20",
+            "169.254.10.1",
+            "::ffff:192.168.1.20",
+        ] {
+            assert_eq!(class(lan), PeerClass::Lan, "{lan}");
+        }
+        for public in [
+            "8.8.8.8",
+            "172.32.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "192.0.2.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "2001:db8::1",
+            "fe80::1",
+            "fd00::1",
+        ] {
+            assert_eq!(class(public), PeerClass::Public, "{public}");
+        }
+    }
+
     #[tokio::test]
     async fn transient_accept_errors_do_not_stop_the_ingest() {
         let directory = tempfile::tempdir().unwrap();
@@ -4281,7 +4436,7 @@ mod tests {
                 failures: 3.into(),
             },
             service.clone(),
-            is_loopback_peer,
+            classify_peer,
         ));
         let mut socket = TcpStream::connect(address).await.unwrap();
         timeout(Duration::from_secs(3), rtmp::client_handshake(&mut socket))

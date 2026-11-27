@@ -131,6 +131,21 @@ struct Guard {
     service: Service,
     rate: Arc<Mutex<(Instant, u32)>>,
     public_rate: Arc<Mutex<(Instant, u32)>>,
+    /// SR5: the OBS overlay polls overlay-status; its own quota keeps a
+    /// burst on it from refusing health and session.
+    overlay_rate: Arc<Mutex<(Instant, u32)>>,
+}
+
+/// SR5: the session token compared in constant time (SHA-256 digests, so
+/// the length of the token is not revealed either).
+fn token_matches(given: Option<&str>, token: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    given.is_some_and(|given| {
+        crate::engine::same_publish_name(
+            &Sha256::digest(given.as_bytes()).into(),
+            &Sha256::digest(token.as_bytes()).into(),
+        )
+    })
 }
 
 async fn guard(
@@ -169,12 +184,16 @@ async fn guard(
         );
     }
     if request.uri().path().starts_with("/api/") {
-        let authenticated = request
-            .headers()
-            .get("X-OpenDelay-Token")
-            .and_then(|h| h.to_str().ok())
-            == Some(state.service.token.as_str());
-        let bucket = if authenticated {
+        let authenticated = token_matches(
+            request
+                .headers()
+                .get("X-OpenDelay-Token")
+                .and_then(|h| h.to_str().ok()),
+            &state.service.token,
+        );
+        let bucket = if request.uri().path() == "/api/v1/overlay-status" {
+            &state.overlay_rate
+        } else if authenticated {
             &state.rate
         } else {
             &state.public_rate
@@ -212,7 +231,7 @@ async fn guard(
             .headers()
             .get("X-OpenDelay-Token")
             .and_then(|h| h.to_str().ok());
-        if token != Some(state.service.token.as_str()) {
+        if !token_matches(token, &state.service.token) {
             return failure(StatusCode::UNAUTHORIZED, "Invalid session token");
         }
     }
@@ -274,6 +293,7 @@ pub fn router(service: Service) -> Router {
         service: service.clone(),
         rate: Arc::new(Mutex::new((Instant::now(), 0))),
         public_rate: Arc::new(Mutex::new((Instant::now(), 0))),
+        overlay_rate: Arc::new(Mutex::new((Instant::now(), 0))),
     };
     Router::new()
         .route(
@@ -808,4 +828,19 @@ async fn events(State(service): State<Service>) -> Response {
     )
     .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::token_matches;
+
+    /// SR5: the constant-time comparison keeps the exact-match semantics.
+    #[test]
+    fn token_comparison_is_exact() {
+        assert!(token_matches(Some("abc123"), "abc123"));
+        for wrong in ["", "abc12", "abc1234", "ABC123", "abc124"] {
+            assert!(!token_matches(Some(wrong), "abc123"), "{wrong}");
+        }
+        assert!(!token_matches(None, "abc123"));
+    }
 }

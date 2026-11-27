@@ -53,6 +53,26 @@ pub struct Service {
 pub const LAN_REFUSAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 const LAN_REFUSAL_ADDRESSES: usize = 1024;
 
+/// Why a LAN peer was refused; logged with the T11 grouping per address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanRefusal {
+    /// Missing or wrong LAN secret in the application path.
+    Secret,
+    /// SR2: too many simultaneous connections from this address.
+    TooManyConnections,
+    /// SR3: the address is not on a private network.
+    NotPrivate,
+}
+impl LanRefusal {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Secret => "missing or invalid LAN secret",
+            Self::TooManyConnections => "too many simultaneous connections from this address",
+            Self::NotPrivate => "not a private network address",
+        }
+    }
+}
+
 /// LAN ingest state that lives as long as one running engine.
 #[derive(Default)]
 pub struct LanState {
@@ -510,12 +530,20 @@ impl Service {
     }
     /// Logs a refused LAN publisher at most once per address and
     /// `LAN_REFUSAL_WINDOW`; the next entry counts the refusals left out.
-    pub fn record_lan_refusal(&self, ip: std::net::IpAddr) {
-        self.note_lan_refusal(ip, std::time::Instant::now());
+    pub fn record_lan_refusal(&self, ip: std::net::IpAddr, reason: LanRefusal) {
+        self.note_lan_refusal_because(ip, reason, std::time::Instant::now());
     }
     /// Test seam of `record_lan_refusal` with an explicit clock.
     #[doc(hidden)]
     pub fn note_lan_refusal(&self, ip: std::net::IpAddr, now: std::time::Instant) {
+        self.note_lan_refusal_because(ip, LanRefusal::Secret, now);
+    }
+    fn note_lan_refusal_because(
+        &self,
+        ip: std::net::IpAddr,
+        reason: LanRefusal,
+        now: std::time::Instant,
+    ) {
         let left_out = {
             let mut refusals = self
                 .lan
@@ -542,7 +570,7 @@ impl Service {
                 .unwrap_or(0)
         };
         // Never log the requested application: it carries the proof.
-        let mut message = format!("LAN publisher {ip} refused: missing or invalid LAN secret");
+        let mut message = format!("LAN publisher {ip} refused: {}", reason.text());
         if left_out > 0 {
             message.push_str(&format!(
                 " ({left_out} more refusals from this address were not logged)"

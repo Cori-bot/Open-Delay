@@ -1348,6 +1348,37 @@ fn rr4_saved_route_with_a_key_like_path_is_disabled_not_quarantined() {
     // Writing the route keeps refusing the key-like path (SEC7 at write).
     let mut rewrite = route.clone();
     rewrite.enabled = true;
+    // SR5: the key was removed at load; writing it back is still refused.
+    rewrite.upstream_url = "rtmp://example.com/app/live_123456789_AbCdEfGhIjKlMnOpQrStUv".into();
     let error = controller.save_route(rewrite).unwrap_err().to_string();
     assert!(error.contains("stream key"), "{error}");
+}
+
+/// SR5/SEC7 at load: a key-like server path is not only disabled, it is
+/// removed from the saved file (enabled or not), with a warning that never
+/// echoes it; the server part of the URL is kept.
+#[test]
+fn sr5_saved_key_like_path_is_removed_from_disk_at_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut config = Config::initial();
+    let key = "live_123456789_AbCdEfGhIjKlMnOpQrStUv";
+    for (index, route) in config.routes.iter_mut().take(2).enumerate() {
+        route.enabled = index == 0;
+        route.upstream_url = format!("rtmp://example.com/app/{key}");
+    }
+    let ids: Vec<String> = config.routes.iter().take(2).map(|r| r.id.clone()).collect();
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let outcome = Config::load_recovering(&path);
+    let warning = outcome.warning.expect("the removed key is reported");
+    assert!(!warning.contains(key), "never echo the key: {warning}");
+    for id in &ids {
+        assert!(warning.contains(id.as_str()), "{warning}");
+        let route = outcome.config.routes.iter().find(|r| &r.id == id).unwrap();
+        assert!(!route.enabled);
+        assert_eq!(route.upstream_url, "rtmp://example.com/app", "{id}");
+        assert!(Config::validate_route(route).is_ok());
+    }
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains(key), "the key stayed on disk");
 }

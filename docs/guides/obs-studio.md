@@ -113,6 +113,10 @@ Pour un PC de stream séparé (OBS sur le PC A, Open-Delay sur le PC B, même r�
 
 La partie après `~` est un secret propre à ce PC : sans lui, une connexion venue du réseau est refusée. **Régénérer le secret LAN** (*Regenerate the LAN secret*) en crée un nouveau après confirmation : les OBS connectés depuis un autre PC sont déconnectés immédiatement et devront utiliser la nouvelle adresse. OBS sur le même PC qu'Open-Delay garde l'adresse `rtmp://127.0.0.1:...` sans secret.
 
+> **Réseau de confiance uniquement.** Le flux LAN et son secret circulent **en clair** (RTMP n'est pas chiffré) : une machine du même réseau peut les lire et réutiliser le secret. Utilisez l'entrée LAN uniquement sur un réseau privé de confiance (pas un Wi-Fi public, d'hôtel ou d'événement). Open-Delay refuse d'office les connexions venues d'une adresse non privée (Internet, VPN de type CGNAT `100.64.x.x`).
+>
+> **Pas de tunnel.** OBS sur le même PC publie sans secret. Ne redirigez jamais le port RTMP par un tunnel local (ngrok, cloudflared) ni par une redirection de port de la box : la connexion du tunnel arrive en local et serait admise **sans secret**, ce qui ouvre votre entrée à Internet.
+
 Si aucune adresse n'est affichée, le PC n'a pas d'adresse IPv4 privée sur une carte Ethernet ou Wi-Fi active (les adaptateurs virtuels WSL/Hyper-V, VirtualBox, VMware ou Docker sont ignorés) : voir [Dépannage → Pare-feu](depannage.md#pare-feu).
 
 ## Sources

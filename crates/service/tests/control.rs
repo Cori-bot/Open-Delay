@@ -190,6 +190,33 @@ async fn unauthenticated_rate_limit_cannot_exhaust_control_commands() {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
+/// SR5: overlay-status (polled by the OBS overlay) has its own quota: a burst
+/// on it never takes the public quota of health/session, and it stays capped.
+#[tokio::test]
+async fn overlay_status_has_its_own_rate_bucket() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = api::router(local_service(dir.path()));
+    let mut limited = false;
+    for _ in 0..150 {
+        let response = router
+            .clone()
+            .oneshot(
+                request("/api/v1/overlay-status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        limited |= response.status() == StatusCode::TOO_MANY_REQUESTS;
+    }
+    assert!(limited, "overlay-status must stay rate limited");
+    let health = router
+        .oneshot(request("/api/v1/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn failed_persistence_does_not_change_runtime() {
     let dir = tempfile::tempdir().unwrap();
