@@ -1,5 +1,53 @@
-export const colors = { red: '#ef6671', orange: '#f6a15a', yellow: '#f0cf65', lime: '#c4e877', green: '#75d9a0', teal: '#69d3c5', cyan: '#73d7ed', blue: '#80a9f8', indigo: '#a4a0ff', purple: '#b29aff', pink: '#f29acb', white: '#f1efff' };
+import { accentInk, hexToRgb, oklch, rgbToHex, rgbToOklch, rgba } from './overlayColor';
+import type { Surface } from './overlayColor';
+
+// Twelve accents on one OKLCH ring: lightness 0.76 and chroma 0.12 for every hue (white: 0.96 / 0.012).
+// Keys are stored in overlay.json and overlay URLs, so they never change; only the values are tuned.
+export const colors = { red: '#f4928c', orange: '#ec9c63', yellow: '#ccae4e', lime: '#9bc06a', green: '#68c894', teal: '#3bcabb', cyan: '#3bc4e0', blue: '#7cb4fc', indigo: '#9fa9fc', purple: '#baa0f3', pink: '#ea91bc', white: '#f2f0f9' };
 export const themes = ['minimal', 'studio', 'saas', 'signal', 'glass', 'light'] as const;
+export type OverlayTheme = typeof themes[number];
+
+/** The card each theme paints, as it is composited over the stream (alpha < 1 lets the game show through). */
+export function themeSurface(theme: OverlayTheme, accent: string): Surface {
+  switch (theme) {
+    case 'studio': {
+      // A deep, accent-tinted card: the hue reads as the theme, the lightness stays low for white text.
+      const { c, h } = rgbToOklch(hexToRgb(accent));
+      return { color: rgbToHex(oklch(0.3, Math.min(0.06, c * 0.5), h)), alpha: 0.97, tone: 'dark' };
+    }
+    case 'saas': return { color: '#fafafa', alpha: 1, tone: 'light' };
+    case 'signal': return { color: '#0b0b0e', alpha: 0.94, tone: 'dark' };
+    case 'glass': return { color: '#141418', alpha: 0.92, tone: 'dark' };
+    case 'light': return { color: '#f5f5f7', alpha: 0.92, tone: 'light' };
+    default: return { color: '#121215', alpha: 0.96, tone: 'dark' };
+  }
+}
+const palettes = new Map<string, { surface: Surface; ink: string; inkLarge: string }>();
+/**
+ * Accent text colours for a theme: the accent's hue, its lightness moved until it reads on the card.
+ * `ink` (small text) targets 5:1, a margin over WCAG's 4.5:1 for compressed video; `inkLarge` (the big
+ * number and the icon) targets 4.5:1, above WCAG's 3:1 for large text, so warm hues on light cards stay
+ * vivid instead of sinking to brown. A near-neutral accent (white) aims for 10:1 so it never turns grey.
+ */
+export function overlayPalette(theme: OverlayTheme, accent: string) {
+  const key = `${theme}${accent}`;
+  let palette = palettes.get(key);
+  if (!palette) {
+    const surface = themeSurface(theme, accent);
+    const neutral = rgbToOklch(hexToRgb(accent)).c < 0.03;
+    palette = { surface, ink: accentInk(accent, surface, neutral ? 10 : 5), inkLarge: accentInk(accent, surface, neutral ? 10 : 4.5) };
+    palettes.set(key, palette);
+  }
+  return palette;
+}
+export function overlayAccent(config: Pick<OverlayConfig, 'color' | 'liveGreen'>, state: 'live' | 'building' | 'delayed') {
+  return state === 'live' && config.liveGreen ? colors.green : colors[config.color];
+}
+/** CSS variables shared by the overlay and the editor's theme thumbnails. */
+export function overlayColorVars(theme: OverlayTheme, accent: string): Record<string, string> {
+  const { surface, ink, inkLarge } = overlayPalette(theme, accent);
+  return { '--overlay-accent': accent, '--overlay-ink': ink, '--overlay-ink-large': inkLarge, '--overlay-surface': rgba(surface.color, surface.alpha) };
+}
 export const positions = ['top-left', 'top-center', 'top-right', 'bottom-left', 'bottom-center', 'bottom-right'] as const;
 export type OverlayConfig = { theme: typeof themes[number]; color: keyof typeof colors; position: typeof positions[number]; badgeSize: 'xs' | 's' | 'm' | 'l'; popupSize: 's' | 'm' | 'l' | 'xl'; radius: number; text: string; badge: boolean; popup: boolean; icon: boolean; circleIcon: boolean; iconMatchText: boolean; hideLive: boolean; instantLive: boolean; liveGreen: boolean; motion: boolean; overrideBadgeText: boolean; lang: 'fr' | 'en' };
 export const defaultOverlay: OverlayConfig = { theme: 'minimal', color: 'purple', position: 'top-right', badgeSize: 's', popupSize: 'm', radius: 64, text: '', badge: true, popup: true, icon: true, circleIcon: false, iconMatchText: false, hideLive: false, instantLive: false, liveGreen: false, motion: true, overrideBadgeText: false, lang: 'fr' };

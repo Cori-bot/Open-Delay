@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
-import { colors, parseOverlay, overlayPresentation } from './overlay';
+import { overlayAccent, overlayColorVars, parseOverlay, overlayPresentation } from './overlay';
 import type { OverlayConfig } from './overlay';
 import { parseOverlayStatus } from './validation';
 import type { OverlayStatus } from './validation';
@@ -11,7 +11,7 @@ export function OverlayVisual({ config, state, delay = 15000, popup = false }: {
   const t = (fr: string, en: string) => config.lang === 'fr' ? fr : en;
   const label = state === 'live' ? 'LIVE' : state === 'building' ? t('PRÉPARATION', 'PREPARING') : t('DÉLAI ACTIF', 'DELAY ACTIVE');
   const title = state === 'live' ? t('De retour en direct', 'Back to live') : state === 'building' ? t('Un instant de recul', 'A moment to rewind') : t('Le temps est de votre côté', 'Time is on your side');
-  const style = { '--overlay-accent': state === 'live' && config.liveGreen ? colors.green : colors[config.color], '--badge-radius': config.radius >= 94 ? '999px' : `${config.radius * .19}px`, '--popup-radius': `${config.radius * .34}px` } as CSSProperties;
+  const style = { ...overlayColorVars(config.theme, overlayAccent(config, state)), '--badge-radius': config.radius >= 94 ? '999px' : `${config.radius * .19}px`, '--popup-radius': `${config.radius * .34}px` } as CSSProperties;
   return <div style={style} className={`overlay-canvas theme-${config.theme} position-${config.position} badge-${config.badgeSize} popup-${config.popupSize} ${config.motion ? '' : 'no-motion'}`}>
     {config.badge && !(state === 'live' && config.hideLive) && <div className="overlay-badge">{config.icon && <span aria-hidden="true" className={`overlay-symbol ${config.circleIcon ? 'circle' : ''} ${config.iconMatchText ? 'match' : ''}`}><BrandMark size={22}/></span>}<span>{config.overrideBadgeText && config.text ? config.text : label}</span>{state !== 'live' && <strong>{Math.round(delay / 1000)}<small>s</small></strong>}</div>}
     {popup && config.popup && <div className="overlay-popup"><div className="overlay-popup-mark" aria-hidden="true"><BrandMark size={48}/></div><p>{label}</p><h2>{title}</h2><div>{config.text || (state === 'building' ? t('Le direct continue pendant la préparation.', 'The stream stays live while preparing.') : state === 'delayed' ? t('Le stream est maintenant retardé.', 'The stream is now delayed.') : t('Vous voyez à nouveau le direct.', 'You are watching live again.'))}</div>{state !== 'live' && <strong>{Math.round(delay / 1000)}<small> s</small></strong>}</div>}

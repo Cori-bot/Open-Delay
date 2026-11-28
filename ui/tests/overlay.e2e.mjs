@@ -59,6 +59,15 @@ try {
   await page.getByRole('button',{name:'Content & behavior'}).click();
   await page.getByRole('textbox',{name:'Custom text'}).fill('SOURCE TEST');
   await page.getByRole('checkbox',{name:'Use my text in the badge'}).check();
+  // "Match icon to text" must visibly change the icon: accent by default, the badge label colour when on.
+  const iconColors=()=>page.locator('.scaled-overlay .overlay-badge').evaluate(badge=>({icon:getComputedStyle(badge.querySelector('.overlay-symbol')).color,label:getComputedStyle(badge.querySelector(':scope > span:not(.overlay-symbol)')).color}));
+  const accentIcon=await iconColors();
+  assert.notEqual(accentIcon.icon,accentIcon.label,'The icon is accent-coloured by default');
+  await page.getByRole('checkbox',{name:'Match icon to text'}).check();
+  await page.locator('.scaled-overlay .overlay-symbol.match').waitFor();
+  const matchedIcon=await iconColors();
+  assert.equal(matchedIcon.icon,matchedIcon.label,'Match icon to text gives the icon the label colour');
+  await page.getByRole('checkbox',{name:'Match icon to text'}).uncheck();
   await page.getByRole('button',{name:'Apply to source',exact:true}).click();
   await page.getByRole('button',{name:'Test delay',exact:true}).waitFor({state:'visible'});
   assert.equal(control.config.text,'SOURCE TEST');
