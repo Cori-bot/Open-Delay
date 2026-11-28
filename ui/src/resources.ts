@@ -21,10 +21,11 @@ export function isServerUrl(value: string) {
   } catch { return false; }
 }
 
+/** SR5 (AGY-m10): only RTMPS servers are offered; a clear-text `rtmp://` entry is dropped. */
 export function parseTwitchIngests(value: unknown): TwitchIngests {
   if (!object(value) || typeof value.source !== 'string' || typeof value.cached !== 'boolean' || !Array.isArray(value.ingests) || value.ingests.length > 200) return invalid('Twitch');
   const ingests = value.ingests.filter((item): item is TwitchIngest => object(item) && typeof item.name === 'string' && item.name.length > 0 && item.name.length <= 80
-    && typeof item.url_template === 'string' && typeof item.rtmps_url === 'string' && item.rtmps_url.length <= 512 && isServerUrl(item.rtmps_url)
+    && typeof item.url_template === 'string' && typeof item.rtmps_url === 'string' && item.rtmps_url.length <= 512 && item.rtmps_url.startsWith('rtmps://') && isServerUrl(item.rtmps_url)
     && typeof item.priority === 'number' && Number.isFinite(item.priority) && typeof item.default === 'boolean');
   if (!ingests.length) return invalid('Twitch');
   return { source: value.source, cached: value.cached, ingests };

@@ -38,6 +38,26 @@ describe('engine API', () => {
     expect(String(fetcher.mock.calls[2][0])).toMatch(/\/api\/v1\/session$/);
     expect(fetcher.mock.calls[3][1].headers['X-OpenDelay-Token']).toBe('fresh');
   });
+  it('AGY-I19: a failed engine restart forgets the cached address and session before the next call', async () => {
+    let base = 'http://127.0.0.1:49871';
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'service_info') return { api_base: base };
+      if (command === 'retry_service') { base = 'http://127.0.0.1:50001'; throw new Error('port in use'); }
+      throw new Error(command);
+    });
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke }));
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+    const fetcher = vi.fn(async (input: string, _init?: RequestInit) => response(String(input).endsWith('/session') ? { token: String(input).includes('50001') ? 'fresh' : 'old' } : { routes: [] }));
+    vi.stubGlobal('fetch', fetcher);
+    const { api, retryService } = await import('./api');
+    await api.routes();
+    await expect(retryService(0, 0)).rejects.toThrow('port in use');
+    await api.routes();
+    const after = fetcher.mock.calls.slice(2);
+    expect(after.map(call => String(call[0]))).toEqual(['http://127.0.0.1:50001/api/v1/session', 'http://127.0.0.1:50001/api/v1/routes']);
+    expect((after[1][1] as { headers: Record<string, string> }).headers['X-OpenDelay-Token']).toBe('fresh');
+    vi.doUnmock('@tauri-apps/api/core');
+  });
   it('parses status events split across chunks and CRLF boundaries', async () => {
     const encoder = new TextEncoder();
     const encoded = JSON.stringify(status(7));

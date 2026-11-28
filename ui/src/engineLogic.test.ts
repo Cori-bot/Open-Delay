@@ -163,6 +163,14 @@ describe('U-I1 / U-I4 localized errors', () => {
   });
 });
 
+describe('AGY-m10 engine refusal reasons', () => {
+  const base = { success: false, status: status([]) };
+  it('names entry_budget and activation_failed instead of a generic refusal', () => {
+    const problem = commandProblem({ ...base, reason: 'partial_failure', message: 'x', results: [{ route_id: 'a', success: false, reason: 'entry_budget' }, { route_id: 'b', success: false, reason: 'activation_failed' }] });
+    expect(problem?.fr).toBe('Certaines sorties ont refusé la commande · a : capacité d’historique insuffisante (nombre de paquets) · b : activation du délai impossible');
+    expect(problem?.en).toBe('Some outputs refused the command · a: history capacity too small (packet count) · b: the delay could not be activated');
+  });
+});
 describe('U-I3 settings draft', () => {
   it('sends only edited fields on top of the current engine preferences', () => {
     const base = { ...defaultPreferences, hotkeys: { ...defaultPreferences.hotkeys } };

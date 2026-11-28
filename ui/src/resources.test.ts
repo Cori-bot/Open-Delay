@@ -37,6 +37,10 @@ describe('Twitch servers (C-7)', () => {
     expect(() => parseTwitchIngests({ source: 'x', cached: false, ingests: [] })).toThrow();
     expect(() => parseTwitchIngests({ entries: [] })).toThrow();
   });
+  it('AGY-m10: never offers a clear-text rtmp:// Twitch server (SR5)', () => {
+    const parsed = parseTwitchIngests({ source: 'https://ingest.twitch.tv/ingests', cached: false, ingests: [ingest, { ...ingest, name: 'Clear', rtmps_url: 'rtmp://live.twitch.tv/app' }] });
+    expect(parsed.ingests).toEqual([ingest]);
+  });
   it('explains network errors in both languages', () => {
     expect(twitchErrorText('twitch_unreachable', 502).fr).toMatch(/injoignable/);
     expect(twitchErrorText('twitch_timeout', 504).en).toMatch(/did not answer in time/);

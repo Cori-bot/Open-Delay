@@ -27,8 +27,13 @@ export function useEngine() {
   const offline = useRef(false);
   const batchProblem = useRef<Problem | null>(null);
   const scheduler = useRef(createCommandScheduler(command => api.command(command)));
+  // Status (`instance:sequence`) the route list was last reloaded for (F3); null asks again.
+  const lastRouteCheck = useRef<string | null>(null);
+  // AGY-I18: bumped after a failed route read so the check runs again without a new status.
+  const [routeRetry, setRouteRetry] = useState(0);
   const reloadRoutes = useCallback(async () => {
-    if (routeController.current) return;
+    // AGY-I18: a newer reload supersedes the one in flight instead of being dropped.
+    routeController.current?.abort();
     const controller = new AbortController();
     routeController.current = controller;
     const request = ++routesRequest.current;
@@ -37,7 +42,11 @@ export function useEngine() {
       const next = await api.routeList(controller.signal);
       if (mounted.current && lifecycle.current === epoch && request === routesRequest.current) { setRoutes(next.routes); setRoutesRevision(next.revision); }
     } catch (cause) {
-      if (!controller.signal.aborted) console.warn('Open-Delay: route list refresh failed', cause);
+      if (!controller.signal.aborted) {
+        console.warn('Open-Delay: route list refresh failed', cause);
+        lastRouteCheck.current = null;
+        setTimeout(() => { if (mounted.current && lifecycle.current === epoch) setRouteRetry(value => value + 1); }, 2000);
+      }
     } finally {
       if (routeController.current === controller) routeController.current = null;
     }
@@ -71,6 +80,7 @@ export function useEngine() {
   const reconnect = useCallback(async () => {
     lifecycle.current += 1;
     acceptedStatus.current = null;
+    lastRouteCheck.current = null;
     setStatus(null);
     await refresh();
   }, [refresh]);
@@ -133,13 +143,14 @@ export function useEngine() {
       clearTimeout(streamTimer);
     };
   }, [refresh, applyStatus, reloadRoutes]);
-  const lastRouteCheck = useRef(-1);
   useEffect(() => {
     // A route saved or removed elsewhere (desktop, another dock) changes the engine status first.
-    if (!status || status.sequence === lastRouteCheck.current || !routesNeedRefresh(status, routes, routesRevision)) return;
-    lastRouteCheck.current = status.sequence;
+    // AGY-I18: keyed on the instance too: a restarted engine counts its sequence again.
+    const check = status ? `${status.instance_id ?? ''}:${status.sequence}` : null;
+    if (!status || check === lastRouteCheck.current || !routesNeedRefresh(status, routes, routesRevision)) return;
+    lastRouteCheck.current = check;
     void reloadRoutes();
-  }, [status, routes, routesRevision, reloadRoutes]);
+  }, [status, routes, routesRevision, reloadRoutes, routeRetry]);
   useEffect(() => {
     if (!isDesktop()) return;
     let stopped = false;

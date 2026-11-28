@@ -25,7 +25,8 @@ export function getApiBase(): Promise<string> {
 }
 export async function retryService(apiPort: number, rtmpPort: number) {
   if (!isDesktop()) throw new ApiError('Restart the engine with the desired ports.', 409);
-  await invoke('retry_service', { apiPort, rtmpPort }); origin = undefined; session = undefined;
+  // AGY-I19: a failed restart may already have stopped the old engine: forget its address and token either way.
+  try { await invoke('retry_service', { apiPort, rtmpPort }); } finally { origin = undefined; session = undefined; }
 }
 export async function applyDesktopPreferences(): Promise<Problem[]> {
   if (!isDesktop()) return [];

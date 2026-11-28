@@ -179,9 +179,11 @@ export class OpenDelayClient {
     return promise;
   }
   // Sends one request; the instance may have changed before the answer: callers check it.
-  async send(endpoint, body) {
+  // `expected.epoch` (AGY-m9): send nothing unless the session is still that one.
+  async send(endpoint, body, expected) {
     const base = await this.discover();
     const epoch = this.epoch;
+    if (expected && expected.epoch !== epoch) throw new EngineChangedError();
     const token = await this.session(base);
     // Instance changed before sending: nothing is sent.
     if (this.epoch !== epoch || this.base !== base) throw new EngineChangedError();
@@ -280,10 +282,10 @@ export class OpenDelayClient {
     if (!validStatus(value)) throw new Error('Invalid local status');
     return value;
   }
-  async command(body) {
+  async command(body, expected) {
     // Never automatically repeat a toggle after an ambiguous transport failure.
     // The same caller-supplied id can be reused explicitly for a deduplicated retry.
-    const { value: result, base, epoch, target } = await this.send('commands', body);
+    const { value: result, base, epoch, target } = await this.send('commands', body, expected);
     if (!result || typeof result.success !== 'boolean' || !validStatus(result.status)) throw new Error('Invalid command response');
     try {
       this.checkInstance(result, base, epoch);

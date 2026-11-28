@@ -42,8 +42,10 @@ export function OverlayPage() {
     const timer = setTimeout(() => setControl(old => old?.test?.id === id ? { ...old, test: null } : old), Math.max(0, control.test.expires_at_ms - Date.now()));
     return () => clearTimeout(timer);
   }, [control?.test]);
+  // AGY-m10: the language only sets the document language; it never restarts the status loop.
+  useEffect(() => { document.documentElement.lang = config.lang; }, [config.lang]);
   useEffect(() => {
-    document.documentElement.lang = config.lang; document.body.classList.add('transparent');
+    document.body.classList.add('transparent');
     let cancelled = false; let timer: ReturnType<typeof setTimeout>; let failing = false;
     const controller = new AbortController();
     async function tick() {
@@ -73,7 +75,7 @@ export function OverlayPage() {
     }
     void tick();
     return () => { cancelled = true; controller.abort(); clearTimeout(timer); document.body.classList.remove('transparent'); };
-  }, [config.lang, managed, viewer]);
+  }, [managed, viewer]);
   if (preview && disconnected) return <div className="overlay-disconnected" role="status">{config.lang === 'fr' ? 'Overlay déconnecté du moteur' : 'Overlay disconnected from the engine'}</div>;
   if (managed && control?.config && control.test) return <OverlayVisual key={control.test.id} config={config} state={control.test.state} delay={control.test.delay_ms} popup={true}/>;
   const presentation = overlayPresentation(status, config);

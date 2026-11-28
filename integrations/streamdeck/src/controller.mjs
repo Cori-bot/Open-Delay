@@ -42,9 +42,10 @@ export function createPlugin({
     // A status from a previous engine instance is never shown as current (F2).
     if (!lastStatus || statusEpoch !== client.epoch) return PENDING;
     const capability = GATED[entry.action];
-    if (capability && supported[capability] !== true) return UNSUPPORTED;
-    // TR1: capabilities of a previous instance are not shown as current.
+    // TR1: capabilities of a previous instance are not shown as current; until this instance's
+    // are read, the key is pending, not unsupported (AGY-m9).
     if (capability && capabilitiesEpoch !== client.epoch) return PENDING;
+    if (capability && supported[capability] !== true) return UNSUPPORTED;
     return display(context, entry, lastStatus);
   }
   function display(context, entry, status) {
@@ -84,9 +85,13 @@ export function createPlugin({
   // TR1: the capability epoch only moves after a successful read. A failed read leaves this
   // instance's capabilities unknown, i.e. unsupported, and the next key press or status retries.
   // Resolves to the capability map, or null when it could not be read.
+  // AGY-I20: a read in flight is only shared within the epoch it started in; a read started on a
+  // previous instance is never the answer for the current one.
   function checkCapabilities(force = false) {
     if (!force && capabilitiesEpoch === client.epoch) return Promise.resolve(supported);
-    capabilitiesRead ??= (async () => {
+    if (capabilitiesRead?.epoch === client.epoch) return capabilitiesRead.promise;
+    const read = { epoch: client.epoch };
+    read.promise = (async () => {
       try {
         const capabilities = await client.capabilities();
         const epoch = epochOf(capabilities);
@@ -97,9 +102,10 @@ export function createPlugin({
         if (capabilitiesEpoch !== client.epoch) supported = {};
         if (!(error instanceof EngineChangedError)) log.error('Open-Delay: cannot read engine capabilities:', error);
         return null;
-      } finally { capabilitiesRead = null; }
+      } finally { if (capabilitiesRead === read) capabilitiesRead = null; }
     })();
-    return capabilitiesRead;
+    capabilitiesRead = read;
+    return read.promise;
   }
   async function refreshCapabilitiesIfNeeded() {
     if (capabilitiesEpoch === client.epoch || ![...contexts.values()].some(entry => GATED[entry.action])) return;
@@ -123,17 +129,24 @@ export function createPlugin({
     entry.busy = true;
     try {
       const capability = GATED[entry.action];
-      if (capability && (supported[capability] !== true || capabilitiesEpoch !== client.epoch)) {
-        const capabilities = await checkCapabilities(true);
-        if (capabilities?.[capability] !== true) {
-          render(message.context, UNSUPPORTED);
-          if (!capabilities) alert(message.context); // unknown, not known-absent
-          return;
+      let checked;
+      if (capability) {
+        // AGY-m9: notice an engine that replaced the discovered one before checking, and send
+        // only to the instance whose capabilities were checked (nothing is sent otherwise).
+        await client.discover?.();
+        if (supported[capability] !== true || capabilitiesEpoch !== client.epoch) {
+          const capabilities = await checkCapabilities(true);
+          if (capabilities?.[capability] !== true) {
+            render(message.context, UNSUPPORTED);
+            if (!capabilities) alert(message.context); // unknown, not known-absent
+            return;
+          }
         }
+        checked = { epoch: capabilitiesEpoch };
       }
       const command = commandFor(entry.action, entry.settings, uuid());
       if (command) {
-        const result = await client.command(command);
+        const result = await client.command(command, checked);
         // TR2: answered by the targeted instance after the session moved on: show the result on
         // this key without filing a previous session's status as current.
         if (result.stale) render(message.context, display(message.context, entry, result.status));

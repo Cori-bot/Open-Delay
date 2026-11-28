@@ -18,13 +18,21 @@ export function useLan(wanted: boolean, key: string) {
   const [info, setInfo] = useState<LanInfo | null>(null);
   const [failed, setFailed] = useState(false);
   const request = useRef(0);
+  // AGY-I16: no read runs while a regeneration is in flight (it could carry the old secret);
+  // a read asked meanwhile is made once the regeneration has finished.
+  const regenerating = useRef(false);
+  const deferred = useRef(false);
+  /** Resolves to true when the addresses read are the ones shown. */
   const load = useCallback(async () => {
+    if (regenerating.current) { deferred.current = true; return false; }
     const id = ++request.current;
     try {
       const next = await api.lan();
-      if (id === request.current) { setInfo(next); setFailed(false); }
+      if (id !== request.current) return false;
+      setInfo(next); setFailed(false); return true;
     } catch {
       if (id === request.current) setFailed(true);
+      return false;
     }
   }, []);
   useEffect(() => {
@@ -33,18 +41,25 @@ export function useLan(wanted: boolean, key: string) {
     void load();
   }, [wanted, key, load]);
   /**
-   * UR3: a regeneration supersedes every read in flight (they could carry the old
-   * secret). If its outcome is unknown, the addresses are read again before rethrowing.
+   * UR3: a regeneration supersedes every read in flight (they could carry the old secret).
+   * If its outcome is unknown, the old addresses are withdrawn and read again; `reloaded`
+   * tells whether that read succeeded.
    */
-  const regenerate = useCallback(async () => {
+  const regenerate = useCallback(async (): Promise<{ ok: true } | { ok: false; cause: unknown; reloaded: boolean }> => {
     const id = ++request.current;
+    regenerating.current = true; deferred.current = false;
+    let outcome: { ok: true } | { ok: false; cause: unknown; reloaded: boolean };
     try {
       const next = await api.regenerateLan();
       if (id === request.current) { setInfo(next); setFailed(false); }
+      outcome = { ok: true };
     } catch (cause) {
-      void load();
-      throw cause;
-    }
+      regenerating.current = false;
+      setInfo(null);
+      outcome = { ok: false, cause, reloaded: await load() };
+    } finally { regenerating.current = false; }
+    if (deferred.current) { deferred.current = false; void load(); }
+    return outcome;
   }, [load]);
   return { info: wanted ? info : null, failed: wanted && failed, reload: load, regenerate };
 }
@@ -58,12 +73,16 @@ export function LanPanel({ t, lan, selected, select }: { t: Translate; lan: Retu
   const regenerate = async () => {
     setBusy(true); setError('');
     try {
-      await lan.regenerate();
-      setConfirm(false);
-      notify.success(t('Nouveau secret LAN créé. Copiez les nouvelles adresses dans OBS.', 'New LAN secret created. Copy the new addresses into OBS.'));
-    } catch (cause) {
-      const problem = describeError(cause);
-      setError(`${t(problem.fr, problem.en)} ${t('Résultat incertain : adresses rechargées. Vérifiez l’adresse LAN avant de la copier dans OBS.', 'Uncertain outcome: addresses reloaded. Check the LAN address before copying it into OBS.')}`);
+      const outcome = await lan.regenerate();
+      if (outcome.ok) {
+        setConfirm(false);
+        notify.success(t('Nouveau secret LAN créé. Copiez les nouvelles adresses dans OBS.', 'New LAN secret created. Copy the new addresses into OBS.'));
+      } else {
+        const problem = describeError(outcome.cause);
+        setError(`${t(problem.fr, problem.en)} ${outcome.reloaded
+          ? t('Résultat incertain : adresses rechargées. Vérifiez l’adresse LAN avant de la copier dans OBS.', 'Uncertain outcome: addresses reloaded. Check the LAN address before copying it into OBS.')
+          : t('Résultat incertain : adresses LAN indisponibles. Rechargez-les avant de copier une adresse dans OBS.', 'Uncertain outcome: LAN addresses unavailable. Reload them before copying an address into OBS.')}`);
+      }
     } finally { setBusy(false); }
   };
   let body;

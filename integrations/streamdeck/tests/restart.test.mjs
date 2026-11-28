@@ -189,3 +189,63 @@ test('TR4: without instance_id from /session, the first status binds the session
   await assert.rejects(client.status(), EngineChangedError);
   assert.equal(client.token, null);
 });
+
+test('AGY-I20: a capability read still in flight on the previous instance is not reused for a press on the new one', async () => {
+  const old = engine('a', { sequence:5, routes:[route()], dump:true });
+  let releaseOld;
+  old.diagnostics = () => new Promise(resolve => { releaseOld = () => resolve(json(200, { capabilities:{ dump:true, panic:true } })); });
+  const fresh = engine('b', { sequence:1, routes:[route()], dump:true });
+  fresh.panic = true;
+  const commands = [];
+  for (const e of [old, fresh]) e.command = (body, snapshot) => { commands.push({ engine:e.name, body }); return json(200, { success:true, status:snapshot }); };
+  const net = host(old);
+  const h = plugin(net.fetchImpl);
+  h.appear('panic', 'dev.opendelay.panic');
+  const first = h.plugin.refresh(); // reads /diagnostics on A, which is slow
+  await settle();
+  assert.equal(typeof releaseOld, 'function', 'capability read on A in flight');
+  net.current = fresh;
+  await assert.rejects(h.client.status(), /401/); // the engine restarted: new epoch
+  const press = h.plugin.keyDown({ context:'panic' });
+  await settle();
+  releaseOld();
+  await press; await first;
+  assert.deepEqual(commands.map(c => [c.engine, c.body.action]), [['b', 'panic']], 'Panic read B and was sent to B');
+  assert(!h.titles('panic').includes('N/A'), 'never N/A on an instance that supports Panic');
+});
+
+test('AGY-m9: a gated key shows "..." (never N/A) until this instance\'s capabilities are read', async () => {
+  const only = engine('a', { sequence:5, routes:[route()], dump:true });
+  let release;
+  only.diagnostics = () => new Promise(resolve => { release = () => resolve(json(200, { capabilities:{ dump:true } })); });
+  const net = host(only);
+  const h = plugin(net.fetchImpl);
+  h.appear('dump', 'dev.opendelay.dump');
+  const pending = h.plugin.refresh();
+  await settle();
+  assert.equal(h.titles('dump').at(-1), '...', 'unknown, not unsupported');
+  release(); await pending;
+  assert.equal(h.titles('dump').at(-1), 'LIVE');
+  assert(!h.titles('dump').includes('N/A'), 'no N/A flash before the first read');
+});
+
+test('AGY-m9: a press never sends a gated command to an instance whose capabilities were not checked (discovery changed)', async () => {
+  const old = engine('a', { sequence:5, routes:[route()], dump:true });
+  old.panic = true;
+  const fresh = engine('b', { sequence:1, routes:[route()], dump:true }); // no panic
+  const commands = [];
+  for (const e of [old, fresh]) e.command = (body, snapshot) => { commands.push({ engine:e.name, body }); return json(200, { success:true, status:snapshot }); };
+  const net = host(old);
+  let pid = 42;
+  const client = new OpenDelayClient({ fetchImpl:net.fetchImpl, readFileImpl:async () => JSON.stringify({ name:'Open-Delay', api_base:BASE, pid }) });
+  const sent = [];
+  const instance = createPlugin({ client, send:value => sent.push(value), log:{ error:() => {}, warn:() => {} }, exit:() => {}, uuid:() => 'cmd-1', sleep:() => tick() });
+  instance.handleMessage(JSON.stringify({ event:'willAppear', context:'panic', action:'dev.opendelay.panic', payload:{ settings:{} } }));
+  await instance.refresh();
+  const titles = () => sent.filter(m => m.event === 'setTitle').map(m => m.payload.title);
+  assert.equal(titles().at(-1), 'LIVE', 'A supports Panic');
+  net.current = fresh; pid = 43; // another engine process took over the discovery file
+  await instance.keyDown({ context:'panic' });
+  assert.deepEqual(commands, [], 'Panic never sent to B, which does not support it');
+  assert.equal(titles().at(-1), 'N/A');
+});

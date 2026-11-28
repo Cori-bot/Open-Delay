@@ -134,6 +134,14 @@ try {
           await popup.waitFor({ state: 'hidden', timeout: 3000 });
         }
       }
+      if (current === 'help') {
+        // AGY-I26: the media and "live now" answers match what the engine ships.
+        const help = await page.locator('main').innerText();
+        assert.doesNotMatch(help, /pas encore pris en charge|not supported yet/, `${lang}/${width}: no outdated codec claim`);
+        assert.match(help, lang === 'fr' ? /Enhanced RTMP[\s\S]*multipiste/ : /Enhanced RTMP[\s\S]*multitrack/);
+        await page.locator('details summary', {hasText: lang === 'fr' ? 'Je dois revenir au direct immédiatement' : 'I need to return to live now'}).click();
+        assert.match(await page.locator('details[open]').innerText(), lang === 'fr' ? /Panique[\s\S]*Couper/ : /Panic[\s\S]*Cut/);
+      }
       if (lang === 'en' && width === 320 && current === 'dashboard') {
         const presets = await page.locator('.presets button').evaluateAll(buttons => buttons.map(button => {
           const bounds = button.getBoundingClientRect();
@@ -174,7 +182,12 @@ try {
       }
       if(current==='streamdeck') {
         const keys = page.locator('.deck-preview button[aria-pressed]');
-        assert.ok(await keys.count() >= 4, 'Stream Deck action previews');
+        // AGY-I26: the six plugin actions, Dump and Panic included.
+        assert.equal(await page.locator('button.deck-preview-key[aria-pressed]').count(), 6, 'Stream Deck action previews');
+        assert.deepEqual(await page.locator('button.deck-preview-key').evaluateAll(els=>els.map(el=>el.getAttribute('aria-label').split(' — ')[0])), ['Set Delay','Go Live','Toggle Delay','Status','Dump','Panic']);
+        assert.match(await page.locator('main').innerText(), /Set Delay · Go Live · Toggle Delay · Status · Dump · Panic/);
+        await page.locator('button.deck-preview-key').nth(5).click();
+        assert.match(await page.locator('.deck-action-detail').innerText(), lang === 'fr' ? /Panic[\s\S]*aucun contenu différé[\s\S]*N\/A/ : /Panic[\s\S]*no delayed content[\s\S]*N\/A/);
         const toggleKey = page.locator('button.deck-preview-key').nth(2);
         await toggleKey.focus(); await toggleKey.press('Space');
         assert.equal(await toggleKey.getAttribute('aria-pressed'), 'true');
@@ -273,6 +286,14 @@ try {
         } finally { holdDump = false; releaseDump?.(); }
         await page.waitForTimeout(400);
         assert.equal(commands.length, mark + 1, 'Cut ignored while a Cut is busy');
+        // AGY-m10: looking at the length field without changing it keeps Cut armed.
+        mark = commands.length;
+        await cut.click();
+        await page.locator('#cut-seconds').focus();
+        await page.waitForTimeout(450);
+        await cut.click();
+        for (let i = 0; i < 40 && commands.length === mark; i++) await page.waitForTimeout(50);
+        assert.equal(commands.length, mark + 1, 'an unchanged length field never disarms Cut');
         // UR5: seconds fields can be emptied while typing and are clamped on blur.
         const cutSeconds = page.locator('#cut-seconds');
         await cutSeconds.fill('');
@@ -323,6 +344,12 @@ try {
           await page.getByRole('button',{name:'Revenir au direct',exact:true}).click();
           await liveResponse;
           assert.deepEqual(commands,['set_delay','go_live']);
+          // AGY-m10: like the 0 s preset, the form's "Go live" stays available while a command runs.
+          const customDelay = page.locator('#custom-delay'); const typed = await customDelay.inputValue();
+          await customDelay.fill('0');
+          assert.equal(await page.locator('.custom-delay button.primary').isDisabled(), false, '0 s form button usable while busy');
+          await customDelay.fill('60'); assert.equal(await page.locator('.custom-delay button.primary').isDisabled(), true, 'a delay waits for the running command');
+          await customDelay.fill(typed);
         } finally { holdDelay = false; releaseDelay?.(); }
         await page.getByText('Commande refusée par le moteur', {exact:true}).waitFor();
         assert.equal(await page.locator('.version').innerText(), 'Open-Delay 0.1.0');
@@ -483,6 +510,22 @@ try {
       await page.goto(`${origin}/?page=dashboard`);
       await page.getByRole('dialog').waitFor();
       await page.getByRole('button',{name:'Continue',exact:true}).click();
+      // AGY-I26: the first-run assistant offers the Twitch server list too.
+      const onboarding = page.getByRole('dialog');
+      await onboarding.getByRole('combobox',{name:'Platform',exact:true}).click();
+      await page.getByRole('option',{name:'Twitch',exact:true}).click();
+      await onboarding.getByRole('button',{name:'Choose a Twitch server',exact:true}).click();
+      const parisServer = onboarding.locator('.twitch-ingest').filter({hasText:'Europe (Paris)'});
+      await parisServer.waitFor({state:'visible',timeout:3000});
+      await parisServer.click();
+      assert.equal(await onboarding.getByRole('textbox',{name:'Server',exact:true}).inputValue(), 'rtmps://euw30.contribute.live-video.net/app');
+      await page.setViewportSize({width:320,height:820});
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth+1), 'onboarding Twitch list fits 320px');
+      const ingestList = await onboarding.locator('.twitch-ingest-list').boundingBox();
+      assert.ok(ingestList && ingestList.x >= 0 && ingestList.x + ingestList.width <= 321, 'onboarding Twitch list inside a 320px viewport');
+      await page.setViewportSize({width,height:820});
+      await onboarding.getByRole('combobox',{name:'Platform',exact:true}).click();
+      await page.getByRole('option',{name:'YouTube',exact:true}).click();
       await page.getByRole('button',{name:'Continue',exact:true}).click();
       await page.getByRole('button',{name:'Continue',exact:true}).click();
       await page.getByRole('button',{name:'Skip this step',exact:true}).click();
@@ -574,10 +617,10 @@ try {
   {
     // C-6: LAN addresses per destination, IP choice, copy, regeneration with confirmation.
     console.log('Checking the LAN ingest panel');
-    const secrets = ['0123456789abcdef0123456789abcdef', 'fedcba9876543210fedcba9876543210'];
+    const secrets = ['0123456789abcdef0123456789abcdef', 'fedcba9876543210fedcba9876543210', '00112233445566778899aabbccddeeff'];
     const captures = process.env.LAN_CAPTURE_DIR;
     for (const lang of ['fr','en']) for (const [width, height] of [[320,820],[360,800],[640,820],[1280,720],[1440,900]]) for (const scenario of ['two','none']) {
-      let secret = 0; const posts = []; let lanGets = 0; let lanDelay = 0; let instance = 'first'; let failRegenerate = false;
+      let secret = 0; const posts = []; let lanGets = 0; let lanDelay = 0; let instance = 'first'; let failRegenerate = false; let failLanRead = false; let holdRegenerate = null;
       const fr = lang === 'fr';
       const lanPrefs = {...preferences, language:lang, lan_ingest:true, onboarding_complete:true};
       const addresses = scenario === 'two' ? [{ip:'192.168.1.20',interface:'Ethernet'},{ip:'10.0.0.4',interface:'Wi-Fi'}] : [];
@@ -596,9 +639,10 @@ try {
         else if (url.pathname.endsWith('/lan/regenerate')) {
           posts.push(request.request().method());
           if (failRegenerate) return request.fulfill({status:500,contentType:'application/json',body:'{}'});
-          secret = 1; data = view();
+          if (holdRegenerate) await holdRegenerate;
+          secret = Math.min(secret + 1, secrets.length - 1); data = view();
         }
-        else if (url.pathname.endsWith('/lan')) { lanGets++; data = view(); if (lanDelay) await new Promise(resolve => setTimeout(resolve, lanDelay)); }
+        else if (url.pathname.endsWith('/lan')) { lanGets++; if (failLanRead) return request.fulfill({status:500,contentType:'application/json',body:'{}'}); data = view(); if (lanDelay) await new Promise(resolve => setTimeout(resolve, lanDelay)); }
         else data = {entries:[]};
         await request.fulfill({status:200,contentType:'application/json',body:JSON.stringify(data)});
       });
@@ -644,6 +688,9 @@ try {
         await dialog.getByRole('button',{name:lang === 'fr' ? 'Annuler' : 'Cancel',exact:true}).click();
         await dialog.waitFor({state:'detached'});
         assert.deepEqual(posts, [], `${label}: cancel does not regenerate`);
+        // AGY-I17: a secret shown before the regeneration never shows the new one in clear.
+        await page.locator('.route-lan').getByRole('button', {name: fr ? 'Afficher le secret' : 'Show the secret', exact:true}).click();
+        assert.ok((await lanCopy.innerText()).endsWith(`~${secrets[0]}`), `${label}: old secret shown`);
         await regenerate.click();
         dialog = page.getByRole('dialog'); await dialog.waitFor();
         // UR3 (one size per language): a slow read started before the regeneration never brings the old secret back.
@@ -657,12 +704,27 @@ try {
         await dialog.getByRole('button',{name:lang === 'fr' ? 'Régénérer' : 'Regenerate',exact:true}).click();
         await dialog.waitFor({state:'detached'});
         assert.deepEqual(posts, ['POST'], `${label}: one regeneration`);
+        assert.equal(await lanCopy.innerText(), 'rtmp://10.0.0.4:49155/youtube~••••••••', `${label}: the new secret is masked after a regeneration`);
         await page.locator('.route-lan').getByRole('button', {name: fr ? 'Afficher le secret' : 'Show the secret', exact:true}).click();
         await page.waitForFunction(value=>document.querySelector('.route-lan code')?.textContent?.endsWith(value), `~${secrets[1]}`);
         if (slow) {
           await page.waitForTimeout(1800);
           lanDelay = 0;
           assert.ok((await page.locator('.route-lan code').innerText()).endsWith(`~${secrets[1]}`), `${label}: the new secret is kept after a slow read`);
+          // AGY-I16: a read triggered while the regeneration is in flight (instance change) never brings the old secret back.
+          let releaseRegenerate; holdRegenerate = new Promise(resolve => { releaseRegenerate = resolve; });
+          await regenerate.click();
+          dialog = page.getByRole('dialog'); await dialog.waitFor();
+          await dialog.getByRole('button',{name:fr ? 'Régénérer' : 'Regenerate',exact:true}).click();
+          for (let i = 0; i < 60 && posts.length < 2; i++) await page.waitForTimeout(50);
+          instance = 'third';
+          await page.waitForTimeout(1600);
+          releaseRegenerate(); holdRegenerate = null;
+          await dialog.waitFor({state:'detached'});
+          await page.waitForTimeout(400);
+          assert.equal((await page.locator('.route-lan code').innerText()).endsWith(`~${secrets[1]}`), false, `${label}: the previous secret is not brought back by a read started during the regeneration`);
+          await page.locator('.route-lan').getByRole('button', {name: fr ? 'Afficher le secret' : 'Show the secret', exact:true}).click();
+          assert.ok((await page.locator('.route-lan code').innerText()).endsWith(`~${secrets[2]}`), `${label}: the regenerated secret survives a read started during the regeneration`);
           // UR3: after a failed regeneration, the addresses are read again and the outcome is called uncertain.
           failRegenerate = true;
           const reads = lanGets;
@@ -673,9 +735,17 @@ try {
           assert.match(await dialog.getByRole('alert').innerText(), fr ? /Résultat incertain : adresses rechargées/ : /Uncertain outcome: addresses reloaded/);
           for (let i = 0; i < 40 && lanGets === reads; i++) await page.waitForTimeout(50);
           assert.ok(lanGets > reads, `${label}: addresses reloaded after a failed regeneration`);
-          failRegenerate = false;
+          // AGY-I16: if the addresses cannot be read again either, the previous secret is no longer shown.
+          failLanRead = true;
+          await dialog.getByRole('button',{name:fr ? 'Régénérer' : 'Regenerate',exact:true}).click();
+          await page.waitForFunction(text => document.querySelector('[role=dialog] [role=alert]')?.textContent?.includes(text), fr ? 'adresses LAN indisponibles' : 'LAN addresses unavailable', {timeout:3000});
+          assert.doesNotMatch(await dialog.getByRole('alert').innerText(), fr ? /adresses rechargées/ : /addresses reloaded/);
+          assert.equal(await page.locator('.route-lan').count(), 0, `${label}: no LAN address (possibly revoked) left on screen`);
+          failRegenerate = false; failLanRead = false;
           await dialog.getByRole('button',{name:fr ? 'Annuler' : 'Cancel',exact:true}).click();
           await dialog.waitFor({state:'detached'});
+          await panel.getByRole('button',{name:fr ? 'Réessayer' : 'Retry',exact:true}).click();
+          await page.locator('.route-lan .copy-field code').waitFor();
         }
       }
       if (captures && scenario === 'none' && lang === 'fr' && width === 360) await page.screenshot({path:`${captures}/lan-none-${lang}-${width}.png`, fullPage: true});
@@ -687,6 +757,51 @@ try {
       await context.close();
     }
     console.log('OK LAN panel: conditional display, IP choice, copy, confirmed regeneration, no overflow');
+  }
+  {
+    // AGY-I18: a route list change is never lost (read already in flight, failed read, restart at the same sequence).
+    console.log('Checking route list reloads');
+    const engine = { instance:'a', sequence:5, revision:1, hold:false, release:null, failNext:false };
+    const snapshot = () => ({...status,instance_id:engine.instance,sequence:engine.sequence,is_connected:false,routes:[{...runtime,is_connected:false,transport_state:'disconnected',effective_mode:'live',desired_delay_ms:0,effective_delay_ms:0,warnings:[]}],routes_revision:`r${engine.revision}`,preferences:{...preferences,language:'en',lan_ingest:false,onboarding_complete:true},endpoints:{...status.endpoints,api_base:origin}});
+    const context = await browser.newContext({viewport:{width:1100,height:820},reducedMotion:'reduce'});
+    await context.addInitScript(()=>{ localStorage.setItem('open-delay.language','en'); localStorage.setItem('open-delay.intro-v1','seen'); });
+    const page = await context.newPage(); const errors = [];
+    page.on('pageerror', e=>errors.push(e.message));
+    await page.route('**/api/v1/**', async request => {
+      const url = new URL(request.request().url()); let data;
+      if (url.pathname.endsWith('/session')) data = {token:'isolated-test'};
+      else if (url.pathname.endsWith('/events')) return request.fulfill({status:503,body:'unavailable'});
+      else if (url.pathname.endsWith('/status')) data = snapshot();
+      else if (url.pathname.endsWith('/routes')) {
+        // The answer is the configuration at the time of the request.
+        data = {routes:[{...route,name:`YouTube r${engine.revision}`}],revision:`r${engine.revision}`};
+        if (engine.failNext) { engine.failNext = false; return request.fulfill({status:500,contentType:'application/json',body:'{}'}); }
+        if (engine.hold) { engine.hold = false; await new Promise(resolve => { engine.release = resolve; }); }
+      }
+      else if (url.pathname.endsWith('/preferences')) data = snapshot().preferences;
+      else data = {entries:[]};
+      await request.fulfill({status:200,contentType:'application/json',body:JSON.stringify(data)});
+    });
+    const card = name => page.locator('.route-card').filter({hasText:name}).first().waitFor({timeout:6000});
+    await page.goto(`${origin}/?page=routes`);
+    await card('YouTube r1');
+    // Read in flight (r2) when r3 is announced: r3 is still read.
+    engine.hold = true; engine.revision = 2; engine.sequence = 6;
+    for (let i = 0; i < 60 && !engine.release; i++) await page.waitForTimeout(50);
+    assert.ok(engine.release, 'a route read is in flight');
+    engine.revision = 3; engine.sequence = 7;
+    await page.waitForTimeout(1500);
+    engine.release();
+    await card('YouTube r3');
+    // A failed read is retried without a new status sequence.
+    engine.failNext = true; engine.revision = 4; engine.sequence = 8;
+    await card('YouTube r4');
+    // The engine restarted: same sequence, new instance and revision.
+    engine.instance = 'b'; engine.revision = 5;
+    await card('YouTube r5');
+    assert.deepEqual(errors, []);
+    await context.close();
+    console.log('OK route list reloads: in-flight read, failed read, restart at the same sequence');
   }
 } finally {
   // TR4: each step runs even if the previous one failed; a cleanup failure fails the run

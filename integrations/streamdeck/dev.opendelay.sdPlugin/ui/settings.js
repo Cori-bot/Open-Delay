@@ -34,9 +34,12 @@ window.connectElgatoStreamDeckSocket = (port, uuid, registerEvent, _info, action
 };
 function save() {
   const seconds = Number(delay.value); const skip = Number(dump.value); const routeId = route.value.trim();
-  if (!/^\d+$/.test(delay.value) || !Number.isInteger(seconds) || seconds < 0 || seconds > 600 || routeId && !/^[a-zA-Z0-9_-]{1,64}$/.test(routeId)) { message.textContent = 'Use an integer delay 0–600 and a valid route ID.'; return; }
-  if (isDump && (!/^\d+$/.test(dump.value) || !Number.isInteger(skip) || skip < 1 || skip > 600)) { message.textContent = 'Use an integer dump of 1–600 seconds.'; return; }
-  settings = { ...settings, delay_seconds: seconds, route_id: routeId, ...(isDump ? { dump_seconds: skip } : {}) };
+  // AGY-m9: a hidden or disabled delay field is not this action's setting: it never blocks a save.
+  const usesDelay = !delayField.hidden && !delay.disabled;
+  if (routeId && !/^[a-zA-Z0-9_-]{1,64}$/.test(routeId)) { message.textContent = 'Use a valid route ID.'; return; }
+  if (usesDelay && (!/^\d+$/.test(String(delay.value)) || !Number.isInteger(seconds) || seconds < 0 || seconds > 600)) { message.textContent = 'Use an integer delay 0–600 and a valid route ID.'; return; }
+  if (isDump && (!/^\d+$/.test(String(dump.value)) || !Number.isInteger(skip) || skip < 1 || skip > 600)) { message.textContent = 'Use an integer dump of 1–600 seconds.'; return; }
+  settings = { ...settings, route_id: routeId, ...(usesDelay ? { delay_seconds: seconds } : {}), ...(isDump ? { dump_seconds: skip } : {}) };
   if (socket?.readyState === WebSocket.OPEN) { socket.send(JSON.stringify({ event: 'setSettings', context, payload: settings })); message.textContent = 'Saved / Enregistré'; }
 }
 delay.addEventListener('change', save); dump.addEventListener('change', save); route.addEventListener('change', save);

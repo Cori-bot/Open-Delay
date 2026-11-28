@@ -122,8 +122,13 @@ try {
   Object.assign(status,{effective_mode:'delayed',effective_delay_ms:15000});
   await popupSource.locator('.overlay-popup').waitFor(); const shownAt=Date.now();
   await popupSource.waitForTimeout(1000);
+  // AGY-m10: a language change never restarts the status loop (no body class churn on the OBS source).
+  const readsBefore=await popupSource.evaluate(()=>{ window.__bodyClassChanges=0; new MutationObserver(records=>{ window.__bodyClassChanges+=records.length; }).observe(document.body,{attributes:true,attributeFilter:['class']}); return performance.getEntriesByType('resource').filter(entry=>entry.name.includes('/overlay-status')).length; });
   control.config={...control.config,lang:control.config.lang==='en'?'fr':'en'};
   await popupSource.waitForFunction(lang=>document.documentElement.lang===lang,control.config.lang);
+  await popupSource.waitForTimeout(50);
+  assert.equal(await popupSource.evaluate(()=>window.__bodyClassChanges),0,'The transparent background is never removed by a language change');
+  assert.ok(readsBefore>0);
   await popupSource.waitForTimeout(Math.max(0,4200-(Date.now()-shownAt)));
   assert.equal(await popupSource.locator('.overlay-popup').count(),0,'The popup still hides 3.5 s after it appeared when the language changes meanwhile');
   assert.equal(await popupSource.locator('.overlay-badge').count(),1);

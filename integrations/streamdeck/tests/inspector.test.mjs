@@ -40,3 +40,14 @@ test('D5: the inspector explains when Dump/Panic show N/A (capability reported b
   assert.doesNotMatch(html,/until Open-Delay supports it/);
   assert.match(html,/Dump and Panic show N\/A only when the running Open-Delay engine does not report the dump or panic capability/);
 });
+
+test('AGY-m9: a hidden or disabled delay field never blocks saving the Dump length or the route', async () => {
+  for (const action of ['dev.opendelay.dump','dev.opendelay.panic','dev.opendelay.golive','dev.opendelay.status']) {
+    const {window,nodes,sockets,listeners}=await inspector();
+    window.connectElgatoStreamDeckSocket(49155,'uuid','registerPropertyInspector','{}',JSON.stringify({context:'k',action,payload:{settings:{delay_seconds:'abc'}}}));
+    nodes.get('route').value='youtube';
+    listeners.get('route')();
+    assert.equal(sockets[0].sent.at(-1)?.payload?.route_id,'youtube',`${action}: route saved`);
+    if (action === 'dev.opendelay.dump') { nodes.get('dump').value='9'; listeners.get('dump')(); assert.equal(sockets[0].sent.at(-1).payload.dump_seconds,9); }
+  }
+});

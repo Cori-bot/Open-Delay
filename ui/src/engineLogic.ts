@@ -95,6 +95,8 @@ const reasons: Record<string, Message> = {
   recovering: { fr: 'reconnexion en cours', en: 'reconnecting' },
   buffer_degraded: { fr: 'historique dégradé', en: 'degraded history' },
   byte_budget: { fr: 'budget disque insuffisant', en: 'disk budget too small' },
+  entry_budget: { fr: 'capacité d’historique insuffisante (nombre de paquets)', en: 'history capacity too small (packet count)' },
+  activation_failed: { fr: 'activation du délai impossible', en: 'the delay could not be activated' },
   buffer_not_ready: { fr: 'historique insuffisant', en: 'not enough history' },
   unknown_route: { fr: 'sortie inconnue', en: 'unknown output' },
   invalid_routes: { fr: 'sélection de sorties invalide', en: 'invalid output selection' },
