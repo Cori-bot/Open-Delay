@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { AppIcon as Icon } from './AppIcon';
 import { SecondsField } from './SecondsField';
+import { Tip } from './Tip';
 import { cutAvailability } from '../engineLogic';
 import type { CutBlock } from '../engineLogic';
 import type { Command, RouteStatus } from '../types';
@@ -23,7 +24,7 @@ const presets = [5, 10, 30];
  * held Enter or a click less than 400 ms after arming never confirms (UR1).
  * Escape, or leaving the controls, disarms.
  */
-export function CutControls({ connected, run, initialSeconds, t }: { connected: RouteStatus[]; run: (command: Omit<Command, 'id'>) => Promise<void>; initialSeconds: number; t: Translate }) {
+export function CutControls({ connected, run, initialSeconds, mode, t }: { connected: RouteStatus[]; run: (command: Omit<Command, 'id'>) => Promise<void>; initialSeconds: number; mode: 'instant' | 'overlay'; t: Translate }) {
   const [seconds, setSeconds] = useState(initialSeconds);
   const [armed, setArmed] = useState<Armed>(null);
   const armedAt = useRef(0);
@@ -71,6 +72,8 @@ export function CutControls({ connected, run, initialSeconds, t }: { connected: 
   const status = armed === 'dump' ? t(`Cliquez de nouveau pour couper ${seconds} s du différé.`, `Click again to cut ${seconds} s of the delayed output.`)
     : armed === 'panic' ? t('Cliquez de nouveau pour revenir au direct immédiatement.', 'Click again to go live immediately.')
     : dump ? hints[dump] : t(`Les ${seconds} prochaines secondes différées ne seront jamais diffusées (arrondi à l’image clé suivante).`, `The next ${seconds} delayed seconds will never be broadcast (rounded up to the next keyframe).`);
+  const dumpTip = <><b>{t(`Couper ${seconds} s`, `Cut ${seconds} s`)}</b>{t(`Supprime les ${seconds} prochaines secondes du différé : vos spectateurs ne les verront jamais, l’image saute en avant. Vous restez en différé.`, `Removes the next ${seconds} seconds of the delayed output: viewers never see them, the picture jumps forward. You stay delayed.`)} {mode === 'overlay' ? t('Mode Overlay : le délai d’origine se reconstruit ensuite derrière l’overlay.', 'Overlay mode: the original delay is then rebuilt behind the overlay.') : t(`Mode Instant : le délai baisse de ${seconds} s et reste ainsi.`, `Instant mode: the delay drops by ${seconds} s and stays there.`)}<small>{t('Pour retirer un moment précis sans quitter le différé. Deux clics pour confirmer.', 'To remove a specific moment without leaving the delay. Two clicks to confirm.')}</small></>;
+  const panicTip = <><b>{t('Panique', 'Panic')}</b>{t('Retour immédiat au direct. Tout ce qui attendait dans le différé est abandonné et ne sera jamais diffusé, pas même une image. Le stream se fige 2 à 10 s au plus, le temps de la prochaine image clé, puis le direct reprend.', 'Immediate return to live. Everything waiting in the delay is dropped and never broadcast, not even one frame. The stream freezes for 2 to 10 s at most, until the next keyframe, then live resumes.')}<small>{t('En cas d’urgence : rien de ce qui précède n’est diffusé. Deux clics pour confirmer.', 'For emergencies: nothing from before is broadcast. Two clicks to confirm.')}</small></>;
   return <div className="cut-controls" onBlur={event => { if (armed && !event.currentTarget.contains(event.relatedTarget as Node | null)) disarm(); }}>
     <div className="cut-row">
       <div className="cut-length" role="group" aria-label={t('Durée à couper', 'Length to cut')}>
@@ -79,8 +82,8 @@ export function CutControls({ connected, run, initialSeconds, t }: { connected: 
         <SecondsField id="cut-seconds" min={1} max={600} value={seconds} change={value => { disarm(); setSeconds(value); }}/>
       </div>
       {/* UR5: aria-disabled keeps an unavailable button focusable, so its explanation stays readable. */}
-      <button type="button" className={`button secondary cut-button ${armed === 'dump' ? 'armed' : ''}`} aria-disabled={!!dump} aria-describedby="cut-status" onKeyDown={ignoreRepeat} onClick={event => { if (!dump) arm('dump', event.detail); }}><Icon name="cut" size={16}/>{armed === 'dump' ? t(`Confirmer : couper ${seconds} s`, `Confirm: cut ${seconds} s`) : t(`Couper ${seconds} s`, `Cut ${seconds} s`)}</button>
-      <button type="button" className={`button secondary panic-button ${armed === 'panic' ? 'armed' : ''}`} aria-disabled={!panic} aria-describedby="cut-status" onKeyDown={ignoreRepeat} onClick={event => { if (panic) arm('panic', event.detail); }}><Icon name="panic" size={16}/>{armed === 'panic' ? t('Confirmer : direct immédiat', 'Confirm: live now') : t('Panique', 'Panic')}</button>
+      <Tip text={dumpTip} className="cut-tip">{tip => <button type="button" className={`button secondary cut-button ${armed === 'dump' ? 'armed' : ''}`} aria-disabled={!!dump} aria-describedby={`cut-status ${tip}`} onKeyDown={ignoreRepeat} onClick={event => { if (!dump) arm('dump', event.detail); }}><Icon name="cut" size={16}/>{armed === 'dump' ? t(`Confirmer : couper ${seconds} s`, `Confirm: cut ${seconds} s`) : t(`Couper ${seconds} s`, `Cut ${seconds} s`)}</button>}</Tip>
+      <Tip text={panicTip} align="end" className="cut-tip">{tip => <button type="button" className={`button secondary panic-button ${armed === 'panic' ? 'armed' : ''}`} aria-disabled={!panic} aria-describedby={`cut-status ${tip}`} onKeyDown={ignoreRepeat} onClick={event => { if (panic) arm('panic', event.detail); }}><Icon name="panic" size={16}/>{armed === 'panic' ? t('Confirmer : direct immédiat', 'Confirm: live now') : t('Panique', 'Panic')}</button>}</Tip>
     </div>
     <p id="cut-status" className="cut-status" role="status">{status}</p>
   </div>;

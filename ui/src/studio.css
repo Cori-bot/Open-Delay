@@ -274,3 +274,16 @@ code, pre { font-family: ui-monospace, Consolas, monospace; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }
+/* Explanation bubbles (Tip): hover after a pause, focus at once, Escape closes. */
+.tip-anchor { position: relative; display: inline-flex; }
+.tip-anchor.cut-tip { flex: 1 1 150px; display: flex; }
+.tip-anchor.cut-tip > .button { flex: 1 1 auto; }
+.tip { position: absolute; bottom: calc(100% + 8px); z-index: 30; width: max-content; max-width: min(300px, 80vw); padding: 11px 13px; border: 1px solid #3d3d41; border-radius: 9px; background: #1c1c1f; box-shadow: 0 10px 28px #00000080; color: #d4d4d9; font-size: 12px; font-weight: 400; line-height: 1.55; text-align: left; white-space: normal; opacity: 0; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; padding: 0; border-width: 0; pointer-events: none; }
+.tip::after { content: ""; position: absolute; left: 0; right: 0; top: 100%; height: 9px; }
+.tip-start { left: 0; }
+.tip-end { right: 0; }
+.tip[data-open="true"] { width: max-content; height: auto; overflow: visible; padding: 11px 13px; border-width: 1px; clip-path: none; opacity: 1; transform: none; pointer-events: auto; animation: tip-in .12s ease-out; }
+@keyframes tip-in { from { opacity: 0; transform: translateY(3px); } }
+.tip b { display: block; margin-bottom: 4px; color: #f2f2f4; font-size: 12.5px; font-weight: 650; }
+.tip small { display: block; margin-top: 6px; color: #a8a8ae; font-size: 11.5px; }
+@media (prefers-reduced-motion: reduce) { .tip[data-open="true"] { animation: none; } }

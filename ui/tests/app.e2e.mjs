@@ -218,6 +218,20 @@ try {
         const fr = lang === 'fr';
         const before = commands.length;
         const cut = page.locator('.cut-button'); const panic = page.locator('.panic-button');
+        // Explanation bubbles: linked for screen readers, shown on hover and focus, closed by Escape, never clipped.
+        for (const [button, words] of [[panic, fr ? /jamais diffusé/ : /never broadcast/], [cut, fr ? /ne les verront jamais/ : /never see them/], [page.locator('.go-live-button'), fr ? /utilisez Panique/ : /use Panic/]]) {
+          const tipId = (await button.getAttribute('aria-describedby')).split(' ').find(id => id !== 'cut-status');
+          const tip = page.locator(`[id="${tipId}"]`);
+          assert.match(await tip.textContent(), words);
+          const isOpen = async () => (await tip.getAttribute('data-open')) === 'true';
+          const until = async want => { for (let i = 0; i < 40 && await isOpen() !== want; i++) await page.waitForTimeout(50); assert.equal(await isOpen(), want); };
+          assert.equal(await isOpen(), false);
+          await button.hover(); await until(true);
+          const box = await tip.boundingBox(); assert.ok(box.x >= 0 && box.x + box.width <= 1440 && box.y >= 0, 'bubble stays on screen');
+          await page.keyboard.press('Escape'); await until(false);
+          await page.mouse.move(0, 0);
+        }
+        await panic.focus(); await page.waitForFunction(() => document.querySelector('.panic-button + [role=tooltip]')?.dataset.open === 'true', null, {timeout:2000}); await panic.blur();
         assert.match(await cut.innerText(), fr ? /Couper 5 s/ : /Cut 5 s/);
         await cut.click();
         assert.match(await cut.innerText(), fr ? /Confirmer : couper 5 s/ : /Confirm: cut 5 s/);
