@@ -916,7 +916,10 @@ impl Controller {
                     mode,
                 };
             }
-            let overlay_wait = mode == Mode::Overlay && s.effective == 0;
+            // Any extra delay is built behind the overlay, also from an
+            // applied delay: seeking back at once would replay content
+            // viewers already saw. Lowering a delay only skips forward.
+            let overlay_wait = mode == Mode::Overlay && target > s.effective;
             s.pending = Some(Pending {
                 delay: target,
                 started_source: s.has_media.then_some(s.progress.latest_source_ms),
