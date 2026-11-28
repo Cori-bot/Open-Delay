@@ -80,7 +80,7 @@ Commande : `id` unique (1–128 caractères), `action`, `route_ids` facultatif (
 
 | `action` | Champs | Effet |
 |---|---|---|
-| `set_delay` | `delay_ms` | Délai cible ; `0` revient au direct |
+| `set_delay` | `delay_ms` | Délai cible ; `0` revient au direct. Mode `overlay` : tout allongement, y compris depuis un délai déjà appliqué, est construit derrière l'overlay (le délai en cours reste appliqué pendant l'attente, l'intervalle rejoué est du contenu overlay) ; une baisse est immédiate |
 | `prepare_delay` | `delay_ms` | Même traitement que `set_delay` (préparation puis activation) ; envoyé par le plugin Stream Deck |
 | `go_live` | — | Retour au direct ; annule une préparation et l'intention de reprise K1 |
 | `toggle_delay` | `delay_ms` (facultatif, 15000 par défaut) | Direct si un délai est demandé ou effectif, sinon `delay_ms` |

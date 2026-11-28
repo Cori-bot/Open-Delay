@@ -1582,3 +1582,63 @@ fn t16x_stale_live_observation_after_applied_seek_never_sticks_live() {
     );
     assert_ne!(r.effective_mode, "live");
 }
+
+// Live test 2026-11-28: raising an applied overlay delay (30 s → 45 s) sought
+// back at once and re-sent 15 s viewers had already seen. The extra time is
+// now built behind the overlay, like a first delay; lowering stays immediate.
+#[test]
+fn raising_an_applied_overlay_delay_replays_only_overlay_content() {
+    let mut c = controller(Mode::Overlay);
+    let g = c.connect("twitch").unwrap();
+    progress(&mut c, g, 60_000, 0);
+    c.execute(command("d30", Action::SetDelay { delay_ms: 30_000 }));
+    assert!(c.drain_actions().is_empty());
+    progress(&mut c, g, 90_000, 0);
+    let seek = c.drain_actions().pop().unwrap();
+    c.applied("twitch", g, seek.revision, 60_000).unwrap();
+    assert_eq!(c.snapshot().effective_delay_ms, 30_000);
+
+    assert!(
+        c.execute(command("d45", Action::SetDelay { delay_ms: 45_000 }))
+            .success
+    );
+    assert!(
+        c.drain_actions().is_empty(),
+        "no seek before the overlay covers the replay"
+    );
+    assert_eq!(
+        c.snapshot().effective_delay_ms,
+        30_000,
+        "the applied delay stays protected"
+    );
+    progress(&mut c, g, 134_000, 0);
+    assert!(c.drain_actions().is_empty());
+    progress(&mut c, g, 135_000, 0);
+    let seek = c.drain_actions().pop().unwrap();
+    match seek.kind {
+        TimelineActionKind::Seek {
+            target_source_ms,
+            requested_delay_ms,
+        } => {
+            assert_eq!(requested_delay_ms, 45_000);
+            assert!(
+                target_source_ms >= 90_000,
+                "replay starts after the overlay appeared"
+            );
+        }
+        _ => panic!("expected a seek"),
+    }
+    c.applied("twitch", g, seek.revision, 90_000).unwrap();
+
+    c.execute(command("d15", Action::SetDelay { delay_ms: 15_000 }));
+    assert!(
+        matches!(
+            c.drain_actions().pop().unwrap().kind,
+            TimelineActionKind::Seek {
+                requested_delay_ms: 15_000,
+                ..
+            }
+        ),
+        "lowering a delay needs no overlay wait"
+    );
+}
