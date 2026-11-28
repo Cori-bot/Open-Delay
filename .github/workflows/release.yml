@@ -171,6 +171,9 @@ jobs:
           path: ${{ runner.temp }}/unsigned-build
       - name: Verify the build against this checkout and place it
         shell: pwsh
+        env:
+          # AGY recheck minor 4: a job output reaches the script as data, never as code.
+          BUILD_COMMIT: ${{ needs.build.outputs.commit }}
         run: |
           if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Expected a stable version tag' }
           $tagCommit = git rev-list -n 1 $env:RELEASE_TAG
@@ -180,12 +183,14 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $version -ne $env:VERSION) { throw 'Release versions do not match the build job' }
           $build = Join-Path $env:RUNNER_TEMP 'unsigned-build'
           $manifest = Get-Content -LiteralPath (Join-Path $build 'build-manifest.json') -Raw | ConvertFrom-Json
-          if ($manifest.commit -ne $headCommit -or $manifest.commit -ne '${{ needs.build.outputs.commit }}') { throw 'The build artifact was not produced from this commit' }
+          if ($manifest.commit -ne $headCommit -or [string]::IsNullOrWhiteSpace($env:BUILD_COMMIT) -or $manifest.commit -ne $env:BUILD_COMMIT) { throw 'The build artifact was not produced from this commit' }
           if ($manifest.version -ne $env:VERSION) { throw 'The build artifact has another version' }
           # tauri.conf.json drives bundling (`tauri bundle` runs build.beforeBundleCommand):
           # it must be the committed file, byte for byte, here and in the build job.
           $committed = git rev-parse "HEAD:desktop/tauri.conf.json"
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($committed)) { throw 'desktop/tauri.conf.json is not in the release commit' }
           $checkedOut = git hash-object desktop/tauri.conf.json
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($checkedOut)) { throw 'desktop/tauri.conf.json cannot be hashed' }
           if ($checkedOut -ne $committed -or $manifest.tauri_conf_blob -ne $committed) { throw 'desktop/tauri.conf.json differs from the release commit' }
           $config = Get-Content desktop/tauri.conf.json -Raw | ConvertFrom-Json
           if ($null -ne $config.build.beforeBundleCommand) { throw 'beforeBundleCommand would run code in the signing job' }

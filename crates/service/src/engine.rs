@@ -118,6 +118,10 @@ const MEDIA_EXPIRED: &str = "Selected media expired; delay protection stopped";
 /// write (e.g. to simulate a slow disk for one route).
 #[doc(hidden)]
 pub type WriteHook = Box<dyn Fn(&PacketMeta) + Send + Sync>;
+/// Hidden test seam: runs on the blocking pool before each history disk
+/// read (e.g. to hold the read of a re-anchor keyframe).
+#[doc(hidden)]
+pub type ReadHook = Arc<dyn Fn(&PacketMeta) + Send + Sync>;
 
 /// Hidden test seam: runs on the publisher task for each ingested media
 /// message (route id, message), e.g. to inject a panic in one publisher.
@@ -162,6 +166,7 @@ pub struct History {
     reporter: SharedReporter,
     reader: HistoryReader,
     index: Arc<Mutex<DiskHistory>>,
+    read_hook: Option<ReadHook>,
     /// Joined on drop so the ring file is removed before the process exits.
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -205,8 +210,13 @@ impl History {
             reporter,
             reader,
             index,
+            read_hook: None,
             worker: Some(worker),
         })
+    }
+    #[doc(hidden)]
+    pub fn set_read_hook(&mut self, hook: ReadHook) {
+        self.read_hook = Some(hook);
     }
     /// SF3: failures of the writer thread and of the shutdown are reported
     /// here as well as on stderr. The first reporter set is kept.
@@ -290,15 +300,21 @@ impl History {
             return Ok(payload);
         }
         let (reader, target) = (self.reader.clone(), meta.clone());
-        let bytes = tokio::task::spawn_blocking(move || reader.read(&target))
-            .await
-            .map_err(|_| Fault("History read was interrupted"))?
-            .map_err(|error| {
-                Fault::owned(format!(
-                    "History disk read failed ({})",
-                    history_cause(&error)
-                ))
-            })?;
+        let hook = self.read_hook.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            if let Some(hook) = hook {
+                hook(&target);
+            }
+            reader.read(&target)
+        })
+        .await
+        .map_err(|_| Fault("History read was interrupted"))?
+        .map_err(|error| {
+            Fault::owned(format!(
+                "History disk read failed ({})",
+                history_cause(&error)
+            ))
+        })?;
         // Bytes read while the packet was being overwritten are refused here.
         Ok(self
             .index()?
@@ -2993,26 +3009,27 @@ async fn wait_retry(
     let seconds = RETRY_SECONDS[(*retry).min(RETRY_SECONDS.len() - 1)];
     *retry = retry.saturating_add(1);
     let deadline = Instant::now() + Duration::from_secs(seconds);
+    // AGY recheck minor 1: a command seen here is marked unread again only
+    // on return, so a later stop still wakes this wait.
+    let mut unseen = false;
     loop {
         if stop_queued(commands, generation) {
             return Err(Fault(STOP_FAULT));
         }
-        tokio::select! {
-            _ = cancel.cancelled() => return Ok(()),
-            _ = tokio::time::sleep_until(deadline) => return Ok(()),
+        let closed = tokio::select! {
+            _ = cancel.cancelled() => true,
+            _ = tokio::time::sleep_until(deadline) => true,
             changed = commands.changed() => {
-                if changed.is_err() {
-                    return Ok(());
-                }
-                commands.mark_changed();
-                if !stop_queued(commands, generation) {
-                    // Unread until the playback handles it; wait out the rest.
-                    tokio::select! {
-                        _ = cancel.cancelled() => return Ok(()),
-                        _ = tokio::time::sleep_until(deadline) => return Ok(()),
-                    }
-                }
+                unseen |= changed.is_ok();
+                changed.is_err()
             }
+        };
+        if closed {
+            if unseen {
+                // Unread until the playback handles it.
+                commands.mark_changed();
+            }
+            return Ok(());
         }
     }
 }
@@ -3112,6 +3129,18 @@ async fn play_connected(
                     Pending::Initial => (None, 0),
                 };
                 let keyframe = service.history.read(packet.sequence).await?;
+                // AGY recheck minor 2: superseded during the read, before any
+                // configuration is sent: abandoned as before the selection,
+                // without reconnecting the destination.
+                if state.queued_transition_current(service, &route.id, generation) == Some(false) {
+                    if state.restoring_delay {
+                        return Err(PlaybackFailure::AwaitingResume);
+                    }
+                    if state.needs_anchor {
+                        state.pending = Some(state.resume_current(latest));
+                    }
+                    continue;
+                }
                 let header = parse_media(packet.type_id, &keyframe)?;
                 let cts: Vec<(u8, i64)> = header
                     .tracks
@@ -3301,17 +3330,19 @@ const TRANSITION_SUPERSEDED: &str =
 const UNANNOUNCED_CODEC: &str =
     "Destination connected before the Enhanced RTMP codec was known; reconnecting to announce it";
 
-/// Every FourCC of `header` was announced in the destination `connect`;
+/// Every FourCC of `header`, and capsEx Multitrack for a Multitrack message
+/// (AGY recheck minor 3), was announced in the destination `connect`;
 /// otherwise the connection is replaced by one that announces it.
 fn ensure_header_announced(
     announced: &EnhancedCaps,
     header: &MediaHeader,
 ) -> std::result::Result<(), PlaybackFailure> {
-    if header
-        .tracks
-        .iter()
-        .filter_map(|track| track.fourcc)
-        .any(|fourcc| !announced.announces(&fourcc))
+    if (header.multitrack && announced.caps_ex & CAPS_EX_MULTITRACK == 0)
+        || header
+            .tracks
+            .iter()
+            .filter_map(|track| track.fourcc)
+            .any(|fourcc| !announced.announces(&fourcc))
     {
         return Err(PlaybackFailure::Upstream(Fault(UNANNOUNCED_CODEC)));
     }
@@ -3748,6 +3779,49 @@ mod tests {
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(stop.await.unwrap());
+    }
+    /// AGY recheck minor 1: a stop queued after another command in the same
+    /// back-off still ends the wait at once; the other command alone stays
+    /// unread for the playback.
+    #[tokio::test]
+    async fn agy_stop_after_another_command_during_back_off_is_immediate() {
+        let (sender, mut receiver) = command_channel();
+        let cancel = CancellationToken::new();
+        let action = |revision, kind| {
+            Some(TimelineAction {
+                route_id: "custom".into(),
+                generation: 3,
+                revision,
+                kind,
+            })
+        };
+        let mut retry = RETRY_SECONDS.len();
+        let started = Instant::now();
+        let commands = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            sender.send_replace(action(8, TimelineActionKind::Live));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            sender.send_replace(action(9, TimelineActionKind::Stop));
+            sender
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_retry(&cancel, &mut retry, &mut receiver, 3),
+        )
+        .await
+        .expect("the back-off ignored a stop that followed another command");
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(commands.await.unwrap());
+
+        // A non-stop command alone is left unread for the playback.
+        let (sender, mut receiver) = command_channel();
+        let mut retry = 0;
+        sender.send_replace(action(10, TimelineActionKind::Live));
+        wait_retry(&cancel, &mut retry, &mut receiver, 3)
+            .await
+            .unwrap();
+        assert!(receiver.has_changed().unwrap());
     }
     /// AGY minor 5: an AVC end of sequence is a signal, not coded media (no
     /// clock check: encoders send it at timestamp 0).
