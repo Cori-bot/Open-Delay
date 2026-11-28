@@ -20,6 +20,8 @@ Limites connues : un flux HEVC à GOP ouvert (CRA/RASL) n'est pas décodable jus
 
 Télécharger l’[installateur Windows x64](https://github.com/Cori-bot/Open-Delay/releases/latest) depuis les releases officielles. Les fichiers `.sig`, `latest.json` et `SHA256SUMS.txt` accompagnent chaque version.
 
+Au premier lancement, Windows SmartScreen peut afficher « Windows a protégé votre ordinateur » (éditeur inconnu), car l’installateur n’a pas de certificat payant. Cliquer sur **Informations complémentaires → Exécuter quand même**. Vérifier au besoin l’empreinte du fichier avec `SHA256SUMS.txt`.
+
 Dans **Paramètres → Mises à jour**, l’application vérifie la dernière version au démarrage et permet de télécharger puis installer à votre demande. Chaque paquet est vérifié avec la clé publique embarquée ; toute sortie connectée, même hors groupe, bloque l’installation. Le moteur s’arrête proprement avant le redémarrage. Les réglages sont conservés.
 
 La signature des paquets updater est distincte du certificat d’éditeur Windows. La CI vérifie cryptographiquement la signature updater avant publication. La signature Authenticode est prévue dans le pipeline mais n’a jamais été exécutée faute de certificat : l’installateur publié n’est pas signé Authenticode. Le traitement du stream reste local ; la recherche et le téléchargement des mises à jour contactent GitHub.

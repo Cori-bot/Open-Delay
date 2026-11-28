@@ -56,7 +56,7 @@ try {
   const page=await context.newPage(); page.on('pageerror',e=>errors.push(e.message));
   await page.goto(`${origin}/?page=overlay`);
   await page.getByRole('button',{name:'Apply to source',exact:true}).waitFor();
-  await page.getByRole('button',{name:'Content & behavior'}).click();
+  await page.getByRole('tab',{name:'Content',exact:true}).click();
   await page.getByRole('textbox',{name:'Custom text'}).fill('SOURCE TEST');
   await page.getByRole('checkbox',{name:'Use my text in the badge'}).check();
   // "Match icon to text" must visibly change the icon: accent by default, the badge label colour when on.

@@ -4,7 +4,10 @@ import './SelectField.css';
 
 type SelectOption = { value: string; label: string };
 
-/** Accessible single-value select, shared by settings, onboarding and the overlay editor. */
+/**
+ * Accessible single-value select, shared by settings, onboarding and the overlay editor.
+ * Not modal: an open list never locks the page scroll or blocks the page behind it.
+ */
 export function SelectField({ label, value, options, onChange, disabled = false }: {
   label: string;
   value: string | number;
@@ -13,7 +16,7 @@ export function SelectField({ label, value, options, onChange, disabled = false 
   disabled?: boolean;
 }) {
   return (
-    <Select.Root value={String(value)} items={options} disabled={disabled} onValueChange={(next) => { if (next !== null) onChange(next); }}>
+    <Select.Root modal={false} value={String(value)} items={options} disabled={disabled} onValueChange={(next) => { if (next !== null) onChange(next); }}>
       <Select.Trigger className="select-trigger" aria-label={label}>
         <Select.Value />
         <Select.Icon className="select-icon"><ChevronDown size={16} strokeWidth={1.8} aria-hidden="true" /></Select.Icon>

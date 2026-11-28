@@ -24,6 +24,13 @@ try {
     const bounds = await popup.boundingBox();
     assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= width + 1, 'Select popup stays within the viewport');
     assert.ok(await popup.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'Select popup has no clipped horizontal content');
+    // An open list never locks the page: the body keeps its overflow and the wheel still scrolls the page.
+    await page.evaluate(() => { const spacer = document.createElement('div'); spacer.style.height = '3000px'; document.body.append(spacer); });
+    assert.notEqual(await page.evaluate(() => getComputedStyle(document.body).overflow), 'hidden', 'an open select does not lock the body');
+    await page.mouse.move(Math.min(width - 5, 300), 650); await page.mouse.wheel(0, 400);
+    await page.waitForFunction(() => window.scrollY > 0, null, { timeout: 2000 });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    if (!(await popup.isVisible())) { await trigger.focus(); await page.keyboard.press('Enter'); await popup.waitFor(); }
     await page.getByRole('option', { name: 'Deuxième choix' }).click();
     assert.equal(await page.locator('output').innerText(), 'two');
     assert.equal(await page.getByRole('combobox', { name: 'Indisponible' }).isDisabled(), true);
@@ -37,7 +44,8 @@ try {
     await page.getByRole('option', { name: 'Premier choix' }).click();
     assert.equal(await page.locator('output').innerText(), 'one');
     await page.keyboard.press('Escape');
-    assert.equal(await page.getByRole('dialog').count(), 0);
+    // The dialog plays a short exit before it is removed.
+    await page.getByRole('dialog').waitFor({ state: 'detached', timeout: 2000 });
     await page.close();
     console.log(`Select mouse, keyboard, disabled and dialog: OK (${width}px)`);
   }

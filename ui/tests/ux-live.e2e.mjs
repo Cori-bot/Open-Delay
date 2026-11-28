@@ -81,7 +81,7 @@ try {
     await setup.waitFor();
     await setup.getByRole('button', { name: 'Fermer / Close', exact: true }).click();
     await intro.locator('.command-scope').waitFor();
-    assert.match(await intro.locator('.command-scope').innerText(), /1 sortie\(s\) activée\(s\), 0 connectée\(s\)/);
+    assert.match(await intro.locator('.command-scope').innerText(), /Groupe · 0\/1 connectée\(s\)/);
     if (viewport.width === 1280) assert.match(await intro.locator('.version').innerText(), new RegExp(initial.version.replaceAll('.', '\\.')));
     assert.ok(await intro.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1), 'First-run dashboard reflows without page overflow');
     await context.close();
@@ -138,6 +138,7 @@ try {
   await page.setViewportSize({ width: 1280, height: 720 });
   const nav = page.getByRole('navigation', { name: 'Navigation principale', exact: true });
   await nav.getByRole('button', { name: 'Paramètres', exact: true }).click();
+  await page.getByRole('tab', { name: 'Raccourcis', exact: true }).click();
   const customDelay = page.getByLabel('Durée du raccourci personnalisé', { exact: true });
   await customDelay.fill('75');
   await nav.getByRole('button', { name: 'Aide', exact: true }).click();
@@ -150,18 +151,19 @@ try {
   assert.equal(await page.getByRole('dialog').count(), 0, 'Saved settings no longer block navigation');
   await page.reload();
   await nav.getByRole('button', { name: 'Paramètres', exact: true }).click();
+  await page.getByRole('tab', { name: 'Raccourcis', exact: true }).click();
   assert.equal(await customDelay.inputValue(), '75', 'Settings survive reload');
   console.log('OK REAL UX: settings draft preserved, saved to the engine and retained after reload');
 
   await nav.getByRole('button', { name: 'Overlay', exact: true }).click();
-  await page.getByRole('button', { name: 'Contenu et comportement', exact: true }).click();
+  await page.getByRole('tab', { name: 'Contenu', exact: true }).click();
   await page.getByRole('textbox', { name: 'Texte personnalisé', exact: true }).fill('TEST UX LOCAL');
   await page.getByRole('checkbox', { name: 'Utiliser mon texte dans le badge', exact: true }).check();
   await page.getByRole('button', { name: 'Appliquer à la source', exact: true }).click();
   await page.getByText('Réglages appliqués à la source liée.', { exact: true }).waitFor();
   assert.equal(JSON.parse(await readFile(path.join(dataDir, 'overlay.json'), 'utf8')).text, 'TEST UX LOCAL');
   await page.reload();
-  await page.getByRole('button', { name: 'Contenu et comportement', exact: true }).click();
+  await page.getByRole('tab', { name: 'Contenu', exact: true }).click();
   assert.equal(await page.getByRole('textbox', { name: 'Texte personnalisé', exact: true }).inputValue(), 'TEST UX LOCAL');
   const source = watch(await context.newPage());
   await source.goto(`${origin}/overlay?managed=true`);
