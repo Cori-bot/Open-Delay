@@ -21,9 +21,73 @@ Prérequis : Stream Deck 7.1 ou supérieur, Windows 10 ou supérieur. Le runtime
 
 Chaque démarrage du moteur a un nouvel identifiant d'instance (`instance_id`), même sur le même port et avec le même processus. Quand le plugin voit un autre identifiant, reçoit un refus de jeton ou trouve un autre processus dans `runtime.json`, il oublie la session, l'état affiché et les capacités du moteur précédent, puis ouvre une nouvelle session. Pendant ce temps, les touches affichent `...` : un état de l'ancien moteur n'est jamais présenté comme actuel. Aucune action de votre part n'est nécessaire.
 
-## 3. Actions
+## 3. Ce que fait chaque touche
 
-Libellés de l'application Stream Deck (en anglais dans le manifeste du plugin) :
+Chaque touche affiche son pictogramme, son nom (en français si Stream Deck est en français) et, en bas, l'état réel du stream (voir [Lire les touches](#5-lire-les-touches)). Une touche active passe en fond clair.
+
+Rappel : avec un délai de 30 s, vos spectateurs voient ce que vous faisiez il y a 30 s. Les secondes « en attente » sont celles que vous avez déjà jouées et qu'ils n'ont pas encore vues.
+
+### Délai (Set Delay)
+
+- **Quand j'appuie :** le délai réglé sur la touche (15 s par défaut) est demandé.
+- **Ce que voient les spectateurs :**
+  - *Depuis le direct* : en mode Overlay, l'overlay s'affiche pendant que le délai se construit (autant de secondes que le délai), puis le différé commence. En mode Instant, le délai est appliqué tout de suite à partir de l'historique déjà enregistré (s'il n'y en a pas assez, il se prépare d'abord) : les spectateurs revoient les dernières secondes.
+  - *Délai plus long que l'actuel* : en mode Overlay, le supplément se construit derrière l'overlay et rien de déjà vu n'est rediffusé. En mode Instant, il est appliqué tout de suite : les spectateurs revoient les secondes ajoutées.
+  - *Délai plus court* : l'image saute en avant de la différence ; ces secondes ne sont jamais diffusées.
+- **Quand l'utiliser :** avant une partie, une file d'attente ou tout moment où vous voulez que les spectateurs aient du retard sur vous.
+- Réglé à **0**, la touche fait la même chose que **Direct**.
+
+### Direct (Go Live)
+
+- **Quand j'appuie :** retour au direct, en douceur. Annule aussi une préparation de délai en cours.
+- **Ce que voient les spectateurs :** le différé continue quelques instants, jusqu'à la prochaine image clé du direct (au plus l'intervalle d'images clés réglé dans OBS, 2 s conseillées), puis l'image saute au direct. Les secondes encore en attente ne sont jamais diffusées.
+- **Quand l'utiliser :** fin de partie, retour au chat en temps réel.
+
+### Basculer (Toggle Delay)
+
+- **Quand j'appuie :** si vous êtes en direct, active le délai réglé sur la touche ; si un délai est actif, revient au direct.
+- **Ce que voient les spectateurs :** exactement comme **Délai** puis **Direct**.
+- **Quand l'utiliser :** une seule touche pour entrer et sortir du différé. Si la touche ne répond pas, vérifiez l'état avant de réappuyer : le plugin ne renvoie jamais un second appui tout seul.
+
+### État (Status)
+
+- **Quand j'appuie :** rien n'est envoyé. La touche ne fait qu'afficher l'état réel : `LIVE`, `30s`, `40%` pendant la préparation, `REC` en reconnexion, etc.
+- **Ce que voient les spectateurs :** rien ne change.
+- **Quand l'utiliser :** posez-la à côté des autres pour vérifier d'un coup d'œil que le délai est vraiment actif.
+
+### Couper (Dump)
+
+- **Quand j'appuie :** les N prochaines secondes du différé (5 s par défaut, réglable sur la touche) sont supprimées.
+- **Ce que voient les spectateurs :** l'image saute en avant de N secondes (arrondi à l'image clé suivante, donc parfois un peu plus). Ce passage n'est jamais diffusé. Vous restez en différé :
+  - en mode Instant, le délai baisse de N secondes et reste ainsi (appuyez sur **Délai** pour le remonter) ;
+  - en mode Overlay, le délai d'origine se reconstruit ensuite derrière l'overlay.
+- **Quand l'utiliser :** retirer un moment précis (information personnelle à l'écran, mauvaise manip) sans quitter le différé.
+- **Refusée** (triangle d'alerte) sans délai actif, pendant une bascule ou une reconnexion, ou si N atteint le délai : utilisez alors **Panique**.
+
+### Panique (Panic)
+
+- **Quand j'appuie :** retour immédiat au direct, sans plus rien envoyer du différé.
+- **Ce que voient les spectateurs :** le stream se fige (2 à 10 s au plus, le temps de la prochaine image clé du direct), puis le direct reprend. **Tout ce qui attendait dans le différé est abandonné** : avec 30 s de délai, ces 30 s ne seront jamais diffusées, pas même une image.
+- **Quand l'utiliser :** urgence, quand rien de ce que vous venez de faire ne doit sortir.
+- Différence avec **Direct** : Direct laisse passer encore un court morceau du différé avant de basculer ; Panique ne laisse rien passer.
+
+### Récapitulatif
+
+| Touche | Délai après l'appui | Contenu jamais diffusé | Image chez les spectateurs |
+|---|---|---|---|
+| Délai (plus long) | Nouveau délai | Aucun | Overlay pendant la construction (Overlay) ou secondes revues (Instant) |
+| Délai (plus court) | Nouveau délai | La différence | Saut en avant |
+| Direct | 0 | Les secondes en attente | Saut au direct à l'image clé |
+| Basculer | Délai réglé ou 0 | Comme Délai ou Direct | Comme Délai ou Direct |
+| État | Inchangé | Aucun | Inchangée |
+| Couper N s | Délai − N (Instant) ou reconstruit (Overlay) | N secondes | Saut en avant de N s |
+| Panique | 0 | Tout le différé en attente | Image figée 2 à 10 s, puis direct |
+
+Dans l'application, les mêmes explications s'affichent en infobulle au survol (ou au focus clavier) des boutons **Couper**, **Panique** et **Revenir au direct** de la régie, et la page **Stream Deck** les présente touche par touche.
+
+## 4. Référence des actions
+
+Référence technique. Dans la liste des actions de Stream Deck, les noms sont en anglais (manifeste du plugin) ; sur les touches, le libellé suit la langue de Stream Deck :
 
 | Action | Effet | Réglages de la touche |
 |---|---|---|
@@ -43,7 +107,7 @@ Libellés de l'application Stream Deck (en anglais dans le manifeste du plugin) 
 
 La page **Stream Deck** de l'application présente ces actions sur un aperçu interactif. C'est une démonstration locale : elle n'envoie aucune commande et ne détecte pas le matériel.
 
-## 4. Lire les touches
+## 5. Lire les touches
 
 | Titre | Signification |
 |---|---|
