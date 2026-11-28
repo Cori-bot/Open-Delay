@@ -162,32 +162,346 @@ async fn session_auth_origin_and_overlay_redaction() {
     }
 }
 
+/// AGY-I11: saturating the public quota (health, unauthenticated) never
+/// blocks the desktop window's controls: the CORS preflight WebView2 sends
+/// before `POST /api/v1/commands` (it carries no token) is not charged to it.
 #[tokio::test]
 async fn unauthenticated_rate_limit_cannot_exhaust_control_commands() {
     let dir = tempfile::tempdir().unwrap();
     let s = local_service(dir.path());
     let router = api::router(s);
+    let mut limited = false;
     for _ in 0..150 {
-        let _ = router
+        let response = router
             .clone()
-            .oneshot(
-                request("/api/v1/overlay-status")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(request("/api/v1/health").body(Body::empty()).unwrap())
             .await
             .unwrap();
+        limited |= response.status() == StatusCode::TOO_MANY_REQUESTS;
     }
-    let response = router
+    assert!(limited, "the public quota must be saturated for this test");
+    let preflight = router
+        .clone()
         .oneshot(
-            request("/api/v1/routes")
-                .header("X-OpenDelay-Token", "test-token")
+            request("/api/v1/commands")
+                .method("OPTIONS")
+                .header("Origin", TAURI)
+                .header("Access-Control-Request-Method", "POST")
+                .header(
+                    "Access-Control-Request-Headers",
+                    "content-type,x-opendelay-token",
+                )
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(preflight.headers()["Access-Control-Allow-Origin"], TAURI);
+    assert!(preflight.headers()["Access-Control-Allow-Headers"]
+        .to_str()
+        .unwrap()
+        .contains("X-OpenDelay-Token"));
+    assert!(preflight.headers().contains_key("Access-Control-Max-Age"));
+    let response = router
+        .clone()
+        .oneshot(
+            authenticated("/api/v1/commands")
+                .method("POST")
+                .header("Origin", TAURI)
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"id":"i11","action":"panic"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    let response = router
+        .oneshot(authenticated("/api/v1/routes").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+const TAURI: &str = "http://tauri.localhost";
+
+/// AGY-I10: a refusal answered by the guard (401 stale token, 429 quota,
+/// 204 preflight) to an allowed origin carries CORS, or WebView2/fetch hides
+/// it behind a `TypeError` and the window never renews its session; every
+/// guard answer carries the security headers.
+#[tokio::test]
+async fn agy_i10_guard_refusals_carry_cors_and_security_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = api::router(local_service(dir.path()));
+    let secured = |response: &axum::response::Response, what: &str| {
+        let headers = response.headers();
+        assert_eq!(headers["Cache-Control"], "no-store", "{what}");
+        assert_eq!(headers["X-Content-Type-Options"], "nosniff", "{what}");
+        assert_eq!(headers["X-Frame-Options"], "DENY", "{what}");
+        assert!(
+            headers.contains_key("Content-Security-Policy"),
+            "{what}: no CSP"
+        );
+    };
+    let stale = router
+        .clone()
+        .oneshot(
+            request("/api/v1/status")
+                .header("Origin", TAURI)
+                .header("X-OpenDelay-Token", "token-of-a-previous-engine")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(stale.headers()["Access-Control-Allow-Origin"], TAURI);
+    secured(&stale, "401");
+    let preflight = router
+        .clone()
+        .oneshot(
+            request("/api/v1/status")
+                .method("OPTIONS")
+                .header("Origin", TAURI)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    secured(&preflight, "204 preflight");
+    let mut limited = None;
+    for _ in 0..150 {
+        let response = router
+            .clone()
+            .oneshot(
+                request("/api/v1/health")
+                    .header("Origin", TAURI)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            limited = Some(response);
+            break;
+        }
+    }
+    let limited = limited.expect("the public quota must refuse");
+    assert_eq!(limited.headers()["Access-Control-Allow-Origin"], TAURI);
+    secured(&limited, "429");
+    // A refused origin gets no CORS grant, but the security headers.
+    let foreign = router
+        .oneshot(
+            request("/api/v1/status")
+                .header("Origin", "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+    assert!(!foreign
+        .headers()
+        .contains_key("Access-Control-Allow-Origin"));
+    secured(&foreign, "403");
+}
+
+/// AGY-I12: an unknown command field (a typo of `route_ids`, `delay` for
+/// `delay_ms`) is refused instead of widening the command to every route or
+/// applying the default delay.
+#[tokio::test]
+async fn agy_i12_unknown_command_fields_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let before = service.lock_controller().snapshot();
+    for (body, field) in [
+        (
+            r#"{"id":"1","action":"panic","route_id":["twitch"]}"#,
+            "route_id",
+        ),
+        (
+            r#"{"id":"2","action":"toggle_delay","delay":60000}"#,
+            "delay",
+        ),
+        (r#"{"id":"3","action":"go_live","seconds":5}"#, "seconds"),
+    ] {
+        let (status, _, value) = send(&app, "POST", "/api/v1/commands", JSON, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {value}");
+        assert_eq!(value["reason"], "invalid_command", "{body}");
+        assert!(
+            value["detail"].as_str().is_some_and(|d| d.contains(field)),
+            "{value}"
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(service.lock_controller().snapshot()).unwrap(),
+        serde_json::to_value(before).unwrap(),
+        "nothing executed"
+    );
+    // Documented shapes stay accepted, `route_ids: null` included.
+    for body in [
+        r#"{"id":"4","action":"toggle_delay"}"#,
+        r#"{"id":"5","action":"go_live","route_ids":null}"#,
+        r#"{"id":"6","action":"dump","seconds":2,"route_ids":["twitch"]}"#,
+        r#"{"id":"7","action":"set_mode","mode":"overlay"}"#,
+    ] {
+        let (status, _, value) = send(&app, "POST", "/api/v1/commands", JSON, body).await;
+        assert_eq!(status, StatusCode::OK, "{body}: {value}");
+    }
+}
+
+/// AGY minor 2: an empty `If-Match` or body `revision` is a stale revision
+/// (409), a non-string `revision` a malformed body (400); neither turns into
+/// an unconditional write.
+#[tokio::test]
+async fn agy_m2_empty_or_mistyped_revisions_are_not_unconditional() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let config = service.lock_controller().config().clone();
+    let mut body = api_preferences(&config.preferences);
+    body["buffer_ms"] = 5000.into();
+    for if_match in ["", "\"\""] {
+        let response = app
+            .clone()
+            .oneshot(
+                authenticated("/api/v1/preferences")
+                    .method("POST")
+                    .header("Content-Type", "application/json")
+                    .header("If-Match", if_match)
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::CONFLICT,
+            "If-Match {if_match:?}"
+        );
+    }
+    let mut empty = body.clone();
+    empty["revision"] = "".into();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/preferences",
+        JSON,
+        &empty.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    for revision in [
+        serde_json::json!(5),
+        serde_json::json!(null),
+        serde_json::json!({}),
+    ] {
+        let mut mistyped = body.clone();
+        mistyped["revision"] = revision.clone();
+        let (status, _, value) = send(
+            &app,
+            "POST",
+            "/api/v1/preferences",
+            JSON,
+            &mistyped.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{revision}: {value}");
+        assert_eq!(value["reason"], "invalid_body");
+    }
+    assert_eq!(
+        service.lock_controller().config(),
+        &config,
+        "nothing written"
+    );
+}
+
+/// AGY minor 3: an unreadable `overlay.json` is moved aside with a visible
+/// warning instead of preventing the whole engine from starting.
+#[tokio::test]
+async fn agy_m3_invalid_overlay_settings_do_not_block_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let invalid = b"{ not overlay settings";
+    std::fs::write(dir.path().join("overlay.json"), invalid).unwrap();
+    let running = start(
+        test_start_config(),
+        dir.path().join("config.json"),
+        dir.path().into(),
+        dir.path().into(),
+    )
+    .await
+    .unwrap();
+    let backup = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("overlay.json.bad-")
+        })
+        .expect("invalid overlay settings moved aside");
+    assert_eq!(std::fs::read(backup.path()).unwrap(), invalid);
+    let logged = messages(&running.service.diagnostics);
+    assert!(
+        logged
+            .iter()
+            .any(|m| m.starts_with("warning") && m.contains("Overlay settings")),
+        "{logged:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(15), running.stop())
+        .await
+        .unwrap();
+}
+
+/// AGY minor 3: an overlay save stuck on the disk holds no blocking-pool
+/// thread and no lock the overlay readers need: OBS polling keeps answering
+/// and history reads (`spawn_blocking`) are not starved.
+#[test]
+fn agy_m3_stuck_overlay_save_starves_neither_readers_nor_the_blocking_pool() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let service = local_service(dir.path());
+        let app = api::router(service.clone());
+        // Hook: holding the write gate simulates a save stuck in `sync_all`.
+        let gate = service.overlay.lock().unwrap().write_gate();
+        let stuck = gate.lock().await;
+        let config = serde_json::json!({"theme":"minimal","color":"purple","position":"top-right","badgeSize":"s","popupSize":"m","radius":64,"text":"","badge":true,"popup":true,"icon":true,"circleIcon":false,"iconMatchText":false,"hideLive":false,"instantLive":false,"liveGreen":false,"motion":true,"overrideBadgeText":false,"lang":"fr"});
+        let save = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                send(&app, "POST", "/api/v1/overlay-control", JSON, &config.to_string()).await
+            })
+        };
+        for _ in 0..4 {
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                app.clone()
+                    .oneshot(request("/api/v1/overlay-status").body(Body::empty()).unwrap()),
+            )
+            .await
+            .expect("overlay-status waited for the stuck save")
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let read =
+            tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| 42)).await;
+        assert!(matches!(read, Ok(Ok(42))), "blocking pool starved");
+        drop(stuck);
+        let (status, _, value) = tokio::time::timeout(Duration::from_secs(5), save)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["config"]["theme"], "minimal");
+    });
 }
 
 /// SR5: overlay-status (polled by the OBS overlay) has its own quota: a burst

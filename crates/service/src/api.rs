@@ -148,10 +148,47 @@ fn token_matches(given: Option<&str>, token: &str) -> bool {
     })
 }
 
+/// AGY-I10: every answer, the guard's own refusals included (`401` stale
+/// token, `429`, `403`, the `204` preflight), carries the security headers,
+/// and CORS for an allowed `Origin`: without it WebView2/fetch hides a `401`
+/// behind a `TypeError` and the window never renews its session.
 async fn guard(
     State(state): State<Guard>,
     request: axum::extract::Request,
     next: Next,
+) -> Response {
+    let port = state.service.api_port;
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_owned);
+    let mut response = admit(&state, request, next, origin.as_deref()).await;
+    if origin.as_deref().is_some_and(|o| allowed_origin(o, port)) {
+        cors(&mut response, origin.as_deref());
+    }
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        "X-Content-Type-Options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(SERVED_CSP),
+    );
+    response
+}
+
+/// How long a browser may reuse a preflight answer (Chromium caps it at 2 h).
+const PREFLIGHT_MAX_AGE: &str = "600";
+
+async fn admit(
+    state: &Guard,
+    request: axum::extract::Request,
+    next: Next,
+    origin: Option<&str>,
 ) -> Response {
     let port = state.service.api_port;
     let host = request
@@ -162,12 +199,7 @@ async fn guard(
     if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
         return failure(StatusCode::FORBIDDEN, "Invalid local host");
     }
-    let origin = request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|h| h.to_str().ok())
-        .map(str::to_owned);
-    if origin.as_deref().is_some_and(|o| !allowed_origin(o, port)) {
+    if origin.is_some_and(|o| !allowed_origin(o, port)) {
         return failure(StatusCode::FORBIDDEN, "Origin is not permitted");
     }
     if request.uri().path().starts_with("/api/")
@@ -182,6 +214,17 @@ async fn guard(
             StatusCode::FORBIDDEN,
             "Cross-site local API access is not permitted",
         );
+    }
+    // AGY-I11: a preflight carries no token by specification and does no
+    // work (a constant `204`): it is not charged to any quota, so saturating
+    // the public one cannot cancel the window's authenticated commands.
+    if request.method() == Method::OPTIONS {
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        response.headers_mut().insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static(PREFLIGHT_MAX_AGE),
+        );
+        return response;
     }
     if request.uri().path().starts_with("/api/") {
         let authenticated = token_matches(
@@ -226,7 +269,7 @@ async fn guard(
             "Session requires an explicit local Origin",
         );
     }
-    if path.starts_with("/api/") && !public && request.method() != Method::OPTIONS {
+    if path.starts_with("/api/") && !public {
         let token = request
             .headers()
             .get("X-OpenDelay-Token")
@@ -235,28 +278,7 @@ async fn guard(
             return failure(StatusCode::UNAUTHORIZED, "Invalid session token");
         }
     }
-    if request.method() == Method::OPTIONS {
-        let mut response = StatusCode::NO_CONTENT.into_response();
-        cors(&mut response, origin.as_deref());
-        return response;
-    }
-    let mut response = next.run(request).await;
-    cors(&mut response, origin.as_deref());
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response.headers_mut().insert(
-        "X-Content-Type-Options",
-        HeaderValue::from_static("nosniff"),
-    );
-    response
-        .headers_mut()
-        .insert("X-Frame-Options", HeaderValue::from_static("DENY"));
-    response.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(SERVED_CSP),
-    );
-    response
+    next.run(request).await
 }
 
 /// Applied to every engine response (dock UI, OBS overlay, API). Same-origin only:
@@ -379,42 +401,21 @@ async fn shutdown(
 struct OverlayQuery {
     viewer: Option<String>,
 }
-// Disk writes and every acquisition of the visual-control mutex stay off Tokio's
-// worker threads, including readers waiting behind an in-progress atomic save.
-async fn access_overlay<F>(
+// AGY minor 3: the visual-control mutex is only held for in-memory work (a
+// save writes the disk outside it), so readers take it directly instead of
+// occupying a blocking-pool thread behind a save stuck in `sync_all`.
+fn access_overlay<T>(
     service: &Service,
-    work: F,
-) -> Result<crate::overlay::ControlSnapshot, (StatusCode, &'static str)>
-where
-    F: FnOnce(
-            &mut crate::overlay::OverlayControl,
-        ) -> Result<crate::overlay::ControlSnapshot, (StatusCode, &'static str)>
-        + Send
-        + 'static,
-{
-    let context = service.clone();
-    match tokio::task::spawn_blocking(move || {
-        let mut control = context.overlay.lock().map_err(|_| {
-            context.record("error", "Overlay control lock was poisoned");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Overlay controls unavailable",
-            )
-        })?;
-        work(&mut control)
-    })
-    .await
-    {
-        Ok(Ok(snapshot)) => Ok(snapshot),
-        Ok(Err(error)) => Err(error),
-        Err(error) => {
-            service.record("error", &format!("Overlay operation interrupted: {error}"));
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Overlay operation interrupted",
-            ))
-        }
-    }
+    work: impl FnOnce(&mut crate::overlay::OverlayControl) -> Result<T, (StatusCode, &'static str)>,
+) -> Result<T, (StatusCode, &'static str)> {
+    let mut control = service.overlay.lock().map_err(|_| {
+        service.record("error", "Overlay control lock was poisoned");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Overlay controls unavailable",
+        )
+    })?;
+    work(&mut control)
 }
 fn overlay_response(
     result: Result<crate::overlay::ControlSnapshot, (StatusCode, &'static str)>,
@@ -425,7 +426,7 @@ fn overlay_response(
     }
 }
 async fn overlay_control(State(service): State<Service>) -> Response {
-    overlay_response(access_overlay(&service, |control| Ok(control.snapshot())).await)
+    overlay_response(access_overlay(&service, |control| Ok(control.snapshot())))
 }
 async fn save_overlay_control(
     State(service): State<Service>,
@@ -438,18 +439,39 @@ async fn save_overlay_control(
     if let Err(error) = config.validate() {
         return failure(StatusCode::BAD_REQUEST, error);
     }
-    overlay_response(
-        access_overlay(&service, move |control| {
-            control.save(config).map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Cannot save overlay settings; previous settings are still active",
-                )
-            })?;
+    const NOT_SAVED: (StatusCode, &str) = (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Cannot save overlay settings; previous settings are still active",
+    );
+    let target = access_overlay(&service, |control| {
+        Ok((control.write_gate(), control.path().to_owned()))
+    });
+    let (gate, path) = match target {
+        Ok(target) => target,
+        Err((status, message)) => return failure(status, message),
+    };
+    // Saves are serialised by an async gate: a write stuck on the disk holds
+    // neither the state mutex nor a waiting thread per queued save.
+    let _writing = gate.lock().await;
+    let written = {
+        let config = config.clone();
+        tokio::task::spawn_blocking(move || crate::overlay::write(&path, &config)).await
+    };
+    let result = match written {
+        Ok(Ok(())) => access_overlay(&service, move |control| {
+            control.install(config);
             Ok(control.snapshot())
-        })
-        .await,
-    )
+        }),
+        Ok(Err(error)) => {
+            service.record("error", &format!("Cannot save overlay settings: {error}"));
+            Err(NOT_SAVED)
+        }
+        Err(error) => {
+            service.record("error", &format!("Overlay save interrupted: {error}"));
+            Err(NOT_SAVED)
+        }
+    };
+    overlay_response(result)
 }
 async fn test_overlay(
     State(service): State<Service>,
@@ -459,15 +481,12 @@ async fn test_overlay(
         Ok(Json(request)) => request,
         Err(rejection) => return bad_body(rejection, INVALID_BODY),
     };
-    overlay_response(
-        access_overlay(&service, move |control| {
-            control
-                .test(request)
-                .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
-            Ok(control.snapshot())
-        })
-        .await,
-    )
+    overlay_response(access_overlay(&service, move |control| {
+        control
+            .test(request)
+            .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+        Ok(control.snapshot())
+    }))
 }
 async fn overlay_status(
     State(service): State<Service>,
@@ -485,9 +504,7 @@ async fn overlay_status(
             control.heartbeat();
         }
         Ok(control.snapshot())
-    })
-    .await
-    {
+    }) {
         Ok(control) => control,
         Err((status, message)) => return failure(status, message),
     };
@@ -541,10 +558,22 @@ async fn overlay_status(
 }
 async fn command(
     State(service): State<Service>,
-    body: Result<Json<Command>, JsonRejection>,
+    body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let command = match body {
-        Ok(Json(command)) => command,
+    // AGY-I12: an unknown field (`route_id`, `delay`) is refused like RR8,
+    // never dropped (it would widen the command to every route).
+    let command: Command = match body {
+        Ok(Json(body)) => match strict_body(body, &[], "command") {
+            Ok(command) => command,
+            Err(detail) => {
+                return malformed(
+                    StatusCode::BAD_REQUEST,
+                    INVALID_COMMAND,
+                    "Request body is not valid",
+                    detail,
+                )
+            }
+        },
         Err(rejection) => return bad_body(rejection, INVALID_COMMAND),
     };
     let result = service.execute_and_persist(command).await;
@@ -703,26 +732,31 @@ async fn preferences(State(service): State<Service>) -> Response {
     response
 }
 /// The revision a client based its write on: `If-Match` first, then a `revision`
-/// field in the body. `None` (or `If-Match: *`) keeps the unconditional write that
-/// older clients and the Stream Deck plugin rely on.
-fn expected_revision(headers: &axum::http::HeaderMap, body: &Value) -> Option<String> {
-    let header = headers
-        .get(header::IF_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
-            value
-                .trim()
-                .trim_start_matches("W/")
-                .trim_matches('"')
-                .to_owned()
-        });
-    header
-        .or_else(|| {
-            body.get("revision")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .filter(|revision| revision != "*" && !revision.is_empty())
+/// field in the body. `Ok(None)` (no revision, or `If-Match: *`) keeps the
+/// unconditional write that older clients and the Stream Deck plugin rely on.
+/// AGY minor 2: an empty revision is compared (a stale write, `409`), and a
+/// `revision` that is not a string is a malformed body.
+fn expected_revision(
+    headers: &axum::http::HeaderMap,
+    body: &Value,
+) -> Result<Option<String>, String> {
+    if let Some(value) = headers.get(header::IF_MATCH) {
+        let value = value
+            .to_str()
+            .map_err(|_| "If-Match is not a valid revision".to_owned())?
+            .trim();
+        if value == "*" {
+            return Ok(None);
+        }
+        return Ok(Some(
+            value.trim_start_matches("W/").trim_matches('"').to_owned(),
+        ));
+    }
+    match body.get("revision") {
+        None => Ok(None),
+        Some(Value::String(revision)) => Ok(Some(revision.clone())),
+        Some(_) => Err("Invalid preferences: revision must be a string".into()),
+    }
 }
 async fn save_preferences(
     State(service): State<Service>,
@@ -733,7 +767,10 @@ async fn save_preferences(
         Ok(Json(body)) => body,
         Err(rejection) => return bad_body(rejection, INVALID_BODY),
     };
-    let expected = expected_revision(&headers, &body);
+    let expected = match expected_revision(&headers, &body) {
+        Ok(expected) => expected,
+        Err(detail) => return invalid_body(detail),
+    };
     let preferences: Preferences =
         match strict_body(body, &["revision", "lan_secret"], "preferences") {
             // SEC2: this write never sets the LAN secret (`POST /api/v1/lan/regenerate`

@@ -882,6 +882,8 @@ async fn start_with_config(
     history.set_reporter(Arc::new(move |level, message| {
         push_diagnostic(&history_log, level, message)
     }));
+    let (overlay_control, overlay_warning) =
+        overlay::OverlayControl::load_recovering(data_dir.join("overlay.json"));
     let service = Service {
         controller: Arc::new(Mutex::new(controller)),
         history: Arc::new(history),
@@ -893,9 +895,7 @@ async fn start_with_config(
         shutdown: CancellationToken::new(),
         api_port: api_addr.port(),
         rtmp_port: rtmp_addr.port(),
-        overlay: Arc::new(Mutex::new(overlay::OverlayControl::load(
-            data_dir.join("overlay.json"),
-        )?)),
+        overlay: Arc::new(Mutex::new(overlay_control)),
         diagnostics,
         lan: Arc::new(LanState::new(lan_bound)),
         twitch: Default::default(),
@@ -911,6 +911,10 @@ async fn start_with_config(
     if let Some(warning) = warning {
         eprintln!("{CONFIG_WARNING_PREFIX}{warning}");
         service.record("warning", &format!("{CONFIG_WARNING_PREFIX}{warning}"));
+    }
+    if let Some(warning) = overlay_warning {
+        eprintln!("{warning}");
+        service.record("warning", &warning);
     }
     if let Some(orphans) = orphans {
         let message = format!(

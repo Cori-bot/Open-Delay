@@ -15,7 +15,7 @@ use std::{
 const CPU_WINDOW: Duration = Duration::from_secs(10);
 /// Shorter spans are too noisy to report: `cpu_percent` stays `null`.
 const MIN_CPU_SPAN: Duration = Duration::from_millis(250);
-/// Samples closer than this replace the newest one (bounds the window).
+/// Measurements closer than this to the newest sample are not stored.
 const SAMPLE_SPACING: Duration = Duration::from_millis(500);
 const MAX_SAMPLES: usize = 64;
 
@@ -72,16 +72,17 @@ impl ProcessMetrics {
         let cores = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1);
-        let (cpu_percent, cpu_window_ms) = match process_cpu_time() {
-            Some(cpu) => self.cpu_share(
-                Sample {
+        // AGY-I13: the clock and the CPU time are read under the samples lock,
+        // so two requests never record them out of order.
+        let (cpu_percent, cpu_window_ms) = self.cpu_share(
+            || {
+                process_cpu_time().map(|cpu| Sample {
                     at: Instant::now(),
                     cpu,
-                },
-                cores,
-            ),
-            None => (None, None),
-        };
+                })
+            },
+            cores,
+        );
         Some(ProcessUsage {
             cpu_percent,
             cpu_window_ms,
@@ -90,27 +91,36 @@ impl ProcessMetrics {
         })
     }
 
-    fn cpu_share(&self, now: Sample, cores: usize) -> (Option<f64>, Option<u64>) {
+    fn cpu_share(
+        &self,
+        measure: impl FnOnce() -> Option<Sample>,
+        cores: usize,
+    ) -> (Option<f64>, Option<u64>) {
         let mut samples = self
             .samples
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match samples.back() {
-            Some(last) if now.at.saturating_duration_since(last.at) < SAMPLE_SPACING => {
-                if samples.len() > 1 {
-                    samples.pop_back();
-                }
-                samples.push_back(now);
-            }
-            _ => samples.push_back(now),
+        let Some(now) = measure() else {
+            return (None, None);
+        };
+        // AGY-I13: a measurement closer than `SAMPLE_SPACING` to the newest
+        // sample is reported but not stored, so frequent pollers never
+        // replace the samples that slide the window.
+        if samples
+            .back()
+            .is_none_or(|last| now.at.saturating_duration_since(last.at) >= SAMPLE_SPACING)
+        {
+            samples.push_back(now);
         }
         // Keep one sample at or beyond the window start as the reference.
-        while (samples.len() > 2 && now.at.saturating_duration_since(samples[1].at) >= CPU_WINDOW)
+        while (samples.len() > 1 && now.at.saturating_duration_since(samples[1].at) >= CPU_WINDOW)
             || samples.len() > MAX_SAMPLES
         {
             samples.pop_front();
         }
-        let reference = samples[0];
+        let Some(&reference) = samples.front() else {
+            return (None, None);
+        };
         let span = now.at.saturating_duration_since(reference.at);
         if span < MIN_CPU_SPAN {
             return (None, None);
@@ -202,18 +212,45 @@ mod tests {
             samples: Mutex::new(VecDeque::from([sample(base, 0, 0)])),
         };
         // Too short a span: no value.
-        assert_eq!(metrics.cpu_share(sample(base, 100, 50), 4), (None, None));
+        assert_eq!(
+            metrics.cpu_share(|| Some(sample(base, 100, 50)), 4),
+            (None, None)
+        );
         // 1 s of CPU over 2 s on 4 cores = 12.5 %.
-        let (cpu, window) = metrics.cpu_share(sample(base, 2000, 1000), 4);
+        let (cpu, window) = metrics.cpu_share(|| Some(sample(base, 2000, 1000)), 4);
         assert!((cpu.unwrap() - 12.5).abs() < 1e-9);
         assert_eq!(window, Some(2000));
         // After 30 s the window starts near 20 s, not at the engine start.
         for ms in (4000..=30000).step_by(2000) {
-            metrics.cpu_share(sample(base, ms, 1000), 4);
+            metrics.cpu_share(|| Some(sample(base, ms, 1000)), 4);
         }
-        let (cpu, window) = metrics.cpu_share(sample(base, 32000, 1000), 4);
+        let (cpu, window) = metrics.cpu_share(|| Some(sample(base, 32000, 1000)), 4);
         assert_eq!(cpu, Some(0.0));
         assert!(window.unwrap() <= 12000 && window.unwrap() >= 10000);
+        assert!(metrics.samples.lock().unwrap().len() <= MAX_SAMPLES);
+    }
+
+    /// AGY-I13: requests closer than `SAMPLE_SPACING` (several pollers) must
+    /// not freeze the reference at the engine start.
+    #[test]
+    fn agy_i13_frequent_requests_keep_a_ten_second_window() {
+        let base = Instant::now();
+        let metrics = ProcessMetrics {
+            samples: Mutex::new(VecDeque::from([sample(base, 0, 0)])),
+        };
+        let mut last = (None, None);
+        for ms in (300..=30_000).step_by(300) {
+            // 1 core busy for the first 10 s, then idle.
+            last = metrics.cpu_share(|| Some(sample(base, ms, ms.min(10_000))), 1);
+        }
+        let (cpu, window) = last;
+        let window = window.unwrap();
+        assert!(
+            (CPU_WINDOW.as_millis() as u64..=CPU_WINDOW.as_millis() as u64 + 1000)
+                .contains(&window),
+            "window {window} ms"
+        );
+        assert_eq!(cpu, Some(0.0));
         assert!(metrics.samples.lock().unwrap().len() <= MAX_SAMPLES);
     }
 

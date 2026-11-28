@@ -198,6 +198,9 @@ async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
                 if response.len() > limit {
                     return Err(IngestError::TooLarge);
                 }
+                if let Some(done) = framed_body(&response) {
+                    return done;
+                }
             }
             // A TLS peer closing without close_notify: the framing check
             // below still refuses a truncated body.
@@ -206,6 +209,24 @@ async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     decode_response(&response)
+}
+
+/// AGY minor 8: the answer once its framing (`Content-Length`, or the last
+/// chunk) says it is complete, without waiting for the peer to close; `None`
+/// while more bytes are needed or only EOF can end the body.
+fn framed_body(response: &[u8]) -> Option<Result<Vec<u8>, IngestError>> {
+    let end = response.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&response[..end]).to_ascii_lowercase();
+    let framed = head.split("\r\n").skip(1).any(|line| {
+        line.starts_with("content-length:")
+            || line.starts_with("transfer-encoding:") && line.contains("chunked")
+    });
+    match decode_response(response) {
+        // Truncated framing: keep reading.
+        Err(IngestError::Invalid) => None,
+        Ok(_) if !framed => None,
+        done => Some(done),
+    }
 }
 
 fn decode_response(response: &[u8]) -> Result<Vec<u8>, IngestError> {
@@ -401,6 +422,27 @@ mod tests {
             Err(IngestError::Invalid)
         );
         assert_eq!(parse_ingests(b"<html>"), Err(IngestError::Invalid));
+    }
+
+    /// AGY minor 8: a framed answer (`Content-Length` or chunked end) is
+    /// complete without EOF, behind a proxy that ignores `Connection: close`.
+    #[tokio::test]
+    async fn agy_m8_framed_answer_completes_without_eof() {
+        for answer in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"[..],
+        ] {
+            let (client, mut server) = tokio::io::duplex(64 * 1024);
+            server.write_all(answer).await.unwrap();
+            let body = tokio::time::timeout(
+                Duration::from_secs(1),
+                http_get(client, "127.0.0.1", "/ingests"),
+            )
+            .await
+            .expect("waited for EOF after a complete answer");
+            assert_eq!(body.unwrap(), b"abc");
+            drop(server);
+        }
     }
 
     #[test]

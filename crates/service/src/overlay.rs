@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -103,25 +104,73 @@ pub struct OverlayControl {
     test: Option<(OverlayTest, Instant)>,
     last_source: Option<Instant>,
     path: PathBuf,
+    /// AGY minor 3: serialises saves while the disk write runs outside the
+    /// state mutex (waiting on it holds no thread).
+    writing: Arc<tokio::sync::Mutex<()>>,
 }
 impl OverlayControl {
     pub fn load(path: PathBuf) -> Result<Self, crate::Error> {
         let config = match std::fs::read(&path) {
-            Ok(bytes) => {
-                let value: OverlayConfig = serde_json::from_slice(&bytes)?;
-                value.validate()?;
-                Some(value)
-            }
+            Ok(bytes) => Some(parse(&bytes)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        Ok(Self {
+        Ok(Self::with(config, path))
+    }
+    /// AGY minor 3: like `load`, but invalid settings never prevent the
+    /// engine from starting: the file is moved aside and the defaults are
+    /// used, with the warning to report.
+    pub fn load_recovering(path: PathBuf) -> (Self, Option<String>) {
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::with(None, path), None)
+            }
+            Err(e) => {
+                let warning = format!(
+                    "Overlay settings could not be read ({e}); default overlay settings are used for this session"
+                );
+                return (Self::with(None, path), Some(warning));
+            }
+        };
+        match parse(&bytes) {
+            Ok(config) => (Self::with(Some(config), path), None),
+            Err(error) => {
+                let mut name = path
+                    .file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_else(|| "overlay.json".into());
+                name.push(format!(".bad-{}", uuid::Uuid::new_v4().simple()));
+                let backup = path.with_file_name(name);
+                let warning = match std::fs::rename(&path, &backup) {
+                    Ok(()) => format!(
+                        "Overlay settings were invalid ({error}); they were moved to {} and the defaults are used",
+                        backup.display()
+                    ),
+                    Err(rename) => format!(
+                        "Overlay settings were invalid ({error}) and could not be moved aside ({rename}); the defaults are used for this session"
+                    ),
+                };
+                (Self::with(None, path), Some(warning))
+            }
+        }
+    }
+    fn with(config: Option<OverlayConfig>, path: PathBuf) -> Self {
+        Self {
             config,
             revision: 0,
             test: None,
             last_source: None,
             path,
-        })
+            writing: Arc::default(),
+        }
+    }
+    /// The gate a save holds across its disk write (test hook as well).
+    pub fn write_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.writing.clone()
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
     }
     pub fn heartbeat(&mut self) {
         self.last_source = Some(Instant::now());
@@ -145,10 +194,14 @@ impl OverlayControl {
     }
     pub fn save(&mut self, config: OverlayConfig) -> Result<(), crate::Error> {
         config.validate()?;
-        save_atomic(&self.path, &serde_json::to_vec_pretty(&config)?)?;
+        write(&self.path, &config)?;
+        self.install(config);
+        Ok(())
+    }
+    /// Activates settings already written by `write`.
+    pub fn install(&mut self, config: OverlayConfig) {
         self.config = Some(config);
         self.revision = self.revision.wrapping_add(1);
-        Ok(())
     }
     pub fn test(&mut self, request: TestRequest) -> Result<(), &'static str> {
         if request.delay_ms > 600000 {
@@ -173,6 +226,17 @@ impl OverlayControl {
         };
         Ok(())
     }
+}
+fn parse(bytes: &[u8]) -> Result<OverlayConfig, crate::Error> {
+    let value: OverlayConfig = serde_json::from_slice(bytes)?;
+    value.validate()?;
+    Ok(value)
+}
+/// Writes validated settings atomically (blocking; callers keep it off the
+/// state mutex and off Tokio's workers).
+pub fn write(path: &Path, config: &OverlayConfig) -> Result<(), crate::Error> {
+    config.validate()?;
+    save_atomic(path, &serde_json::to_vec_pretty(config)?)
 }
 fn save_atomic(path: &Path, bytes: &[u8]) -> Result<(), crate::Error> {
     if let Some(parent) = path.parent() {
@@ -234,6 +298,7 @@ mod tests {
             test: None,
             last_source: None,
             path: invalid_parent.join("overlay.json"),
+            writing: Arc::default(),
         };
         let config: OverlayConfig = serde_json::from_value(serde_json::json!({"theme":"minimal","color":"purple","position":"top-right","badgeSize":"s","popupSize":"m","radius":64,"text":"","badge":true,"popup":true,"icon":true,"circleIcon":false,"iconMatchText":false,"hideLive":false,"instantLive":false,"liveGreen":false,"motion":true,"overrideBadgeText":false,"lang":"fr"})).unwrap();
         assert!(control.save(config).is_err());

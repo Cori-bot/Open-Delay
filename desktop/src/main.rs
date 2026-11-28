@@ -61,6 +61,9 @@ struct DesktopState {
     native_commands: tokio::sync::mpsc::Sender<NativeCommand>,
 }
 
+/// AGY-I15: longest wait at exit for a restart, update or API stop to finish.
+const EXIT_LIFECYCLE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// RR11: native commands (shortcuts, tray) waiting for the single worker.
 const NATIVE_COMMAND_QUEUE: usize = 32;
 
@@ -515,10 +518,55 @@ fn apply_desktop_preferences(app: tauri::AppHandle) -> Result<serde_json::Value,
     Ok(status_payload(&errors))
 }
 
+/// What a quit request does (pure, unit-tested).
+#[derive(Debug, PartialEq, Eq)]
+enum QuitPlan {
+    /// Quit at once.
+    Now,
+    /// A stream is active: ask first.
+    Confirm,
+    /// AGY-I15: an update is being installed: quitting would cut it.
+    Refuse,
+}
+fn quit_plan(installing: bool, streaming: bool) -> QuitPlan {
+    if installing {
+        QuitPlan::Refuse
+    } else if streaming {
+        QuitPlan::Confirm
+    } else {
+        QuitPlan::Now
+    }
+}
+
+/// AGY-I15: the engine to stop at exit, once no lifecycle operation (restart,
+/// update, API stop) still holds it: one waiting for `stop()` has taken it
+/// out of `running`. Bounded, so a stuck operation cannot block the exit.
+async fn engine_for_exit<T>(
+    lifecycle: &tokio::sync::Mutex<()>,
+    running: &Mutex<Option<T>>,
+    wait: std::time::Duration,
+) -> Option<T> {
+    // A timeout still stops whatever engine is registered.
+    let _lifecycle = tokio::time::timeout(wait, lifecycle.lock()).await;
+    running
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+}
+
 fn request_quit(app: &tauri::AppHandle) {
     let active = service(app)
         .map(|s| s.lock_controller().snapshot().is_connected)
         .unwrap_or(false);
+    let installing = app.state::<updates::UpdaterState>().is_installing();
+    if quit_plan(installing, active) == QuitPlan::Refuse {
+        report_native_failure(
+            app,
+            service(app).as_ref(),
+            "Quitter / Quit : mise à jour en cours d’installation / an update is being installed",
+        );
+        return;
+    }
     if active {
         let handle = app.clone();
         app.dialog().message("Un stream est actif. Quitter coupe la sortie. / A stream is active. Quitting stops the output.")
@@ -647,11 +695,11 @@ fn main() {
         if let tauri::RunEvent::Exit = event {
             let state = handle.state::<DesktopState>();
             // RR11: the engine is stopped even if a panic poisoned the state.
-            let running = state
-                .running
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
+            let running = tauri::async_runtime::block_on(engine_for_exit(
+                &state.lifecycle,
+                &state.running,
+                EXIT_LIFECYCLE_WAIT,
+            ));
             if let Some(running) = running {
                 tauri::async_runtime::block_on(running.stop());
             }
@@ -728,6 +776,43 @@ mod tests {
             refused["message"],
             "Stop the stream before restarting the local engine"
         );
+    }
+
+    #[test]
+    fn agy_i15_quitting_is_refused_while_an_update_installs() {
+        assert_eq!(quit_plan(true, false), QuitPlan::Refuse);
+        assert_eq!(quit_plan(true, true), QuitPlan::Refuse);
+        assert_eq!(quit_plan(false, true), QuitPlan::Confirm);
+        assert_eq!(quit_plan(false, false), QuitPlan::Now);
+    }
+
+    /// AGY-I15: an exit during a lifecycle operation that has taken the engine
+    /// out of `running` (stopping it) waits for it instead of exiting at once.
+    #[tokio::test]
+    async fn agy_i15_exit_waits_for_a_lifecycle_operation_in_progress() {
+        let lifecycle = Arc::new(tokio::sync::Mutex::new(()));
+        let running = Arc::new(Mutex::new(None::<u32>));
+        let operation = lifecycle.clone().lock_owned().await;
+        let exit = {
+            let (lifecycle, running) = (lifecycle.clone(), running.clone());
+            tokio::spawn(async move {
+                engine_for_exit(&lifecycle, &running, std::time::Duration::from_secs(5)).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!exit.is_finished(), "exit did not wait for the operation");
+        // The operation ends with a restarted engine: exit stops that one.
+        *running.lock().unwrap() = Some(7);
+        drop(operation);
+        assert_eq!(exit.await.unwrap(), Some(7));
+        // A stuck operation delays the exit only up to the bound.
+        let _stuck = lifecycle.clone().lock_owned().await;
+        *running.lock().unwrap() = Some(8);
+        let started = std::time::Instant::now();
+        let taken =
+            engine_for_exit(&lifecycle, &running, std::time::Duration::from_millis(200)).await;
+        assert_eq!(taken, Some(8));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(200));
     }
 
     fn result(command: Action) -> CommandResult {

@@ -29,6 +29,15 @@ describe('engine API', () => {
     expect(fetcher.mock.calls.filter(call => String(call[0]).endsWith('/commands'))).toHaveLength(1);
     expect(fetcher.mock.calls[3][1].headers['X-OpenDelay-Token']).toBe('fresh');
   });
+  it('AGY-I14: asks again for the engine address and session after a network failure (engine restarted elsewhere)', async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'old' })).mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce(response({ token: 'fresh' })).mockResolvedValueOnce(response({ routes: [] }));
+    vi.stubGlobal('fetch', fetcher);
+    const { api } = await import('./api');
+    await expect(api.routes()).rejects.toThrow('Failed to fetch');
+    await api.routes();
+    expect(String(fetcher.mock.calls[2][0])).toMatch(/\/api\/v1\/session$/);
+    expect(fetcher.mock.calls[3][1].headers['X-OpenDelay-Token']).toBe('fresh');
+  });
   it('parses status events split across chunks and CRLF boundaries', async () => {
     const encoder = new TextEncoder();
     const encoded = JSON.stringify(status(7));
