@@ -42,7 +42,7 @@ Un badge **Réglages OBS** (*OBS settings*) sur la carte d'une destination signa
 |---|---|---|
 | Images clés toutes les N s, ou irrégulières | Intervalle d'images clés au-delà de la recommandation de la plateforme (2 s ; refus probable au-delà de 4 s) ou irrégulier ; pour un serveur personnalisé, info au-delà de 4 s | **Paramètres → Sortie → Intervalle d'images clés = 2** |
 | Images-B détectées | B-frames envoyées vers Kick, qui demande un réglage faible latence | **Images-B = 0** (x264 : `bframes=0` dans les options x264) |
-| Codec vidéo ou audio non accepté par la plateforme | Codec absent de la liste de la plateforme (par exemple HEVC vers Twitch hors Enhanced Broadcasting). Non vérifié en session multipiste | Encodeur vidéo H.264, audio AAC |
+| Codec vidéo ou audio non accepté par la plateforme | Codec absent de la liste de la plateforme (par exemple HEVC vers Twitch hors Enhanced Broadcasting). Non vérifié en session multipiste vers Twitch uniquement (Enhanced Broadcasting, réglages négociés avec la plateforme ; idem pour la ligne suivante) : vérifié en multipiste vers toute autre plateforme | Encodeur vidéo H.264, audio AAC |
 | Résolution, i/s ou débit au-delà de la limite | Dépassement de la limite publiée par la plateforme | Baissez la résolution, les i/s ou le débit |
 | Pic de débit mesuré | Débit mesuré sur 5 s supérieur à 1,5 × le débit annoncé | Contrôle du débit **CBR** |
 | Audio échantillonné à N Hz | Fréquence hors 44,1/48 kHz | **Paramètres → Audio → Fréquence d'échantillonnage = 48 kHz** |

@@ -1069,6 +1069,104 @@ async fn agy_c1_superseded_go_live_never_returns_the_output_to_live() {
     h.shutdown().await;
 }
 
+/// AGY recheck minor 2: a seek superseded while its keyframe is read from
+/// the history is abandoned before any configuration is sent: the newer
+/// delay is built on the same destination connection, without the
+/// `TRANSITION_SUPERSEDED` reconnection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agy_seek_superseded_during_its_keyframe_read_does_not_reconnect() {
+    const DELAY: u64 = 1000;
+    const SUPERSEDED: u64 = 3000;
+    const NEW_DELAY: u64 = 2500;
+    let dir = tempfile::tempdir().unwrap();
+    let disk = DiskHistory::new(dir.path().join("minor2.ring"), 64 * 1024 * 1024, 0).unwrap();
+    let mut history = engine::History::new(disk).unwrap();
+    // Armed, the next keyframe read from disk reports itself and waits.
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (reading, mut read_started) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Arc::new(Mutex::new(released));
+    let hook_armed = armed.clone();
+    history.set_read_hook(Arc::new(move |meta| {
+        if meta.keyframe && hook_armed.swap(false, Ordering::SeqCst) {
+            let _ = reading.send(());
+            let _ = released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }
+    }));
+    let (service, ingest, server, platform, latest) =
+        history_harness(dir.path(), &["custom"], history).await;
+    let execute = |id: &str, delay_ms| {
+        service.lock_controller().execute(Command {
+            id: id.into(),
+            route_ids: None,
+            action: Action::SetDelay { delay_ms },
+        })
+    };
+    let mut writer = publish(ingest).await;
+    send(&mut writer, video_config()).await;
+    let mut obs = Obs {
+        writer,
+        session: 1,
+        source: 0,
+        latest,
+    };
+    obs.feed_for(Duration::from_millis(300)).await;
+    assert!(execute("protect", DELAY).success);
+    obs.feed_until(&service, Duration::from_secs(10), &mut vec![], |r| {
+        r.effective_mode == "instant_delayed" && r.effective_delay_ms + 300 >= DELAY
+    })
+    .await;
+    obs.feed_for(Duration::from_millis(1000)).await;
+    // Inter frames only: the output itself reads no keyframe meanwhile.
+    for _ in 0..(1500 / FRAME_MS) {
+        obs.inter_frame().await;
+    }
+    assert_eq!(platform.connections.load(Ordering::SeqCst), 1);
+    armed.store(true, Ordering::SeqCst);
+    assert!(execute("superseded", SUPERSEDED).success);
+    timeout(Duration::from_secs(5), read_started.recv())
+        .await
+        .expect("the seek keyframe was never read from disk")
+        .unwrap();
+    assert!(execute("newer", NEW_DELAY).success);
+    release.send(()).unwrap();
+    let mut seen = vec![];
+    loop {
+        let status = route_status(&service);
+        seen.push(status.clone());
+        if status.effective_mode == "instant_delayed"
+            && status.effective_delay_ms + 300 >= NEW_DELAY
+        {
+            break;
+        }
+        assert!(seen.len() < 400, "newer delay never applied: {status:?}");
+        obs.inter_frame().await;
+    }
+    let reconnects = platform.connections.load(Ordering::SeqCst) - 1;
+    let superseded: Vec<String> = service
+        .diagnostics
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|entry| entry.message.clone())
+        .filter(|message| message.contains("superseded"))
+        .collect();
+    assert_eq!(
+        reconnects, 0,
+        "destination reconnected for a superseded seek: {superseded:?}"
+    );
+    service.shutdown.cancel();
+    drop(obs);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+    platform.task.abort();
+}
+
 /// Platform, ingest and the service for the R4/R5 history tests.
 async fn history_harness(
     dir: &std::path::Path,
@@ -2395,6 +2493,79 @@ async fn agy_i5_audio_codec_without_sequence_start_is_announced() {
             .iter()
             .any(|(announced, frames)| *announced && *frames > 0),
         "no Opus output: {connections:?}"
+    );
+    service.shutdown.cancel();
+    drop(writer);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+    platform.abort();
+}
+
+/// AGY recheck minor 3: a publisher without capsEx that switches an already
+/// announced FourCC (Opus) to Multitrack midstream: no Multitrack message is
+/// written on a destination connection whose connect lacks capsEx
+/// Multitrack.
+#[tokio::test]
+async fn agy_late_multitrack_on_an_announced_codec_is_announced() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = service(dir.path(), upstream.local_addr().unwrap());
+    let (ingest, server) = start_ingest(&service).await;
+    // (capsEx Multitrack announced, Multitrack frames written) per connection.
+    let by_connection = Arc::new(Mutex::new(Vec::<(bool, usize)>::new()));
+    let log = by_connection.clone();
+    let platform = tokio::spawn(async move {
+        loop {
+            let (mut reader, _writer, connect) = accept_publish_recording_connect(&upstream).await;
+            let announced = connect
+                .get("capsEx")
+                .and_then(Value::as_number)
+                .is_some_and(|caps| caps as u32 & 0x02 != 0);
+            let index = {
+                let mut log = log.lock().unwrap();
+                log.push((announced, 0));
+                log.len() - 1
+            };
+            while let Ok(message) = reader.read_message().await {
+                if message.type_id == rtmp::AUDIO && message.payload.first() == Some(&0x95) {
+                    log.lock().unwrap()[index].1 += 1;
+                }
+            }
+        }
+    });
+    let mut writer = publish(ingest).await;
+    send(&mut writer, video_config()).await;
+    let started = Instant::now();
+    for frame in 0..60u32 {
+        let at = frame * 50;
+        tokio::time::sleep_until(started + Duration::from_millis(u64::from(at))).await;
+        if frame % 2 == 0 {
+            send(&mut writer, keyframe(at, 0)).await;
+        }
+        let audio = if frame < 20 {
+            // Single-track Enhanced Opus first...
+            vec![0x91, b'O', b'p', b'u', b's', 1, 2]
+        } else {
+            // ...then Multitrack/OneTrack Opus, track 0.
+            vec![0x95, 0x01, b'O', b'p', b'u', b's', 0, 1, 2]
+        };
+        send(&mut writer, media(rtmp::AUDIO, at, audio)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let connections = by_connection.lock().unwrap().clone();
+    assert!(
+        connections
+            .iter()
+            .all(|(announced, frames)| *announced || *frames == 0),
+        "Multitrack written on a connection that did not announce it: {connections:?}"
+    );
+    assert!(
+        connections
+            .iter()
+            .any(|(announced, frames)| *announced && *frames > 0),
+        "no Multitrack output: {connections:?}"
     );
     service.shutdown.cancel();
     drop(writer);
