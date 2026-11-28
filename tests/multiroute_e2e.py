@@ -4,6 +4,7 @@ Requires a built service and external FFmpeg/ffprobe. All generated files live
 under ignored .local/. No OBS settings, native windows or platform keys are used.
 """
 import argparse
+import collections
 import datetime
 import json
 import os
@@ -115,9 +116,15 @@ def packet_data(path, video_only=False):
     if video_only:
         argv += ['-select_streams', 'v:0']
     argv += ['-show_packets', '-show_data_hash', 'sha256', '-show_entries',
-        'packet=stream_index,dts_time,data_hash', '-of', 'json', str(path)]
+        'packet=stream_index,dts_time,flags,data_hash', '-of', 'json', str(path)]
     result = subprocess.run(argv, capture_output=True, check=True, creationflags=flags)
     return json.loads(result.stdout)['packets']
+
+
+def stream_types(path):
+    result = subprocess.run([ffprobe, '-v', 'error', '-show_entries', 'stream=index,codec_type,codec_name',
+        '-of', 'json', str(path)], capture_output=True, check=True, creationflags=flags)
+    return {s['index']: (s['codec_type'], s.get('codec_name')) for s in json.loads(result.stdout)['streams']}
 
 
 def analyze_capture(path, reference, other_reference):
@@ -127,16 +134,33 @@ def analyze_capture(path, reference, other_reference):
     other_hashes = {packet['data_hash'] for packet in packet_data(other_reference, True)}
     mismatches = sum(packet['data_hash'] not in own_hashes for packet in video)
     foreign = sum(packet['data_hash'] in other_hashes for packet in video)
+    # T18: the engine replays the publisher's own onMetaData at every re-anchor,
+    # at the anchor keyframe DTS. The recording FFmpeg demuxes an onMetaData
+    # with a non-zero DTS as a text subtitle packet (two packets at the same
+    # DTS over multitrack E-RTMP), kept when the sink starts mid-stream. Only
+    # that stream is set aside, and only at reference keyframe DTS.
+    types = stream_types(path)
+    media = {index for index, (kind, _) in types.items() if kind in ('audio', 'video')}
+    metadata = [packet for packet in packets if packet['stream_index'] not in media]
+    anchors = {packet['dts_time'] for packet in video if 'K' in packet['flags']}
+    stray_metadata = sum(packet['dts_time'] not in anchors for packet in metadata)
+    # One replayed onMetaData per re-anchor: FFmpeg reads it as 1 packet, 2 over multitrack.
+    per_anchor = 2 if sum(kind == 'video' for kind, _ in types.values()) > 1 else 1
+    stray_metadata += sum(max(0, count - per_anchor) for count in
+        collections.Counter(packet['dts_time'] for packet in metadata).values())
+    unexpected_streams = sorted(str(types[index]) for index in types.keys() - media if types[index] != ('subtitle', 'text'))
     # AGY Mineur 11: FLV/RTMP require strictly increasing DTS per track (duplicates too).
-    order = dts_order(packets)
+    order = dts_order([packet for packet in packets if packet['stream_index'] in media])
     decode = subprocess.run([ffmpeg, '-v', 'error', '-i', str(path), '-f', 'null', '-'],
         capture_output=True, creationflags=flags)
     path.with_suffix('.decode.log').write_bytes(decode.stderr)
     result = {'capture': path.name, 'packets': len(packets), 'video_packets': len(video),
         'video_payload_mismatches': mismatches, 'other_route_video_payloads': foreign,
         'dts_regressions': order['regressions'], 'dts_non_increasing': order['non_increasing'], 'decode_exit': decode.returncode,
-        'decode_error_bytes': len(decode.stderr)}
+        'decode_error_bytes': len(decode.stderr), 'metadata_packets': len(metadata),
+        'stray_metadata_packets': stray_metadata, 'unexpected_streams': unexpected_streams}
     assert video and mismatches == 0 and foreign == 0 and order['non_increasing'] == 0, result
+    assert stray_metadata == 0 and not unexpected_streams, result
     assert decode.returncode == 0 and not decode.stderr, result
     return result
 
