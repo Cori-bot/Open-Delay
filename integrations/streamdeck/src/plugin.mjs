@@ -8,9 +8,13 @@ const uuid = args.get('-pluginUUID');
 const registerEvent = args.get('-registerEvent');
 if (!Number.isInteger(port) || port < 1 || port > 65535 || !uuid || uuid.length > 256 || registerEvent !== 'registerPlugin') throw new Error('Stream Deck registration arguments are invalid');
 
+let language = 'en';
+try { language = JSON.parse(args.get('-info') ?? '{}')?.application?.language ?? 'en'; } catch { /* keep English */ }
+
 const socket = new WebSocket(`ws://127.0.0.1:${port}`);
 const plugin = createPlugin({
   client: new OpenDelayClient(),
+  language,
   send: value => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(value)); },
 });
 socket.addEventListener('open', () => socket.send(JSON.stringify({ event: registerEvent, uuid })));
