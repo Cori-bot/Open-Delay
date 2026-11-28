@@ -2779,7 +2779,7 @@ dependencies = [
 
 [[package]]
 name = "open-delay-desktop"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "open-delay-core",
  "open-delay-service",
@@ -2807,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "open-delay-service"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "axum",
  "bytes",
