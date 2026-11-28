@@ -737,8 +737,13 @@ impl Controller {
         s.actual_latency = s.progress.latest_source_ms.saturating_sub(actual_source_ms);
         // AGY C2: only `applied` turns a live output into a delayed one; the
         // transport latency of a live output is never an effective delay.
+        // T16x: nor does an observation turn an applied delay back into live
+        // (a sample taken before the Seek reports the old live edge); later
+        // samples refine the delay.
         s.effective = if s.resume.is_some() || s.effective == 0 || (s.desired == 0 && !s.seeking) {
             0
+        } else if s.actual_latency == 0 {
+            s.effective
         } else {
             s.actual_latency
         };

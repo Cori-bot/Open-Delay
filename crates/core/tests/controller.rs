@@ -1534,3 +1534,51 @@ fn agy_sec7_four_group_youtube_key_is_refused() {
     route.upstream_url = "rtmp://example.com/conference2024-live".into();
     assert!(Config::validate_route(&route).is_ok());
 }
+
+/// T16x: `report_progress` samples the output position before it takes the
+/// controller lock; the playback may apply a Seek in between. That stale
+/// observation (the live edge, measured before the seek) arrives after
+/// `applied` and must never turn the applied delay back into a live output:
+/// once fresh observations arrive the route reports its real delay.
+#[test]
+fn t16x_stale_live_observation_after_applied_seek_never_sticks_live() {
+    let mut c = controller(Mode::Instant);
+    let g = c.connect("twitch").unwrap();
+    progress(&mut c, g, 10_000, 0);
+    // go_live -> live applied on the live-edge keyframe.
+    c.execute(command("live", Action::GoLive));
+    let live = c.drain_actions().pop().unwrap();
+    c.applied("twitch", g, live.revision, 10_000).unwrap();
+    c.observed_output("twitch", g, 10_000).unwrap();
+    assert_eq!(route(&c.snapshot(), "twitch").effective_delay_ms, 0);
+    // set_delay 2000 ms with the buffer ready: the Seek is emitted at once.
+    progress(&mut c, g, 10_100, 0);
+    assert!(
+        c.execute(command("delay", Action::SetDelay { delay_ms: 2_000 }))
+            .success
+    );
+    let seek = c.drain_actions().pop().unwrap();
+    assert!(matches!(seek.kind, TimelineActionKind::Seek { .. }));
+    // The playback writes the seek keyframe and applies it...
+    c.applied_at("twitch", g, seek.revision, 8_000, 10_150)
+        .unwrap();
+    assert_eq!(route(&c.snapshot(), "twitch").effective_delay_ms, 2_150);
+    // ...then the ingest reports what it sampled before the seek: live edge.
+    progress(&mut c, g, 10_100, 0);
+    c.observed_output("twitch", g, 10_100).unwrap();
+    // Fresh observations: the output really is ~2 s behind the source.
+    for tick in 1..=5u64 {
+        let latest = 10_100 + tick * 100;
+        progress(&mut c, g, latest, 0);
+        c.observed_output("twitch", g, latest - 2_100).unwrap();
+    }
+    let status = c.snapshot();
+    let r = route(&status, "twitch");
+    assert!(!status.transition_in_progress, "{r:?}");
+    assert_eq!(r.desired_delay_ms, 2_000);
+    assert!(
+        r.effective_delay_ms >= 1_800,
+        "delay requested and applied but reported live: {r:?}"
+    );
+    assert_ne!(r.effective_mode, "live");
+}

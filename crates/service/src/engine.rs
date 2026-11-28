@@ -2233,6 +2233,14 @@ fn report_progress(
         shared.probe.report(&platform)
     };
     let mut controller = service.lock_controller();
+    // T16x: the output position is sampled again under the controller lock.
+    // The playback publishes it before `applied` (which needs this lock), so
+    // the observation never predates an applied transition: a sample taken
+    // above, before a Seek, would report the old live edge after it.
+    let (latest, output) = {
+        let shared = media.lock().map_err(|_| Fault("Media state unavailable"))?;
+        (shared.latest_source.max(latest), shared.output_source)
+    };
     // Delay admission budgets packets against the real shared bound.
     controller.set_entry_capacity(entry_capacity);
     controller
