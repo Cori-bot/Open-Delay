@@ -1123,10 +1123,11 @@ fn k6_dump_in_overlay_mode_rebuilds_the_target_behind_the_overlay() {
     assert_eq!(status.effective_delay_ms, 20_000);
     assert_eq!(status.desired_delay_ms, 30_000);
     assert_eq!(status.effective_mode, "building_delay");
-    assert_eq!(
-        c.route_retention_ms("twitch").max(30_000),
-        c.route_retention_ms("twitch")
-    );
+    // AGY minor 11: with a smaller preference the retention is the target.
+    let mut preferences = c.config().preferences.clone();
+    preferences.buffer_ms = 1_000;
+    c.set_preferences(preferences).unwrap();
+    assert_eq!(c.route_retention_ms("twitch"), 30_000);
     progress(&mut c, g, 110_000, 0);
     assert!(
         c.drain_actions().is_empty(),
@@ -1291,6 +1292,18 @@ fn d2_set_mode_is_global_and_returns_every_connected_route_to_live() {
         "no per-route selection is applied"
     );
     assert_eq!(c.config().preferences.mode, Mode::Overlay);
+    // AGY minor 11: each connected route gets its live return, and no
+    // delay intent survives the mode change.
+    let mut live: Vec<String> = c
+        .drain_actions()
+        .into_iter()
+        .filter(|a| matches!(a.kind, TimelineActionKind::Live))
+        .map(|a| a.route_id)
+        .collect();
+    live.sort();
+    assert_eq!(live, ["custom", "twitch"]);
+    assert_eq!(c.resume_intent("custom"), None);
+    assert_eq!(c.resume_intent("twitch"), None);
     for id in ["twitch", "custom"] {
         let status = c.snapshot();
         let route = route(&status, id);
@@ -1381,4 +1394,143 @@ fn sr5_saved_key_like_path_is_removed_from_disk_at_load() {
     }
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(!saved.contains(key), "the key stayed on disk");
+}
+
+/// AGY C2: a route still live while a delay is built never reports its
+/// transport latency as an applied delay; only `applied` sets one.
+#[test]
+fn agy_c2_live_latency_during_building_is_not_an_effective_delay() {
+    let mut c = controller(Mode::Overlay);
+    let g = c.connect("twitch").unwrap();
+    progress(&mut c, g, 60_000, 0);
+    assert!(
+        c.execute(command("thirty", Action::SetDelay { delay_ms: 30_000 }))
+            .success
+    );
+    assert!(c.drain_actions().is_empty());
+    // Live output 1.5 s behind the source (pipeline jitter).
+    c.observed_output("twitch", g, 58_500).unwrap();
+    let status = route(&c.snapshot(), "twitch").clone();
+    assert_eq!(status.effective_delay_ms, 0, "{status:?}");
+    assert_eq!(status.actual_latency_ms, 1_500);
+    // Still live: a smaller delay keeps waiting behind the overlay.
+    progress(&mut c, g, 60_200, 0);
+    assert!(
+        c.execute(command("fifteen", Action::SetDelay { delay_ms: 15_000 }))
+            .success
+    );
+    assert!(
+        c.drain_actions().is_empty(),
+        "seeked without waiting behind the overlay"
+    );
+    // No dump of a live stream.
+    let dump = c.execute(command("dump", Action::Dump { seconds: 1 }));
+    assert_eq!(
+        dump.results[0].reason.as_deref(),
+        Some("no_active_delay"),
+        "{dump:?}"
+    );
+}
+
+/// AGY I1: history shrinking below the active delay while a panic or a
+/// go-live waits for its live keyframe neither invalidates that live return
+/// nor stops the output; once degraded, ticks do not queue more stops.
+#[test]
+fn agy_i1_shrinking_history_does_not_sabotage_a_live_return() {
+    for action in [Action::Panic, Action::GoLive] {
+        let (mut c, g) = protected(Mode::Instant, 30_000);
+        assert!(c.execute(command("live", action.clone())).success);
+        let live = c.drain_actions().pop().unwrap();
+        progress(&mut c, g, 61_000, 33_500);
+        assert!(
+            c.drain_actions().is_empty(),
+            "{action:?}: live return replaced"
+        );
+        c.applied("twitch", g, live.revision, 61_000).unwrap();
+        assert_eq!(route(&c.snapshot(), "twitch").effective_mode, "live");
+    }
+    let (mut c, g) = protected(Mode::Instant, 30_000);
+    progress(&mut c, g, 61_000, 33_500);
+    let stops = c.drain_actions();
+    assert_eq!(stops.len(), 1);
+    assert!(matches!(stops[0].kind, TimelineActionKind::Stop));
+    let revision = route(&c.snapshot(), "twitch").revision;
+    progress(&mut c, g, 61_100, 33_600);
+    progress(&mut c, g, 61_200, 33_700);
+    assert!(c.drain_actions().is_empty(), "stop queued on every tick");
+    assert_eq!(route(&c.snapshot(), "twitch").revision, revision);
+}
+
+/// AGY I2: an instant-mode dump acknowledged with the engine's fresh live
+/// edge keeps the delay it really leaves, even when the last progress tick
+/// is older than the resumed keyframe.
+#[test]
+fn agy_i2_dump_applied_with_a_stale_progress_keeps_the_remaining_delay() {
+    let (mut c, g) = protected(Mode::Instant, 2_000);
+    assert!(
+        c.execute(command("dump", Action::Dump { seconds: 1 }))
+            .success
+    );
+    let dump = c.drain_actions().pop().unwrap();
+    // Last tick reported 60 000; a burst brought the source to 61 050.
+    c.applied_at("twitch", g, dump.revision, 60_050, 61_050)
+        .unwrap();
+    let status = route(&c.snapshot(), "twitch").clone();
+    assert_eq!(status.effective_delay_ms, 1_000, "{status:?}");
+    assert_eq!(status.desired_delay_ms, 1_000, "{status:?}");
+    assert_eq!(status.effective_mode, "instant_delayed");
+}
+
+/// AGY I8: a temporary file left by an earlier save (crash, failed cleanup,
+/// reused process id) never blocks later saves.
+#[test]
+fn agy_i8_leftover_temporary_file_does_not_block_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let leftover = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&leftover, b"leftover").unwrap();
+    Config::initial()
+        .save(&path)
+        .expect("save despite a leftover");
+    assert_eq!(Config::load(&path).unwrap().routes.len(), 6);
+}
+
+/// AGY I7: a leading space does not hide a clear-text upstream from SEC1,
+/// and a written route refuses surrounding whitespace.
+#[test]
+fn agy_i7_cleartext_detection_follows_the_parsed_scheme() {
+    let mut route = Config::initial().routes[0].clone();
+    route.upstream_url = " rtmp://live.twitch.tv/app".into();
+    assert!(route.is_cleartext());
+    assert!(Config::validate_route(&route).is_err());
+    route.upstream_url = "rtmps://live.twitch.tv/app ".into();
+    assert!(!route.is_cleartext());
+    assert!(Config::validate_route(&route).is_err());
+}
+
+/// AGY I7: `Config::load` (public API) applies the SR5 clean-up of a saved
+/// key-like server path, like `load_recovering`.
+#[test]
+fn agy_i7_load_disables_and_strips_a_key_like_server_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut config = Config::initial();
+    let key = "live_123456789_AbCdEfGhIjKlMnOpQrStUv";
+    config.routes[0].upstream_url = format!("rtmp://example.com/app/{key}");
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let loaded = Config::load(&path).unwrap();
+    assert!(!loaded.routes[0].enabled);
+    assert_eq!(loaded.routes[0].upstream_url, "rtmp://example.com/app");
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains(key), "the key stayed on disk");
+}
+
+/// AGY minor 11: classic four-group YouTube keys (19 characters) trip SEC7.
+#[test]
+fn agy_sec7_four_group_youtube_key_is_refused() {
+    let mut route = Config::initial().routes[3].clone();
+    route.upstream_url = "rtmps://a.rtmps.youtube.com/live2/x7k2-9mfp-3d1q-ab4c".into();
+    assert!(Config::validate_route(&route).is_err());
+    route.upstream_url = "rtmp://example.com/conference2024-live".into();
+    assert!(Config::validate_route(&route).is_ok());
 }

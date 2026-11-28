@@ -235,11 +235,14 @@ pub struct StreamProbe {
     /// SF4: the last AMF data message was unreadable, or an `onMetaData`
     /// without its object; cleared by the next readable `onMetaData`.
     metadata_unreadable: bool,
+    /// AGY I9: a readable `onMetaData` was received this session.
+    metadata_read: bool,
     slots: [Slot; BITRATE_SLOTS],
     current_second: Option<u64>,
     measured_video_kbps: Option<u64>,
-    /// Highest spike and the source time it was last measured at.
-    spike: Option<(u64, u64)>,
+    /// Highest spike, the source time it was last measured at and the
+    /// declared rate it was measured against.
+    spike: Option<(u64, u64, u64)>,
 }
 
 impl StreamProbe {
@@ -267,7 +270,11 @@ impl StreamProbe {
                     self.interval_count += 1;
                 }
             }
-            self.last_keyframe = Some(sample.source_ms);
+            // AGY minor 7: a regressed timestamp never moves it back.
+            self.last_keyframe = Some(
+                self.last_keyframe
+                    .map_or(sample.source_ms, |last| last.max(sample.source_ms)),
+            );
         }
         self.measure(sample);
     }
@@ -310,8 +317,13 @@ impl StreamProbe {
         self.measured_video_kbps = Some(kbps(video));
         let declared = self.declared_total_kbps();
         if declared > 0 && measured as f64 > declared as f64 * SPIKE_RATIO {
-            let peak = self.spike.map_or(measured, |(peak, _)| peak.max(measured));
-            self.spike = Some((peak, second * 1000));
+            // AGY minor 7: an expired spike is not carried into a new one.
+            let now = second * 1000;
+            let peak = self
+                .spike
+                .filter(|(_, at, _)| now.saturating_sub(*at) < SPIKE_HOLD_MS)
+                .map_or(measured, |(peak, _, _)| peak.max(measured));
+            self.spike = Some((peak, now, declared));
         }
     }
 
@@ -325,7 +337,11 @@ impl StreamProbe {
     pub fn observe_metadata(&mut self, payload: &[u8]) {
         use open_delay_rtmp::amf0::Value;
         let Ok(values) = open_delay_rtmp::amf0::decode(payload) else {
-            self.metadata_unreadable = true;
+            // AGY I9: an undecodable side message (onCuePoint, ...) does not
+            // invalidate metadata already read; an onMetaData one does.
+            if !self.metadata_read || payload.windows(10).any(|w| w == b"onMetaData") {
+                self.metadata_unreadable = true;
+            }
             return;
         };
         let Some(position) = values
@@ -340,6 +356,7 @@ impl StreamProbe {
             return;
         };
         self.metadata_unreadable = false;
+        self.metadata_read = true;
         let number = |key: &str| {
             object
                 .get(key)
@@ -376,7 +393,9 @@ impl StreamProbe {
                     vec![],
                 ));
             }
-            if !self.multitrack {
+            // AGY minor 7: only Twitch Enhanced Broadcasting negotiates the
+            // settings of a multitrack session with the platform.
+            if !(self.multitrack && row.platform == "twitch") {
                 self.platform_limits(row, &mut out);
             }
             if let Some(rate) = self.metadata.sample_rate {
@@ -399,9 +418,8 @@ impl StreamProbe {
                 vec![],
             ));
         }
-        if let Some((peak, at)) = self.spike {
+        if let Some((peak, at, declared)) = self.spike {
             if self.latest_source.saturating_sub(at) < SPIKE_HOLD_MS {
-                let declared = self.declared_total_kbps();
                 out.push(warning(
                     "bitrate_spike",
                     WarningSeverity::Warning,
@@ -522,13 +540,17 @@ impl StreamProbe {
             }
         }
         if let Some(max) = row.max_video_kbps {
-            let over = match m.video_kbps.map(|kbps| kbps.round() as u64) {
-                Some(kbps) => (kbps > u64::from(max)).then_some((kbps, "declared")),
-                None => self
-                    .measured_video_kbps
-                    .filter(|kbps| *kbps as f64 > f64::from(max) * MEASURED_LIMIT_RATIO)
-                    .map(|kbps| (kbps, "measured")),
-            };
+            // AGY I9: a VBR/CQP encoder may declare less than it sends.
+            let over = m
+                .video_kbps
+                .map(|kbps| kbps.round() as u64)
+                .filter(|kbps| *kbps > u64::from(max))
+                .map(|kbps| (kbps, "declared"))
+                .or_else(|| {
+                    self.measured_video_kbps
+                        .filter(|kbps| *kbps as f64 > f64::from(max) * MEASURED_LIMIT_RATIO)
+                        .map(|kbps| (kbps, "measured"))
+                });
             if let Some((kbps, source)) = over {
                 out.push(warning(
                     "bitrate_platform_limit",
@@ -884,6 +906,83 @@ mod tests {
             probe.observe_metadata(&metadata(&[("videodatarate", 4000.0)]));
             assert!(probe.report("custom").is_empty(), "{payload:?}");
         }
+    }
+
+    /// AGY I9: a VBR/CQP encoder measured far above the platform limit is
+    /// reported even though its declared rate is under it.
+    #[test]
+    fn agy_i9_measured_bitrate_over_the_limit_despite_a_lower_declared_rate() {
+        let mut probe = StreamProbe::default();
+        probe.observe_metadata(&metadata(&[("videodatarate", 4000.0)]));
+        bitrate(&mut probe, 0, 8, 12_000);
+        let kick = probe.report("kick");
+        let limit = find(&kick, "bitrate_platform_limit");
+        assert_eq!(limit.params["source"], "measured");
+    }
+
+    /// AGY I9: an unreadable side data message (onCuePoint with an
+    /// unsupported AMF0 marker) after a valid onMetaData does not mark the
+    /// metadata unreadable; an unreadable onMetaData still does.
+    #[test]
+    fn agy_i9_unreadable_side_data_keeps_valid_metadata() {
+        let mut probe = StreamProbe::default();
+        probe.observe_metadata(&metadata(&[("videodatarate", 4000.0)]));
+        let mut cue = amf0::encode(&[Value::String("onCuePoint".into())]).unwrap();
+        cue.push(0x07); // AMF0 Reference: unsupported
+        probe.observe_metadata(&cue);
+        assert!(probe.report("custom").is_empty());
+        let mut broken = amf0::encode(&[Value::String("onMetaData".into())]).unwrap();
+        broken.push(0x07);
+        probe.observe_metadata(&broken);
+        find(&probe.report("custom"), "metadata_unreadable");
+    }
+
+    /// AGY minor 7: a regressed keyframe timestamp does not move the last
+    /// keyframe back (a false missing-keyframe interval).
+    #[test]
+    fn agy_regressed_keyframe_does_not_fake_a_long_interval() {
+        let mut probe = StreamProbe::default();
+        stream(&mut probe, 0, 4100, 2000);
+        video(&mut probe, AVC, 1000, true, 0);
+        video(&mut probe, AVC, 4100, false, 0);
+        assert!(
+            probe.report("twitch").is_empty(),
+            "{:?}",
+            probe.report("twitch")
+        );
+    }
+
+    /// AGY minor 7: a spike measured after the previous one expired reports
+    /// its own peak, not the old maximum.
+    #[test]
+    fn agy_new_spike_does_not_resurrect_an_expired_peak() {
+        let mut probe = StreamProbe::default();
+        probe.observe_metadata(&metadata(&[
+            ("videodatarate", 4000.0),
+            ("audiodatarate", 0.0),
+        ]));
+        bitrate(&mut probe, 0, 10, 4000);
+        bitrate(&mut probe, 10_000, 6, 20_000);
+        bitrate(&mut probe, 16_000, 20, 4000);
+        assert!(probe.report("custom").is_empty());
+        bitrate(&mut probe, 36_000, 6, 7000);
+        let report = probe.report("custom");
+        let peak = find(&report, "bitrate_spike").params["peak_kbps"]
+            .as_u64()
+            .unwrap();
+        assert!(peak <= 7000, "expired peak resurrected: {peak}");
+    }
+
+    /// AGY minor 7: only Twitch negotiates multitrack encoder settings
+    /// (Enhanced Broadcasting); other platforms keep their limits.
+    #[test]
+    fn agy_multitrack_exception_is_twitch_only() {
+        let mut probe = StreamProbe::default();
+        probe.observe_multitrack();
+        probe.observe_metadata(&metadata(&[("framerate", 120.0)]));
+        stream(&mut probe, 0, 4000, 2000);
+        assert!(probe.report("twitch").is_empty());
+        find(&probe.report("kick"), "fps_platform_limit");
     }
 
     #[test]

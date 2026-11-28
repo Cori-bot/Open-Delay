@@ -159,11 +159,8 @@ impl Reader<'_> {
         }
         Ok(match self.byte()? {
             0 => Value::Number(f64::from_be_bytes(self.take(8)?.try_into().unwrap())),
-            1 => match self.byte()? {
-                0 => Value::Boolean(false),
-                1 => Value::Boolean(true),
-                _ => return Err(Error::Amf("boolean")),
-            },
+            // AGY minor 5: AMF0 2.3, any non-zero byte is true.
+            1 => Value::Boolean(self.byte()? != 0),
             2 => {
                 let len = self.u16()? as usize;
                 Value::String(self.string(len)?)
@@ -283,6 +280,21 @@ fn write_value(value: &Value, bytes: &mut Vec<u8>, depth: usize, count: &mut usi
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// AGY minor 5: AMF0 Boolean, any non-zero byte is true (AMF0 2.3).
+    #[test]
+    fn agy_any_nonzero_boolean_byte_is_true() {
+        assert_eq!(decode(&[1, 2]).unwrap(), vec![Value::Boolean(true)]);
+        assert_eq!(decode(&[1, 0xff]).unwrap(), vec![Value::Boolean(true)]);
+        assert_eq!(decode(&[1, 0]).unwrap(), vec![Value::Boolean(false)]);
+    }
+    /// AGY minor 5: a refused connect is reported at the error level.
+    #[test]
+    fn agy_connect_rejected_status_is_an_error() {
+        let message = crate::on_status(0, "NetConnection.Connect.Rejected", "no").unwrap();
+        let command = command(&message).unwrap();
+        let info = command.arguments.get(1).unwrap();
+        assert_eq!(info.get("level").and_then(Value::as_str), Some("error"));
+    }
     #[test]
     fn real_connect_command_round_trip_over_chunk_boundary() {
         let value = crate::command_message(

@@ -276,7 +276,8 @@ impl History {
         let sequence = pending.meta.sequence;
         self.queue.send(pending).map_err(|_| {
             self.failed.store(true, Ordering::SeqCst);
-            Fault(HISTORY_WRITE_FAILED)
+            // AGY minor 5: the reservation is released like any refusal.
+            release(Fault(HISTORY_WRITE_FAILED))
         })?;
         Ok(sequence)
     }
@@ -742,6 +743,9 @@ struct SessionMedia {
     reference_video: Option<u8>,
     /// An E-RTMP Multitrack message was received (capsEx Multitrack).
     multitrack: bool,
+    /// AGY I5: FourCCs of received coded media, including self-describing
+    /// audio codecs sent without a SequenceStart (known FourCCs only).
+    coded_fourccs: Vec<[u8; 4]>,
     latest_source: u64,
     bytes_received: u64,
     bytes_sent: u64,
@@ -1077,8 +1081,6 @@ async fn publisher(
             _ => {}
         }
     }
-    // SR2: an admitted LAN publisher no longer counts against its address.
-    drop(address_slot);
     let route = route.ok_or(Fault("Publisher route missing"))?;
     let (key, stream_id) = published.ok_or(Fault("Publisher name missing"))?;
     let cancel = service.shutdown.child_token();
@@ -1089,6 +1091,14 @@ async fn publisher(
         let mut registry = sessions
             .lock()
             .map_err(|_| Fault("Session registry unavailable"))?;
+        // AGY minor 4 (SEC11): a secret regenerated since the handshake
+        // check refuses this publisher before it reaches the route.
+        if revoked
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(Fault(LAN_SECRET_REGENERATED));
+        }
         if registry
             .get(&route.id)
             .is_some_and(|current| !same_publish_name(&current.publish_digest, &publish_digest))
@@ -1128,6 +1138,9 @@ async fn publisher(
         return Err(Fault("A different publisher already owns this route"));
     };
     *admitted = true;
+    // SR2: an admitted LAN publisher no longer counts against its address
+    // (AGY minor 4: a refused one does until its refusal is written).
+    drop(address_slot);
     let cleanup = PublisherCleanup {
         service: service.clone(),
         sessions: sessions.clone(),
@@ -1473,6 +1486,11 @@ fn append_media(
         if coded {
             shared.latest_source = shared.latest_source.max(timestamp);
             shared.received_media = true;
+            for fourcc in header.tracks.iter().filter_map(|track| track.fourcc) {
+                if !shared.coded_fourccs.contains(&fourcc) {
+                    shared.coded_fourccs.push(fourcc);
+                }
+            }
             for track in &header.tracks {
                 shared
                     .cadence
@@ -1827,6 +1845,17 @@ fn parse_ex(payload: &[u8], video: bool) -> EngineResult<MediaHeader> {
                 };
                 let id = byte(position)?;
                 position += 1;
+                // AGY I6: bounded before any per-track work or allocation.
+                if tracks.iter().any(|track: &TrackInfo| track.id == id) {
+                    return Err(Fault::owned(format!(
+                        "Enhanced RTMP {media} multitrack message repeats track {id}"
+                    )));
+                }
+                if tracks.len() >= MAX_TRACKS_PER_TYPE {
+                    return Err(Fault::owned(format!(
+                        "Enhanced RTMP {media} multitrack message carries more than {MAX_TRACKS_PER_TYPE} tracks"
+                    )));
+                }
                 // sizeOfTrack counts the bytes after itself: the track body.
                 let end = if layout == multitrack::ONE_TRACK {
                     payload.len()
@@ -1879,7 +1908,8 @@ fn parse_media(type_id: u8, payload: &[u8]) -> EngineResult<MediaHeader> {
                 1 => MediaClass::Coded {
                     keyframe: payload[0] >> 4 == 1,
                 },
-                2 => MediaClass::Coded { keyframe: false },
+                // AGY minor 5: end of sequence, like E-RTMP SequenceEnd.
+                2 => MediaClass::Signal,
                 _ => return Err(Fault("Unsupported AVC packet type")),
             };
             let cts = if payload[1] == 1 {
@@ -2012,6 +2042,13 @@ impl EnhancedCaps {
             None => list.push((fourcc, flags)),
         }
     }
+    /// AGY minor 5: a FourCC the media needs, without overriding the flags
+    /// the publisher declared for it.
+    fn require(&mut self, fourcc: [u8; 4]) {
+        if !self.announces(&fourcc) {
+            self.add(fourcc, FOURCC_CAN_FORWARD);
+        }
+    }
     fn announces(&self, fourcc: &[u8; 4]) -> bool {
         self.video
             .iter()
@@ -2032,11 +2069,14 @@ impl EnhancedCaps {
             match parse_media(message.type_id, &message.payload) {
                 Ok(header) => {
                     for fourcc in header.tracks.iter().filter_map(|track| track.fourcc) {
-                        self.add(fourcc, FOURCC_CAN_FORWARD);
+                        self.require(fourcc);
                     }
                 }
                 Err(_) => unreadable += 1,
             }
+        }
+        for fourcc in &media.coded_fourccs {
+            self.require(*fourcc);
         }
         if media.multitrack {
             self.caps_ex |= CAPS_EX_MULTITRACK;
@@ -2569,7 +2609,6 @@ struct Playback {
     awaiting_keyframe: HashSet<u8>,
     requested_delay: u64,
     last_output_source: Option<u64>,
-    unapplied_revision: Option<u64>,
     restoring_delay: bool,
 }
 impl Playback {
@@ -2587,7 +2626,6 @@ impl Playback {
             awaiting_keyframe: HashSet::new(),
             requested_delay: 0,
             last_output_source: None,
-            unapplied_revision: None,
             restoring_delay: false,
         }
     }
@@ -2627,11 +2665,7 @@ impl Playback {
                     started: Instant::now(),
                 });
             }
-            TimelineActionKind::Stop => {
-                return Err(Fault(
-                    "Delay protection can no longer be sustained; output stopped",
-                ))
-            }
+            TimelineActionKind::Stop => return Err(Fault(STOP_FAULT)),
         }
         Ok(())
     }
@@ -2679,7 +2713,9 @@ impl Playback {
                 .iter()
                 .find(|(id, _)| *id == track)
                 .map_or(0, |(_, cts)| *cts);
-            floor = floor.max(u64::try_from(pts + gap - cts).unwrap_or(0));
+            // AGY C3: saturating near the i64 bounds.
+            let presented = pts.saturating_add(gap).saturating_sub(cts);
+            floor = floor.max(u64::try_from(presented).unwrap_or(0));
         }
         let Some(&video) = self.last_by_track.get(&(rtmp::VIDEO, reference)) else {
             return floor;
@@ -2689,7 +2725,11 @@ impl Playback {
             .map(|track| track.intervals.iter().copied().collect::<Vec<_>>())
             .filter(|intervals| !intervals.is_empty())
             .unwrap_or_else(|| vec![1]);
-        let mut anchor = video;
+        // AGY I3: whole interval cycles that stay below the floor are skipped
+        // at once; at most one more cycle is then walked (at least one step).
+        let cycle = intervals.iter().sum::<u64>().max(1);
+        let skipped = floor.saturating_sub(video).saturating_sub(1) / cycle;
+        let mut anchor = video.saturating_add(skipped.saturating_mul(cycle));
         for step in intervals.iter().cycle() {
             anchor = anchor.saturating_add(*step);
             if anchor >= floor {
@@ -2705,24 +2745,34 @@ impl Playback {
         id: &str,
         generation: u64,
     ) -> EngineResult<bool> {
+        Ok(self.queued_transition_current(service, id, generation) == Some(true))
+    }
+
+    /// `None` without a queued command transition, otherwise whether it
+    /// still matches the controller's latest revision. AGY C1: a superseded
+    /// one is dropped, never executed; a newer target may still be
+    /// buffering and have no queued Seek yet.
+    fn queued_transition_current(
+        &mut self,
+        service: &Service,
+        id: &str,
+        generation: u64,
+    ) -> Option<bool> {
         let revision = match self.pending {
             Some(
                 Pending::Seek { revision, .. }
                 | Pending::Live { revision, .. }
                 | Pending::Dump { revision, .. },
             ) => revision,
-            _ => return Ok(false),
+            _ => return None,
         };
-        if service
+        let current = service
             .lock_controller()
-            .transition_is_current(id, generation, revision)
-        {
-            Ok(true)
-        } else {
-            // A newer target may still be buffering and have no queued Seek yet.
+            .transition_is_current(id, generation, revision);
+        if !current {
             self.pending = None;
-            Ok(false)
         }
+        Some(current)
     }
 }
 
@@ -2808,12 +2858,16 @@ async fn playback(
                 ),
             );
         }
+        // AGY minor 5: never contact the destination for a stopped session.
+        if stop_queued(&commands, generation) {
+            return Err(Fault(STOP_FAULT));
+        }
         let connection = tokio::select! {_ = cancel.cancelled()=>return Ok(()),result=connect_upstream(&route,&key,&caps)=>result};
         let mut upstream = match connection {
             Ok(upstream) => upstream,
             Err(fault) => {
                 recovering(&service, &route.id, generation, &fault.message);
-                wait_retry(&cancel, &mut retry).await?;
+                wait_retry(&cancel, &mut retry, &mut commands, generation).await?;
                 continue;
             }
         };
@@ -2845,7 +2899,7 @@ async fn playback(
                 recovering(&service, &route.id, generation, &fault.message);
                 // Previously sent source stays selected across retries. A fresh
                 // keyframe is selected only at the explicitly requested delay.
-                wait_retry(&cancel, &mut retry).await?;
+                wait_retry(&cancel, &mut retry, &mut commands, generation).await?;
             }
         }
     }
@@ -2880,26 +2934,21 @@ impl Playback {
                 revision,
                 started: Instant::now(),
             },
-            _ if self.cursor.is_none() => Pending::Initial,
-            _ => match self.unapplied_revision {
-                Some(revision) if self.requested_delay > 0 => Pending::Seek {
-                    target: latest.saturating_sub(self.requested_delay),
-                    revision,
-                    requested_delay: self.requested_delay,
-                },
-                Some(revision) => Pending::Live {
-                    after: latest,
-                    revision,
-                    started: Instant::now(),
-                    freeze: false,
-                },
-                None => Pending::Reconnect {
-                    requested_delay: self.requested_delay,
-                    after: latest,
-                    started: Instant::now(),
-                },
-            },
+            _ => self.resume_current(latest),
         });
+    }
+    /// The transition that restarts the output at its current delay after a
+    /// re-anchor (a live start when nothing was sent yet).
+    fn resume_current(&self, latest: u64) -> Pending {
+        if self.cursor.is_none() {
+            Pending::Initial
+        } else {
+            Pending::Reconnect {
+                requested_delay: self.requested_delay,
+                after: latest,
+                started: Instant::now(),
+            }
+        }
     }
 }
 
@@ -2915,10 +2964,49 @@ fn recovering(service: &Service, id: &str, generation: u64, detail: &str) {
     );
     service.publish();
 }
-async fn wait_retry(cancel: &CancellationToken, retry: &mut usize) -> EngineResult<()> {
+const STOP_FAULT: &str = "Delay protection can no longer be sustained; output stopped";
+
+/// AGY minor 5: a terminal stop queued for this session.
+fn stop_queued(commands: &CommandReceiver, generation: u64) -> bool {
+    commands.borrow().as_ref().is_some_and(|action| {
+        action.generation == generation && matches!(action.kind, TimelineActionKind::Stop)
+    })
+}
+
+/// Waits before the next destination attempt. AGY minor 5: a stop queued
+/// meanwhile ends the session at once; any other command stays unread for
+/// the playback.
+async fn wait_retry(
+    cancel: &CancellationToken,
+    retry: &mut usize,
+    commands: &mut CommandReceiver,
+    generation: u64,
+) -> EngineResult<()> {
     let seconds = RETRY_SECONDS[(*retry).min(RETRY_SECONDS.len() - 1)];
     *retry = retry.saturating_add(1);
-    tokio::select! {_=cancel.cancelled()=>Ok(()),_=tokio::time::sleep(Duration::from_secs(seconds))=>Ok(())}
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        if stop_queued(commands, generation) {
+            return Err(Fault(STOP_FAULT));
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            _ = tokio::time::sleep_until(deadline) => return Ok(()),
+            changed = commands.changed() => {
+                if changed.is_err() {
+                    return Ok(());
+                }
+                commands.mark_changed();
+                if !stop_queued(commands, generation) {
+                    // Unread until the playback handles it; wait out the rest.
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Ok(()),
+                        _ = tokio::time::sleep_until(deadline) => return Ok(()),
+                    }
+                }
+            }
+        }
+    }
 }
 
 enum PlaybackFailure {
@@ -2980,10 +3068,15 @@ async fn play_connected(
             {
                 state.command(action, latest)?;
             }
-            if state.restoring_delay
-                && !state.check_resume_transition(service, &route.id, generation)?
-            {
+            // AGY C1: a transition superseded while it waited (for its
+            // keyframe, a reconnect) is dropped: the output keeps its
+            // current delay until the newer command acts.
+            let current = state.queued_transition_current(service, &route.id, generation);
+            if state.restoring_delay && current != Some(true) {
                 return Err(PlaybackFailure::AwaitingResume);
+            }
+            if current == Some(false) && state.needs_anchor {
+                state.pending = Some(state.resume_current(latest));
             }
             let (selected, reanchor) =
                 select_packet(service, &route.id, generation, state, latest)?;
@@ -3020,7 +3113,11 @@ async fn play_connected(
                 let (contexts, restarted) = {
                     let shared = media.lock().map_err(|_| Fault("Media state unavailable"))?;
                     let reference = shared.reference_video.unwrap_or(0);
-                    if !shared.configured_before((rtmp::VIDEO, reference), packet.sequence) {
+                    // AGY I4: the tracks of the anchor message itself; the
+                    // reference track may have changed since it was indexed.
+                    if header.tracks.iter().any(|track| {
+                        !shared.configured_before((rtmp::VIDEO, track.id), packet.sequence)
+                    }) {
                         return Err(Fault("Missing video decoder configuration").into());
                     }
                     state.anchor_output = state.next_anchor(&shared.cadence, reference, &cts);
@@ -3091,9 +3188,10 @@ async fn play_connected(
                     continue;
                 }
             }
-            if header.class == MediaClass::Config {
+            if matches!(header.class, MediaClass::Config | MediaClass::Coded { .. }) {
                 // A codec first configured midstream (R17, a new track) is
-                // announced by reconnecting; the re-anchor replays it.
+                // announced by reconnecting; the re-anchor replays it. AGY
+                // I5: so is a codec first seen in coded media.
                 ensure_header_announced(&upstream.announced, &header)?;
             }
             // A Multitrack message holding several tracks has one timestamp:
@@ -3121,10 +3219,16 @@ async fn play_connected(
                 stream_id: upstream.stream_id,
                 payload: Bytes::copy_from_slice(&payload),
             };
-            if state.restoring_delay
-                && !state.check_resume_transition(service, &route.id, generation)?
-            {
-                return Err(PlaybackFailure::AwaitingResume);
+            if state.restoring_delay || transition.is_some() {
+                let current = state.queued_transition_current(service, &route.id, generation);
+                if state.restoring_delay && current != Some(true) {
+                    return Err(PlaybackFailure::AwaitingResume);
+                }
+                if current == Some(false) {
+                    // AGY C1: superseded after its configurations were sent:
+                    // re-anchor at the current delay rather than execute it.
+                    return Err(PlaybackFailure::Upstream(Fault(TRANSITION_SUPERSEDED)));
+                }
             }
             write(&mut upstream.writer, &message)
                 .await
@@ -3141,7 +3245,7 @@ async fn play_connected(
             }
             if coded && packet.type_id == rtmp::VIDEO {
                 for track in &header.tracks {
-                    let pts = timestamp as i64 + track.cts;
+                    let pts = presentation(timestamp, track.cts);
                     let last = state.last_video_pts.entry(track.id).or_insert(pts);
                     *last = (*last).max(pts);
                 }
@@ -3160,7 +3264,6 @@ async fn play_connected(
             if let Some((revision, delay)) = transition {
                 state.pending = None;
                 state.requested_delay = delay;
-                state.unapplied_revision = revision;
                 let mut controller = service.lock_controller();
                 if state.needs_anchor {
                     controller
@@ -3172,11 +3275,10 @@ async fn play_connected(
                 // this frame; never publish the obsolete revision as applied.
                 if let Some(revision) = revision {
                     if controller
-                        .applied(&route.id, generation, revision, packet.timestamp_ms)
+                        .applied_at(&route.id, generation, revision, packet.timestamp_ms, latest)
                         .is_ok()
                     {
                         state.restoring_delay = false;
-                        state.unapplied_revision = None;
                     }
                 }
                 drop(controller);
@@ -3186,6 +3288,8 @@ async fn play_connected(
     }
 }
 
+const TRANSITION_SUPERSEDED: &str =
+    "Delay command superseded while the output was re-anchoring; re-anchoring at the current delay";
 const UNANNOUNCED_CODEC: &str =
     "Destination connected before the Enhanced RTMP codec was known; reconnecting to announce it";
 
@@ -3241,6 +3345,15 @@ fn output_timestamp(
         None if coded => None,
         None => Some(anchor_output.max(floor)),
     }
+}
+
+/// Presentation time of a frame output at `timestamp` with composition
+/// offset `cts`.
+fn presentation(timestamp: u64, cts: i64) -> i64 {
+    // AGY C3: saturating near the i64 bounds.
+    i64::try_from(timestamp)
+        .unwrap_or(i64::MAX)
+        .saturating_add(cts)
 }
 
 /// K6: delay left after a dump at least (its keyframe is awaited, frozen).
@@ -3599,6 +3712,114 @@ mod tests {
         let next = state.next_anchor(&cadence, 0, &[(0, 67)]);
         assert_eq!(next, 8100);
         assert_eq!(tick(next + 67), tick(8134) + 1);
+    }
+    /// AGY minor 5: a stop queued while the destination is retried ends the
+    /// wait at once instead of after the back-off (up to 30 s).
+    #[tokio::test]
+    async fn agy_stop_during_upstream_retry_back_off_is_immediate() {
+        let (sender, mut receiver) = command_channel();
+        let cancel = CancellationToken::new();
+        let mut retry = RETRY_SECONDS.len();
+        let started = Instant::now();
+        let stop = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            sender.send_replace(Some(TimelineAction {
+                route_id: "custom".into(),
+                generation: 3,
+                revision: 9,
+                kind: TimelineActionKind::Stop,
+            }));
+            sender
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_retry(&cancel, &mut retry, &mut receiver, 3),
+        )
+        .await
+        .expect("the back-off ignored the stop");
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(stop.await.unwrap());
+    }
+    /// AGY minor 5: an AVC end of sequence is a signal, not coded media (no
+    /// clock check: encoders send it at timestamp 0).
+    #[test]
+    fn agy_avc_end_of_sequence_is_a_signal() {
+        let eos = media_message(rtmp::VIDEO, &[0x17, 2, 0, 0, 0]);
+        assert_eq!(classify(&eos).unwrap(), MediaClass::Signal);
+    }
+    /// AGY minor 5: the received media never overrides the capability
+    /// flags the publisher declared for a FourCC in its info map.
+    #[test]
+    fn agy_observed_media_keeps_declared_fourcc_flags() {
+        let declared = Value::object([(
+            "videoFourCcInfoMap",
+            Value::object([("hvc1", Value::Number(1.0))]),
+        )]);
+        let mut caps = EnhancedCaps::from_connect(Some(&declared));
+        let media = SessionMedia {
+            coded_fourccs: vec![*b"hvc1"],
+            ..SessionMedia::default()
+        };
+        caps.observe(&media);
+        assert_eq!(caps.video, vec![(*b"hvc1", 1.0)]);
+    }
+    /// AGY I6: a ManyTracks message repeating a trackId (e.g. millions of
+    /// empty `(0, size 0)` entries) or listing more tracks than a type may
+    /// have is refused while parsing, before any per-track allocation.
+    #[test]
+    fn agy_i6_repeated_or_excess_multitrack_entries_are_refused() {
+        // Video Multitrack (packet 6), ManyTracks (1) of CodedFramesX (3).
+        let many = |ids: &[u8]| {
+            let mut payload = vec![0x80 | 1 << 4 | 6, 1 << 4 | 3, b'h', b'v', b'c', b'1'];
+            for id in ids {
+                payload.extend_from_slice(&[*id, 0, 0, 0]);
+            }
+            payload
+        };
+        let ok = parse_ex(&many(&[0, 1]), true).unwrap();
+        assert_eq!(ok.tracks.len(), 2);
+        let repeated = parse_ex(&many(&[0; 100_000]), true).unwrap_err();
+        assert!(repeated.message.contains("repeats track"), "{repeated}");
+        let ids: Vec<u8> = (0..=MAX_TRACKS_PER_TYPE as u8).collect();
+        let excess = parse_ex(&many(&ids), true).unwrap_err();
+        assert!(excess.message.contains("tracks"), "{excess}");
+    }
+    /// AGY C3: presentation times near the i64 bounds saturate instead of
+    /// overflowing (a panic in debug builds).
+    #[test]
+    fn agy_c3_extreme_presentation_times_saturate() {
+        let mut state = Playback::new();
+        state.cursor = Some(1);
+        state.last_video_pts.insert(0, i64::MAX - 1);
+        let next = state.next_anchor(&HashMap::new(), 0, &[(0, -8_388_608)]);
+        assert_eq!(next, i64::MAX as u64);
+        assert_eq!(presentation(u64::MAX, 8_388_607), i64::MAX);
+        assert_eq!(presentation(1000, -67), 933);
+    }
+    /// AGY I3: an anchor far past the reference video's last DTS (a long
+    /// video stall, an extreme composition offset) is found without walking
+    /// every frame interval in between.
+    #[test]
+    fn agy_i3_distant_anchor_is_found_in_bounded_steps() {
+        let mut state = Playback::new();
+        state.cursor = Some(1);
+        state.last_by_track.insert((rtmp::VIDEO, 0), 1000);
+        state.last_output = 1000 + 50_000_000_000;
+        let mut video = TrackCadence::default();
+        for source in [0, 33, 67, 100] {
+            video.observe(source);
+        }
+        let cadence = HashMap::from([((rtmp::VIDEO, 0), video)]);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(state.next_anchor(&cadence, 0, &[(0, 0)]));
+        });
+        let next = receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("next_anchor did not finish within 2 s");
+        // Whole 33/34/33 ms cycles, then the first step reaching the floor.
+        assert_eq!(next, 1000 + 50_000_000_033);
     }
     #[test]
     fn segment_mapping_never_repeats_a_track_dts() {

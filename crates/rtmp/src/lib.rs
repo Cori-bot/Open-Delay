@@ -194,7 +194,10 @@ pub fn on_status(stream_id: u32, code: &str, description: &str) -> Result<Messag
                 (
                     "level",
                     V::String(
-                        if code.ends_with("Failed") || code.ends_with("BadName") {
+                        if code.ends_with("Failed")
+                            || code.ends_with("BadName")
+                            || code.ends_with("Rejected")
+                        {
                             "error"
                         } else {
                             "status"

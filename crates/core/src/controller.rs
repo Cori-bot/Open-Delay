@@ -215,6 +215,8 @@ struct Runtime {
     warnings: Vec<RouteWarning>,
     /// K6: delay selected before a dump in flight; applied by `applied`.
     dump_target: Option<u64>,
+    /// AGY I1: the output was stopped for lack of history (once per session).
+    stopped: bool,
 }
 #[derive(Debug, Clone)]
 struct Pending {
@@ -664,11 +666,28 @@ impl Controller {
         revision: u64,
         actual_source_ms: u64,
     ) -> Result<(), CoreError> {
+        let latest = self
+            .runtime
+            .get(id)
+            .map_or(0, |s| s.progress.latest_source_ms);
+        self.applied_at(id, generation, revision, actual_source_ms, latest)
+    }
+    /// `applied` measured against the engine's live edge `latest_source_ms`
+    /// (AGY I2: the last progress tick may predate the applied keyframe).
+    pub fn applied_at(
+        &mut self,
+        id: &str,
+        generation: u64,
+        revision: u64,
+        actual_source_ms: u64,
+        latest_source_ms: u64,
+    ) -> Result<(), CoreError> {
         let mode = self.config.preferences.mode;
         let s = self.session(id, generation)?;
         if s.revision != revision || (s.resume.is_some() && !s.seeking) {
             return Err(CoreError::StaleSession);
         }
+        s.progress.latest_source_ms = s.progress.latest_source_ms.max(latest_source_ms);
         s.actual_latency = s.progress.latest_source_ms.saturating_sub(actual_source_ms);
         s.effective = s.actual_latency;
         if s.desired == 0 {
@@ -716,7 +735,9 @@ impl Controller {
     ) -> Result<(), CoreError> {
         let s = self.session(id, generation)?;
         s.actual_latency = s.progress.latest_source_ms.saturating_sub(actual_source_ms);
-        s.effective = if s.resume.is_some() || (s.desired == 0 && !s.seeking) {
+        // AGY C2: only `applied` turns a live output into a delayed one; the
+        // transport latency of a live output is never an effective delay.
+        s.effective = if s.resume.is_some() || s.effective == 0 || (s.desired == 0 && !s.seeking) {
             0
         } else {
             s.actual_latency
@@ -921,7 +942,10 @@ impl Controller {
     /// Admission of `delay` for `id` against the shared byte budget and the
     /// shared history entry capacity, projected from the observed rates.
     fn can_prepare(&self, id: &str, delay: u64) -> Result<(), &'static str> {
-        let requested = &self.runtime[id];
+        // AGY minor 6: callers checked the route; never panic on a miss.
+        let Some(requested) = self.runtime.get(id) else {
+            return Ok(());
+        };
         let span = Self::available(requested);
         if span < 1000 {
             return Ok(());
@@ -964,7 +988,14 @@ impl Controller {
             .unwrap_or(Ok(()));
         let s = self.runtime.get_mut(id).ok_or(CoreError::UnknownRoute)?;
         let available = Self::available(s);
-        if s.effective > 0 && available.saturating_add(2000) < s.effective {
+        // AGY I1: a live return in progress (desired 0) is left to complete;
+        // the stop is queued once, replacing any older queued action.
+        if !s.stopped
+            && s.desired > 0
+            && s.effective > 0
+            && available.saturating_add(2000) < s.effective
+        {
+            s.stopped = true;
             s.degraded = true;
             s.capacity_reason = Some("byte_budget");
             s.delay_error =
@@ -973,12 +1004,14 @@ impl Controller {
             s.pending = None;
             s.seeking = false;
             s.revision += 1;
-            self.actions.push(TimelineAction {
+            let action = TimelineAction {
                 route_id: id.into(),
                 generation: s.generation,
                 revision: s.revision,
                 kind: TimelineActionKind::Stop,
-            });
+            };
+            self.actions.retain(|a| a.route_id != id);
+            self.actions.push(action);
             return Ok(());
         }
         if let Err(reason) = pending_fits {

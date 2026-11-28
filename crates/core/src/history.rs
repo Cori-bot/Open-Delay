@@ -200,7 +200,12 @@ impl DiskHistory {
             .write(true)
             .create_new(true)
             .open(&path)?;
-        file.set_len(capacity)?;
+        if let Err(error) = file.set_len(capacity) {
+            // AGY minor 6: no ring file is left behind by a failed creation.
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(error.into());
+        }
         Ok(Self {
             file: Some(file),
             path: path.as_ref().to_owned(),
@@ -374,7 +379,7 @@ impl DiskHistory {
                 .find(|(_, ts)| *ts <= target_ms)
                 .map(|(seq, _)| *seq)
         };
-        found.map(|seq| self.entries[&seq].clone())
+        found.and_then(|seq| self.entries.get(&seq).cloned())
     }
     pub fn first_keyframe_after(
         &self,
@@ -393,20 +398,22 @@ impl DiskHistory {
                 .find(|(_, ts)| *ts >= target_ms)
                 .map(|(seq, _)| *seq)
         };
-        found.map(|seq| self.entries[&seq].clone())
+        found.and_then(|seq| self.entries.get(&seq).cloned())
     }
     pub fn next(&self, route_id: &str, generation: u64, after_sequence: u64) -> Option<PacketMeta> {
         let sequences = &self.route(route_id, generation)?.sequences;
         let at = sequences.partition_point(|seq| *seq <= after_sequence);
-        sequences.get(at).map(|seq| self.entries[seq].clone())
+        sequences
+            .get(at)
+            .and_then(|seq| self.entries.get(seq).cloned())
     }
     pub fn oldest(&self, route_id: &str, generation: u64) -> Option<PacketMeta> {
         let seq = self.route(route_id, generation)?.sequences.front()?;
-        Some(self.entries[seq].clone())
+        self.entries.get(seq).cloned()
     }
     pub fn latest(&self, route_id: &str, generation: u64) -> Option<PacketMeta> {
         let seq = self.route(route_id, generation)?.sequences.back()?;
-        Some(self.entries[seq].clone())
+        self.entries.get(seq).cloned()
     }
     pub fn configurations(
         &self,
@@ -422,7 +429,10 @@ impl DiskHistory {
             .values()
             .filter_map(|list| {
                 let end = list.partition_point(|seq| *seq <= before_sequence);
-                end.checked_sub(1).map(|i| self.entries[&list[i]].clone())
+                // AGY minor 6: lookups never panic under the history lock.
+                end.checked_sub(1)
+                    .and_then(|i| list.get(i))
+                    .and_then(|seq| self.entries.get(seq).cloned())
             })
             .collect();
         packets.sort_by_key(|p| p.sequence);

@@ -629,6 +629,20 @@ impl Obs {
         self.source += FRAME_MS;
         tokio::time::sleep(Duration::from_millis(u64::from(FRAME_MS))).await;
     }
+    /// A tagged inter frame (no keyframe) one `FRAME_MS` later.
+    async fn inter_frame(&mut self) {
+        let mut frame = tagged_keyframe(self.session, self.source);
+        let mut payload = frame.payload.to_vec();
+        payload[0] = 0x27;
+        frame.payload = payload.into();
+        send(&mut self.writer, frame).await;
+        self.latest.store(
+            self.session * SESSION_SPAN + u64::from(self.source),
+            Ordering::SeqCst,
+        );
+        self.source += FRAME_MS;
+        tokio::time::sleep(Duration::from_millis(u64::from(FRAME_MS))).await;
+    }
     async fn feed_for(&mut self, duration: Duration) {
         let end = Instant::now() + duration;
         while Instant::now() < end {
@@ -1005,6 +1019,53 @@ async fn r13_delay_change_while_destination_connects_rebuilds_the_new_target() {
         (2..=3).contains(&reconnects),
         "{reconnects} destination connections for one delay change"
     );
+    h.shutdown().await;
+}
+
+/// AGY C1: a go-live superseded by a longer delay before its live keyframe
+/// exists is never executed: the output stays at the applied delay until the
+/// new one is built, and never returns to live.
+#[tokio::test]
+async fn agy_c1_superseded_go_live_never_returns_the_output_to_live() {
+    const DELAY: u64 = 2000;
+    const NEW_DELAY: u64 = 4000;
+    let h = Harness::new().await;
+    let mut obs = h.protected_session(DELAY).await;
+    // Inter frames only: the go-live waits for a live keyframe.
+    obs.inter_frame().await;
+    assert!(h.execute("live", Action::GoLive).success);
+    for _ in 0..3 {
+        obs.inter_frame().await;
+    }
+    assert!(
+        h.execute(
+            "longer",
+            Action::SetDelay {
+                delay_ms: NEW_DELAY
+            }
+        )
+        .success
+    );
+    let superseded = h.platform.session(1).len();
+    let mut seen = vec![];
+    obs.feed_until(&h.service, Duration::from_secs(12), &mut seen, |r| {
+        r.effective_mode == "instant_delayed" && r.effective_delay_ms + 300 >= NEW_DELAY
+    })
+    .await;
+    obs.feed_for(Duration::from_millis(500)).await;
+    // The applied delay lands on a keyframe a few frames short of DELAY.
+    let margin = 500;
+    for frame in &h.platform.session(1)[superseded..] {
+        let lag = frame.lag.unwrap();
+        assert!(
+            lag + margin >= DELAY,
+            "frame sent {lag} ms behind source after the go-live was superseded"
+        );
+    }
+    for status in &seen {
+        assert_ne!(status.effective_mode, "live", "{status:?}");
+        assert_eq!(status.desired_delay_ms, NEW_DELAY, "{status:?}");
+    }
     h.shutdown().await;
 }
 
@@ -2275,6 +2336,75 @@ async fn c1_undeclared_enhanced_codec_is_announced_before_any_frame() {
     platform.abort();
 }
 
+/// AGY I5: a self-describing Enhanced audio codec sent without any
+/// SequenceStart (Opus) is announced in the destination connect before any
+/// of its frames is written.
+#[tokio::test]
+async fn agy_i5_audio_codec_without_sequence_start_is_announced() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = service(dir.path(), upstream.local_addr().unwrap());
+    let (ingest, server) = start_ingest(&service).await;
+    // (Opus announced, Opus frames written) per destination connection.
+    let by_connection = Arc::new(Mutex::new(Vec::<(bool, usize)>::new()));
+    let log = by_connection.clone();
+    let platform = tokio::spawn(async move {
+        loop {
+            let (mut reader, _writer, connect) = accept_publish_recording_connect(&upstream).await;
+            let announced = matches!(
+                connect.get("fourCcList"),
+                Some(Value::StrictArray(list)) if list.contains(&Value::String("Opus".into()))
+            );
+            let index = {
+                let mut log = log.lock().unwrap();
+                log.push((announced, 0));
+                log.len() - 1
+            };
+            while let Ok(message) = reader.read_message().await {
+                if message.type_id == rtmp::AUDIO && message.payload.first() == Some(&0x91) {
+                    log.lock().unwrap()[index].1 += 1;
+                }
+            }
+        }
+    });
+    let mut writer = publish(ingest).await;
+    send(&mut writer, video_config()).await;
+    let started = Instant::now();
+    for frame in 0..40u32 {
+        let at = frame * 50;
+        tokio::time::sleep_until(started + Duration::from_millis(u64::from(at))).await;
+        if frame % 2 == 0 {
+            send(&mut writer, keyframe(at, 0)).await;
+        }
+        send(
+            &mut writer,
+            media(rtmp::AUDIO, at, vec![0x91, b'O', b'p', b'u', b's', 1, 2]),
+        )
+        .await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let connections = by_connection.lock().unwrap().clone();
+    assert!(
+        connections
+            .iter()
+            .all(|(announced, frames)| *announced || *frames == 0),
+        "Opus written on a connection that did not announce it: {connections:?}"
+    );
+    assert!(
+        connections
+            .iter()
+            .any(|(announced, frames)| *announced && *frames > 0),
+        "no Opus output: {connections:?}"
+    );
+    service.shutdown.cancel();
+    drop(writer);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+    platform.abort();
+}
+
 /// One forwarded A/V message of the multitrack tests: configuration or coded
 /// frame (keyframe flag, embedded source DTS).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2370,6 +2500,7 @@ async fn c2_multitrack_obs_is_relayed_intact_and_reanchors_every_track() {
             (3600, "live", Action::GoLive),
         ],
         4800,
+        (4, 2, 1),
     )
     .await;
 }
@@ -2387,11 +2518,19 @@ async fn k6_multitrack_dump_and_panic_keep_every_track_guarantee() {
             (4300, "panic", Action::Panic),
         ],
         5200,
+        // AGY minor 11: initial + four re-anchors; two replays, then the
+        // dump and the panic both jump forward.
+        (5, 2, 2),
     )
     .await;
 }
 
-async fn multitrack_reanchors(schedule: Vec<(u64, &str, Action)>, run_ms: u64) {
+/// `expected`: configurations per track, backward and forward source jumps.
+async fn multitrack_reanchors(
+    schedule: Vec<(u64, &str, Action)>,
+    run_ms: u64,
+    expected: (usize, usize, usize),
+) {
     let dir = tempfile::tempdir().unwrap();
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let service = service(dir.path(), upstream.local_addr().unwrap());
@@ -2504,7 +2643,7 @@ async fn multitrack_reanchors(schedule: Vec<(u64, &str, Action)>, run_ms: u64) {
         })
         .collect();
     assert!(
-        configs.iter().all(|count| *count == configs[0]) && configs[0] >= 4,
+        configs.iter().all(|count| *count == expected.0),
         "configs per track {configs:?}: every re-anchor must send all four"
     );
     for key in keys {
@@ -2543,10 +2682,70 @@ async fn multitrack_reanchors(schedule: Vec<(u64, &str, Action)>, run_ms: u64) {
         .map(|pair| pair[1] as i64 - pair[0] as i64)
         .filter(|jump| jump.abs() > 300)
         .collect();
-    assert!(
-        jumps.iter().filter(|jump| **jump < 0).count() >= 2 && jumps.iter().any(|jump| *jump > 0),
-        "expected two replays and one live return, source jumps {jumps:?}"
+    assert_eq!(
+        (
+            jumps.iter().filter(|jump| **jump < 0).count(),
+            jumps.iter().filter(|jump| **jump > 0).count()
+        ),
+        (expected.1, expected.2),
+        "backward and forward source jumps {jumps:?}"
     );
+    service.shutdown.cancel();
+    drop(writer);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+    platform.abort();
+}
+
+/// AGY I4: a lower video track configured after keyframes of a higher one
+/// were indexed does not make a seek to those keyframes fatal: the anchor
+/// message's own tracks must be configured, not the new reference track.
+#[tokio::test]
+async fn agy_i4_late_lower_video_track_keeps_earlier_seek_points_usable() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = service(dir.path(), upstream.local_addr().unwrap());
+    let (ingest, server) = start_ingest(&service).await;
+    let platform = tokio::spawn(async move {
+        loop {
+            let (mut reader, _writer, _) = accept_publish_recording_connect(&upstream).await;
+            while reader.read_message().await.is_ok() {}
+        }
+    });
+    let mut writer = publish(ingest).await;
+    // Video track 1 (hvc1) first, alone, with keyframes every 500 ms.
+    send(&mut writer, twitch_configs().remove(1)).await;
+    let started = Instant::now();
+    let mut delayed = false;
+    for frame in 0..70u64 {
+        let at = frame * 50;
+        tokio::time::sleep_until(started + Duration::from_millis(at)).await;
+        let keyframe = frame % 10 == 0;
+        if frame == 30 {
+            // Video track 0 (legacy AVC) joins: the lowest configured track.
+            send(&mut writer, video_config()).await;
+        }
+        send(&mut writer, twitch_video(1, keyframe, at)).await;
+        if frame >= 30 {
+            send(&mut writer, twitch_video(0, keyframe, at)).await;
+        }
+        if frame == 50 && !delayed {
+            // Target 500 ms: a keyframe of track 1 alone.
+            let result = service.lock_controller().execute(Command {
+                id: "seek".into(),
+                route_ids: None,
+                action: Action::SetDelay { delay_ms: 2000 },
+            });
+            assert!(result.success, "{result:?}");
+            delayed = true;
+        }
+    }
+    let status = route_status(&service);
+    assert!(status.error.is_none(), "{status:?}");
+    assert!(status.is_connected, "{status:?}");
+    assert_eq!(status.effective_mode, "instant_delayed", "{status:?}");
     service.shutdown.cancel();
     drop(writer);
     timeout(Duration::from_secs(15), server)

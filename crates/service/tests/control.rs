@@ -335,6 +335,38 @@ async fn t11b_history_ring_is_removed_on_stop_and_orphans_at_start() {
     assert_eq!(history_rings(dir.path()), vec!["history-notes.ring"]);
 }
 
+/// AGY I8: a configuration that cannot be read (here a directory in its
+/// place) starts on defaults without writing over or failing on that path.
+#[tokio::test]
+async fn agy_i8_unreadable_config_starts_on_defaults_without_overwriting_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    std::fs::create_dir(&config_path).unwrap();
+    std::fs::write(config_path.join("keep.txt"), b"kept").unwrap();
+    let running = start_from_disk(
+        config_path.clone(),
+        dir.path().into(),
+        dir.path().into(),
+        Some(0),
+        Some(0),
+    )
+    .await
+    .expect("startup on defaults");
+    assert!(config_path.is_dir());
+    assert_eq!(
+        std::fs::read(config_path.join("keep.txt")).unwrap(),
+        b"kept"
+    );
+    let status = running.service.snapshot().unwrap();
+    assert!(status["configuration_warning"]
+        .as_str()
+        .unwrap()
+        .contains("could not be read"));
+    tokio::time::timeout(Duration::from_secs(5), running.stop())
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn invalid_config_is_quarantined_and_warning_is_visible_after_startup() {
     let dir = tempfile::tempdir().unwrap();

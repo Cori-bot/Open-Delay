@@ -796,7 +796,7 @@ pub async fn start(
     data_dir: PathBuf,
     ui_dir: PathBuf,
 ) -> Result<RunningService, Error> {
-    start_with_config(config_path, data_dir, ui_dir, |_| (config, None)).await
+    start_with_config(config_path, data_dir, ui_dir, |_| (config, None, true)).await
 }
 
 /// Loads and recovers configuration only after acquiring the data-directory lock.
@@ -816,7 +816,7 @@ pub async fn start_from_disk(
         if let Some(port) = rtmp_port {
             config.preferences.rtmp_port = port;
         }
-        (config, outcome.warning)
+        (config, outcome.warning, outcome.can_persist)
     })
     .await
 }
@@ -825,7 +825,7 @@ async fn start_with_config(
     config_path: PathBuf,
     data_dir: PathBuf,
     ui_dir: PathBuf,
-    load: impl FnOnce(&std::path::Path) -> (Config, Option<String>),
+    load: impl FnOnce(&std::path::Path) -> (Config, Option<String>, bool),
 ) -> Result<RunningService, Error> {
     std::fs::create_dir_all(&data_dir)?;
     let instance_lock = std::fs::OpenOptions::new()
@@ -838,7 +838,7 @@ async fn start_with_config(
         .try_lock_exclusive()
         .map_err(|_| "Open-Delay is already using this data directory")?;
     let config_gate = config_write_gate().lock().await;
-    let (mut config, warning) = load(&config_path);
+    let (mut config, warning, can_persist) = load(&config_path);
     config.validate()?;
     let orphans = clean_abandoned_history(&data_dir)?;
     let lan_bound = config.preferences.lan_ingest;
@@ -853,7 +853,10 @@ async fn start_with_config(
     let rtmp_addr = rtmp.local_addr()?;
     config.preferences.api_port = api_addr.port();
     config.preferences.rtmp_port = rtmp_addr.port();
-    config.save(&config_path)?;
+    // AGY I8: an unread (or not moved aside) file stays as it is.
+    if can_persist {
+        config.save(&config_path)?;
+    }
     drop(config_gate);
     let diagnostics: Arc<Diagnostics> = Arc::default();
     let mut history = engine::open_history(&data_dir, &config)?;
