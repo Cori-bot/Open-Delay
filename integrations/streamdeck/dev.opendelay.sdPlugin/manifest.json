@@ -1,6 +1,6 @@
 {
   "Name": "Open-Delay",
-  "Version": "0.1.0.0",
+  "Version": "0.2.0.0",
   "Author": "Open-Delay contributors",
   "Description": "Control your local Open-Delay streaming engine.",
   "UUID": "dev.opendelay",
@@ -26,7 +26,7 @@
       "UUID": "dev.opendelay.setdelay",
       "Name": "Set Delay",
       "Tooltip": "Prepare and apply a delay; zero returns live.",
-      "Icon": "imgs/delay",
+      "Icon": "imgs/setdelay",
       "Controllers": [
         "Keypad"
       ],
@@ -34,12 +34,12 @@
       "PropertyInspectorPath": "ui/settings.html",
       "States": [
         {
-          "Image": "imgs/delay",
+          "Image": "imgs/setdelay-key",
           "TitleAlignment": "bottom",
           "FontSize": 14
         },
         {
-          "Image": "imgs/delay",
+          "Image": "imgs/setdelay-key-on",
           "TitleAlignment": "bottom",
           "FontSize": 14
         }
@@ -50,7 +50,7 @@
       "UUID": "dev.opendelay.golive",
       "Name": "Go Live",
       "Tooltip": "Cancel preparation and return to live.",
-      "Icon": "imgs/live",
+      "Icon": "imgs/golive",
       "Controllers": [
         "Keypad"
       ],
@@ -58,12 +58,12 @@
       "PropertyInspectorPath": "ui/settings.html",
       "States": [
         {
-          "Image": "imgs/live",
+          "Image": "imgs/golive-key",
           "TitleAlignment": "bottom",
           "FontSize": 14
         },
         {
-          "Image": "imgs/live",
+          "Image": "imgs/golive-key-on",
           "TitleAlignment": "bottom",
           "FontSize": 14
         }
@@ -83,12 +83,12 @@
       "PropertyInspectorPath": "ui/settings.html",
       "States": [
         {
-          "Image": "imgs/toggle",
+          "Image": "imgs/toggle-key",
           "TitleAlignment": "bottom",
           "FontSize": 14
         },
         {
-          "Image": "imgs/toggle",
+          "Image": "imgs/toggle-key-on",
           "TitleAlignment": "bottom",
           "FontSize": 14
         }
@@ -106,12 +106,12 @@
       "PropertyInspectorPath": "ui/settings.html",
       "States": [
         {
-          "Image": "imgs/status",
+          "Image": "imgs/status-key",
           "TitleAlignment": "bottom",
           "FontSize": 14
         },
         {
-          "Image": "imgs/status",
+          "Image": "imgs/status-key-on",
           "TitleAlignment": "bottom",
           "FontSize": 14
         }
@@ -130,12 +130,12 @@
       "PropertyInspectorPath": "ui/settings.html",
       "States": [
         {
-          "Image": "imgs/dump",
+          "Image": "imgs/dump-key",
           "TitleAlignment": "bottom",
           "FontSize": 14
         },
         {
-          "Image": "imgs/dump",
+          "Image": "imgs/dump-key-on",
           "TitleAlignment": "bottom",
           "FontSize": 14
         }
@@ -154,12 +154,12 @@
       "PropertyInspectorPath": "ui/settings.html",
       "States": [
         {
-          "Image": "imgs/panic",
+          "Image": "imgs/panic-key",
           "TitleAlignment": "bottom",
           "FontSize": 14
         },
         {
-          "Image": "imgs/panic",
+          "Image": "imgs/panic-key-on",
           "TitleAlignment": "bottom",
           "FontSize": 14
         }

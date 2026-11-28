@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { keySvg, dataUrl } from './keys.mjs';
 import { buttonState, commandFor, parseStreamDeckEvent, StatusCursor, EngineChangedError, CommandOutcomeUncertainError } from './client.mjs';
 
 // Actions that need an engine capability (K6): absent capability → N/A, nothing sent.
@@ -13,7 +14,7 @@ const describe = error => error?.message ?? String(error);
 // Stream Deck key logic, independent of the WebSocket and the process so it can be tested.
 // Status comes from the SSE subscription; polling is only a fallback while SSE is unavailable.
 export function createPlugin({
-  client, send, log = console, exit = code => process.exit(code), uuid = randomUUID,
+  client, send, log = console, exit = code => process.exit(code), uuid = randomUUID, language = 'en',
   sleep = defaultSleep, now = Date.now, pollMs = 500, idleMs = 1500, backoffMs = 500, maxBackoffMs = 10000,
 }) {
   const contexts = new Map();
@@ -30,6 +31,13 @@ export function createPlugin({
   const epochOf = value => client.epochOf?.(value) ?? client.epoch;
 
   const alert = context => send({ event: 'showAlert', context });
+  // Localized key faces (the manifest images are the English fallback).
+  function paint(context, action) {
+    for (const state of [0, 1]) {
+      try { send({ event: 'setImage', context, payload: { image: dataUrl(keySvg(action, { active: state === 1, language })), target: 0, state } }); }
+      catch { return; }
+    }
+  }
   function render(context, state) {
     const entry = contexts.get(context);
     if (!entry || entry.title === state.title && entry.active === state.active) return;
@@ -171,6 +179,7 @@ export function createPlugin({
     if (message.event === 'willAppear') {
       const entry = { settings: message.payload?.settings ?? {}, action: message.action, busy: false };
       contexts.set(message.context, entry);
+      paint(message.context, message.action);
       render(message.context, stateFor(message.context, entry));
       if (GATED[message.action] && lastStatus) void refreshCapabilitiesIfNeeded();
     } else if (message.event === 'willDisappear') contexts.delete(message.context);
