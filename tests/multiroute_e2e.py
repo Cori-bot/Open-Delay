@@ -13,6 +13,9 @@ import subprocess
 import time
 import urllib.request
 
+from e2e_cleanup import Cleanup, remove_history_rings, request_shutdown, stop_process
+from media_analysis import dts_order
+
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--ffmpeg', required=True, type=Path)
@@ -46,6 +49,7 @@ def spawn(name, argv):
     owned.append((name, proc))
     record('process', name=name, pid=proc.pid)
     return proc
+
 
 
 def api(path, body=None):
@@ -123,20 +127,16 @@ def analyze_capture(path, reference, other_reference):
     other_hashes = {packet['data_hash'] for packet in packet_data(other_reference, True)}
     mismatches = sum(packet['data_hash'] not in own_hashes for packet in video)
     foreign = sum(packet['data_hash'] in other_hashes for packet in video)
-    regressions, previous = 0, {}
-    for packet in packets:
-        stream, dts = packet['stream_index'], float(packet['dts_time'])
-        if stream in previous and dts < previous[stream]:
-            regressions += 1
-        previous[stream] = dts
+    # AGY Mineur 11: FLV/RTMP require strictly increasing DTS per track (duplicates too).
+    order = dts_order(packets)
     decode = subprocess.run([ffmpeg, '-v', 'error', '-i', str(path), '-f', 'null', '-'],
         capture_output=True, creationflags=flags)
     path.with_suffix('.decode.log').write_bytes(decode.stderr)
     result = {'capture': path.name, 'packets': len(packets), 'video_packets': len(video),
         'video_payload_mismatches': mismatches, 'other_route_video_payloads': foreign,
-        'dts_regressions': regressions, 'decode_exit': decode.returncode,
+        'dts_regressions': order['regressions'], 'dts_non_increasing': order['non_increasing'], 'decode_exit': decode.returncode,
         'decode_error_bytes': len(decode.stderr)}
-    assert video and mismatches == 0 and foreign == 0 and regressions == 0, result
+    assert video and mismatches == 0 and foreign == 0 and order['non_increasing'] == 0, result
     assert decode.returncode == 0 and not decode.stderr, result
     return result
 
@@ -229,7 +229,9 @@ try:
     record('injected_failure', target='publisher-a', exit=publisher_a.returncode)
     wait_for('route A disconnected while route B remains connected', lambda _, r: not r['custom']['is_connected'] and r['kick']['is_connected'])
     response = command('survivor-live', 'go_live')
-    assert [item['route_id'] for item in response['results']] == ['kick'], response
+    # Go Live also cancels the pending delayed recovery for the disconnected route.
+    assert sorted(item['route_id'] for item in response['results']) == ['custom', 'kick'], response
+    assert all(item['success'] for item in response['results']), response
     wait_for('inactive grouped routes do not block survivor return live', lambda s, r: not s['transition_in_progress'] and r['kick']['effective_delay_ms'] == 0)
     observe(2)
     publisher_b.wait(timeout=30)
@@ -245,21 +247,15 @@ try:
     (run / 'summary.json').write_text(json.dumps(summary, indent=2))
     record('passed', **summary)
 finally:
+    # TR3/TR4: each step runs even if a previous one failed; a refused shutdown fails the run.
+    report = lambda line: record('cleanup_warning', detail=line)
+    cleanup = Cleanup(report)
     if base and token:
-        try:
-            api('/shutdown', {})
-        except Exception as error:
-            record('cleanup_warning', action='graceful_shutdown', error_type=type(error).__name__)
+        cleanup.step('graceful_shutdown', request_shutdown, lambda: api('/shutdown', {'force': True}), report)
     for name, proc in reversed(owned):
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
+        cleanup.step(f'stop {name}', stop_process, proc, name, report)
         record('process_exit', name=name, code=proc.returncode)
     for log in log_files:
-        log.close()
+        cleanup.step('close log', log.close)
+    cleanup.step('remove_history_rings', remove_history_rings, run / 'state', report)
+    cleanup.finish()

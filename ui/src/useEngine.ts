@@ -3,114 +3,220 @@ import { api, isDesktop, statusEvents } from './api';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { parseCommandResult } from './validation';
+import { createCommandScheduler } from './commandScheduler';
+import { acceptsStatus, commandProblem, describeError, hotkeyBinding, hotkeyCommand, joinProblems, mergeProblem, nativeProblems, nextBackoff, routesNeedRefresh, shouldHandleHotkey } from './engineLogic';
+import type { Problem } from './engineLogic';
 import type { Command, Preferences, RouteConfig, Status } from './types';
 export function useEngine() {
   const [status, setStatus] = useState<Status | null>(null);
   const [preferences, setPreferences] = useState<Preferences | null>(null);
   const [routes, setRoutes] = useState<RouteConfig[]>([]);
-  const [error, setError] = useState('');
-  const [transportError, setTransportError] = useState('');
-  const [nativeError, setNativeError] = useState('');
+  // Configuration revision the route list was read at (F3); null for older engines.
+  const [routesRevision, setRoutesRevision] = useState<string | null>(null);
+  const [error, setError] = useState<Problem | null>(null);
+  const [transportError, setTransportError] = useState<Problem | null>(null);
+  const [nativeError, setNativeError] = useState<Problem | null>(null);
   const [busy, setBusy] = useState(false);
-  const pendingCommands = useRef(0);
-  const commandQueue = useRef<Promise<void>>(Promise.resolve());
-  const latestCommand = useRef(0);
+  const acceptedStatus = useRef<Status | null>(null);
   const mounted = useRef(false);
   const lifecycle = useRef(0);
   const refreshId = useRef(0);
   const refreshController = useRef<AbortController | null>(null);
+  const routeController = useRef<AbortController | null>(null);
+  const routesRequest = useRef(0);
+  const offline = useRef(false);
+  const batchProblem = useRef<Problem | null>(null);
+  const scheduler = useRef(createCommandScheduler(command => api.command(command)));
+  // Status (`instance:sequence`) the route list was last reloaded for (F3); null asks again.
+  const lastRouteCheck = useRef<string | null>(null);
+  // AGY-I18: bumped after a failed route read so the check runs again without a new status.
+  const [routeRetry, setRouteRetry] = useState(0);
+  const reloadRoutes = useCallback(async () => {
+    // AGY-I18: a newer reload supersedes the one in flight instead of being dropped.
+    routeController.current?.abort();
+    const controller = new AbortController();
+    routeController.current = controller;
+    const request = ++routesRequest.current;
+    const epoch = lifecycle.current;
+    try {
+      const next = await api.routeList(controller.signal);
+      if (mounted.current && lifecycle.current === epoch && request === routesRequest.current) { setRoutes(next.routes); setRoutesRevision(next.revision); }
+    } catch (cause) {
+      if (!controller.signal.aborted) {
+        console.warn('Open-Delay: route list refresh failed', cause);
+        lastRouteCheck.current = null;
+        setTimeout(() => { if (mounted.current && lifecycle.current === epoch) setRouteRetry(value => value + 1); }, 2000);
+      }
+    } finally {
+      if (routeController.current === controller) routeController.current = null;
+    }
+  }, []);
+  const applyStatus = useCallback((next: Status) => {
+    const old = acceptedStatus.current;
+    if (!acceptsStatus(old, next, offline.current)) return;
+    const snapshot = offline.current ? next : { ...next, version: next.version ?? old?.version, endpoints: next.endpoints ?? old?.endpoints };
+    acceptedStatus.current = snapshot;
+    setStatus(snapshot);
+    setPreferences(old => JSON.stringify(old) === JSON.stringify(next.preferences) ? old : next.preferences);
+    setTransportError(null);
+    // Routes are only loaded by refresh(): reload them once the engine is reachable again.
+    if (offline.current) { offline.current = false; void reloadRoutes(); }
+  }, [reloadRoutes]);
   const refresh = useCallback(async () => {
     const epoch = lifecycle.current;
     const requestId = ++refreshId.current;
+    const routeRequest = ++routesRequest.current;
     refreshController.current?.abort();
     const controller = new AbortController(); refreshController.current = controller;
-    const [nextStatus, nextRoutes, nextPreferences] = await Promise.all([api.status(controller.signal), api.routes(controller.signal), api.preferences(controller.signal)]);
-    if (!mounted.current || controller.signal.aborted || lifecycle.current !== epoch || requestId !== refreshId.current) return;
-    setStatus(old => !old || nextStatus.sequence >= old.sequence || nextStatus.endpoints?.api_base !== old.endpoints?.api_base ? nextStatus : old);
-    setRoutes(nextRoutes); setPreferences(nextPreferences); setTransportError('');
-  }, []);
-  const reconnect=useCallback(async()=>{setStatus(null);await refresh();},[refresh]);
+    try {
+      const [nextStatus, nextRoutes] = await Promise.all([api.status(controller.signal), api.routeList(controller.signal)]);
+      if (!mounted.current || controller.signal.aborted || lifecycle.current !== epoch || requestId !== refreshId.current) return;
+      if (routeRequest === routesRequest.current) { setRoutes(nextRoutes.routes); setRoutesRevision(nextRoutes.revision); }
+      applyStatus(nextStatus);
+    } catch (cause) {
+      if (!controller.signal.aborted) throw cause;
+    }
+  }, [applyStatus]);
+  const reconnect = useCallback(async () => {
+    lifecycle.current += 1;
+    acceptedStatus.current = null;
+    lastRouteCheck.current = null;
+    setStatus(null);
+    await refresh();
+  }, [refresh]);
   useEffect(() => {
     mounted.current = true;
     lifecycle.current += 1;
     const abort = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
+    let pollTimer: ReturnType<typeof setTimeout> | undefined;
+    let streamTimer: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
+    let streaming = false;
+    let polling = false;
+    let streamInterrupted = false;
+    let attempt = 0;
     async function poll() {
+      polling = true;
+      const epoch = lifecycle.current;
+      const previous = acceptedStatus.current;
       try {
         const next = await api.status(abort.signal);
-        if (!stopped) { setStatus(old => !old || next.sequence >= old.sequence ? next : old); setPreferences(old => JSON.stringify(old) === JSON.stringify(next.preferences) ? old : next.preferences); setTransportError(''); }
-      } catch (cause) { if (!stopped) { setStatus(null); setTransportError(cause instanceof Error ? cause.message : 'Connection unavailable'); } }
-      if (!stopped) timer = setTimeout(poll, document.hidden ? 5000 : 1000);
+        if (!stopped && epoch === lifecycle.current) applyStatus(next);
+      } catch (cause) {
+        if (!stopped && epoch === lifecycle.current && previous === acceptedStatus.current) {
+          setStatus(null); offline.current = true; setTransportError(describeError(cause));
+        }
+      }
+      polling = false;
+      if (!stopped && !streaming) pollTimer = setTimeout(() => void poll(), document.hidden ? 5000 : 1000);
     }
-    void refresh().catch(cause => { if (!stopped) setTransportError(cause instanceof Error ? cause.message : 'Connection unavailable'); });
-    void statusEvents(abort.signal, next => { if (!stopped) { setStatus(old => !old || next.sequence >= old.sequence ? next : old); setPreferences(old => JSON.stringify(old) === JSON.stringify(next.preferences) ? old : next.preferences); setTransportError(''); } }).catch(() => { if (!stopped) { setStatus(null); void poll(); } });
-    return () => { stopped = true; mounted.current = false; lifecycle.current += 1; refreshController.current?.abort(); abort.abort(); clearTimeout(timer); };
-  }, [refresh]);
+    function connectStream() {
+      if (stopped) return;
+      void statusEvents(abort.signal, next => {
+        if (stopped) return;
+        streaming = true;
+        attempt = 0;
+        clearTimeout(pollTimer);
+        applyStatus(next);
+        if (streamInterrupted) { streamInterrupted = false; void reloadRoutes(); }
+      }).catch(cause => {
+        if (stopped) return;
+        // Keep the cause (S11) and fall back to polling while the stream reconnects with backoff.
+        console.warn('Open-Delay: status event stream interrupted; polling until it reconnects', cause);
+        streaming = false;
+        streamInterrupted = true;
+        if (!polling) { clearTimeout(pollTimer); void poll(); }
+        streamTimer = setTimeout(connectStream, nextBackoff(attempt++));
+      });
+    }
+    void refresh().catch(cause => { if (!stopped && !acceptedStatus.current) { offline.current = true; setTransportError(describeError(cause)); } });
+    connectStream();
+    return () => {
+      stopped = true;
+      mounted.current = false;
+      lifecycle.current += 1;
+      refreshController.current?.abort();
+      routeController.current?.abort();
+      routeController.current = null;
+      abort.abort();
+      clearTimeout(pollTimer);
+      clearTimeout(streamTimer);
+    };
+  }, [refresh, applyStatus, reloadRoutes]);
+  useEffect(() => {
+    // A route saved or removed elsewhere (desktop, another dock) changes the engine status first.
+    // AGY-I18: keyed on the instance too: a restarted engine counts its sequence again.
+    const check = status ? `${status.instance_id ?? ''}:${status.sequence}` : null;
+    if (!status || check === lastRouteCheck.current || !routesNeedRefresh(status, routes, routesRevision)) return;
+    lastRouteCheck.current = check;
+    void reloadRoutes();
+  }, [status, routes, routesRevision, reloadRoutes, routeRetry]);
   useEffect(() => {
     if (!isDesktop()) return;
     let stopped = false;
     const remove: (() => void)[] = [];
     let nativeRevision = 0;
     const desktopState = (value: unknown) => {
-      if (!value || typeof value !== 'object' || !('errors' in value) || !Array.isArray(value.errors) || !value.errors.every((entry: unknown) => typeof entry === 'string')) throw new Error('Invalid desktop status');
-      if (!stopped) setNativeError(value.errors.join(' · '));
+      // Coded diagnostics are translated (U-I4); older desktop builds still send plain text.
+      const problem = joinProblems(nativeProblems(value));
+      if (!stopped) setNativeError(problem);
     };
     async function attach() {
-      const statusRemove = await listen<unknown>('desktop-status', event => { nativeRevision++; try { desktopState(event.payload); } catch (cause) { if (!stopped) setNativeError(String(cause)); } });
+      const statusRemove = await listen<unknown>('desktop-status', event => { nativeRevision++; try { desktopState(event.payload); } catch (cause) { if (!stopped) setNativeError(describeError(cause)); } });
       if (stopped) { statusRemove(); return; } remove.push(statusRemove);
       const commandRemove = await listen<unknown>('command-result', event => {
         if (stopped) return;
         try {
           const result = parseCommandResult(event.payload);
-          setStatus(old => !old || result.status.sequence >= old.sequence ? { ...result.status, version: result.status.version ?? old?.version, endpoints: result.status.endpoints ?? old?.endpoints } : old);
-          if (!result.success) setError([result.message ?? result.reason, ...(result.results ?? []).filter(route => !route.success).map(route => `${route.route_id}: ${route.reason ?? 'refused'}`)].filter(Boolean).join(' · ') || 'Native command refused');
-        } catch (cause) { setError(String(cause)); }
+          if (!offline.current) applyStatus(result.status);
+          const refused = commandProblem(result);
+          if (refused) setError(refused);
+        } catch (cause) { setError(describeError(cause)); }
       });
       if (stopped) { commandRemove(); return; } remove.push(commandRemove);
       const revision = nativeRevision;
       const initial = await invoke('desktop_status');
       if (!stopped && revision === nativeRevision) desktopState(initial);
     }
-    void attach().catch(cause => { if (!stopped) setNativeError(String(cause)); });
+    void attach().catch(cause => { if (!stopped) setNativeError(describeError(cause)); });
     return () => { stopped = true; remove.forEach(unlisten => unlisten()); };
-  }, []);
+  }, [applyStatus]);
   const run = useCallback(async (command: Omit<Command, 'id'>) => {
-    const commandNumber = ++latestCommand.current;
-    const preceding = commandQueue.current;
-    let release!: () => void;
-    commandQueue.current = new Promise<void>(resolve => { release = resolve; });
-    pendingCommands.current += 1; setBusy(true); setError('');
+    // Commands overlapping in time form a batch: its most serious failure stays visible.
+    if (scheduler.current.pending === 0) batchProblem.current = null;
+    const epoch = lifecycle.current;
+    setBusy(true);
+    let failure: Problem | null = null;
     try {
-      // Dispatch in click order: a pending delay request must not arrive after Go Live.
-      await preceding;
-      const result = await api.command(command);
-      if (mounted.current) {
-        setStatus(old => !old || result.status.sequence >= old.sequence ? { ...result.status, version: result.status.version ?? old?.version, endpoints: result.status.endpoints ?? old?.endpoints } : old);
-        if (!result.success && commandNumber === latestCommand.current) setError([result.message ?? result.reason, ...(result.results ?? []).filter(route => !route.success).map(route => `${route.route_id}: ${route.reason ?? 'refused'}`)].join(' · '));
+      const outcome = await scheduler.current.run(command);
+      if (outcome.kind === 'done') {
+        if (mounted.current && epoch === lifecycle.current && !offline.current) applyStatus(outcome.result.status);
+        failure = commandProblem(outcome.result);
       }
     } catch (cause) {
-      if (mounted.current && commandNumber === latestCommand.current) setError(cause instanceof Error ? cause.message : 'Command failed');
+      failure = describeError(cause, { command: true });
+      // The outcome is unknown: show what the engine actually did right away.
+      if (mounted.current && epoch === lifecycle.current) {
+        void api.status().then(next => { if (mounted.current && epoch === lifecycle.current) applyStatus(next); }).catch(() => undefined);
+      }
     } finally {
-      release();
-      pendingCommands.current = Math.max(0, pendingCommands.current - 1);
-      if (mounted.current) setBusy(pendingCommands.current > 0);
+      batchProblem.current = mergeProblem(batchProblem.current, failure);
+      if (mounted.current) {
+        const idle = scheduler.current.pending === 0;
+        setBusy(!idle);
+        if (failure || idle) setError(batchProblem.current);
+      }
     }
-  }, []);
+  }, [applyStatus]);
   useEffect(() => {
     if (isDesktop() || !preferences) return;
     const keydown = (event: KeyboardEvent) => {
-      const target = event.target;
-      if (event.repeat || target instanceof HTMLElement && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(target.tagName))) return;
-      const binding = [event.ctrlKey ? 'Ctrl' : '', event.altKey ? 'Alt' : '', event.shiftKey ? 'Shift' : '', event.metaKey ? 'Meta' : '', event.key.length === 1 ? event.key.toUpperCase() : event.key].filter(Boolean).join('+');
-      const keys = preferences.hotkeys;
-      if (binding === keys.go_live) { event.preventDefault(); void run({ action: 'go_live' }); }
-      else if (binding === keys.toggle_overlay) { event.preventDefault(); void run({ action: 'toggle_overlay' }); }
-      else if (binding === keys.custom_delay) { event.preventDefault(); void run({ action: 'prepare_delay', delay_ms: keys.custom_delay_ms }); }
-      else if (binding === keys.start_delay) { event.preventDefault(); void run({ action: 'prepare_delay', delay_ms: preferences.buffer_ms }); }
+      if (!shouldHandleHotkey(event)) return;
+      const command = hotkeyCommand(hotkeyBinding(event), preferences);
+      if (command) { event.preventDefault(); void run(command); }
     };
     document.addEventListener('keydown', keydown);
     return () => document.removeEventListener('keydown', keydown);
   }, [preferences, run]);
-  return { status, preferences, routes, error: error || transportError || nativeError, transportError, busy, run, refresh, reconnect, setError };
+  return { status, preferences, routes, error: mergeProblem(mergeProblem(nativeError, transportError), error), transportError, busy, run, refresh, reconnect, setError };
 }

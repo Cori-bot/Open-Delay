@@ -117,6 +117,54 @@
         }
       ],
       "DisableAutomaticStates": true
+    },
+    {
+      "UUID": "dev.opendelay.dump",
+      "Name": "Dump",
+      "Tooltip": "Cut the next N seconds of the delayed output (never broadcast).",
+      "Icon": "imgs/dump",
+      "Controllers": [
+        "Keypad"
+      ],
+      "SupportedInMultiActions": true,
+      "PropertyInspectorPath": "ui/settings.html",
+      "States": [
+        {
+          "Image": "imgs/dump",
+          "TitleAlignment": "bottom",
+          "FontSize": 14
+        },
+        {
+          "Image": "imgs/dump",
+          "TitleAlignment": "bottom",
+          "FontSize": 14
+        }
+      ],
+      "DisableAutomaticStates": true
+    },
+    {
+      "UUID": "dev.opendelay.panic",
+      "Name": "Panic",
+      "Tooltip": "Go live now without sending any more delayed content.",
+      "Icon": "imgs/panic",
+      "Controllers": [
+        "Keypad"
+      ],
+      "SupportedInMultiActions": true,
+      "PropertyInspectorPath": "ui/settings.html",
+      "States": [
+        {
+          "Image": "imgs/panic",
+          "TitleAlignment": "bottom",
+          "FontSize": 14
+        },
+        {
+          "Image": "imgs/panic",
+          "TitleAlignment": "bottom",
+          "FontSize": 14
+        }
+      ],
+      "DisableAutomaticStates": true
     }
   ]
 }

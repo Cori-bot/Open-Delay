@@ -1,7 +1,15 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, io::Write, path::Path};
+use std::{
+    collections::HashSet,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 pub const MAX_DELAY_MS: u64 = 600_000;
+/// Upper bound on packets retained in the shared history ring (all routes).
+/// `History` uses the same bound; the controller admits delays against it.
+pub const MAX_HISTORY_ENTRIES: usize = crate::DEFAULT_ENTRY_CAPACITY;
 pub const DEFAULT_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -30,7 +38,7 @@ pub enum Mode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Preferences {
     pub language: String,
     pub mode: Mode,
@@ -44,6 +52,28 @@ pub struct Preferences {
     pub quit_on_close: bool,
     pub onboarding_complete: bool,
     pub hotkeys: Hotkeys,
+    /// Shared secret LAN publishers must append to the local app
+    /// (`{local_app}~{lan_secret}`). A payload without this field deserializes
+    /// to an empty string, which `Controller::set_preferences` treats as "keep
+    /// the current secret" and `Config::load_recovering` replaces with a fresh
+    /// one; it is never persisted empty (validation refuses it). An empty value
+    /// (status snapshots) is not serialized at all.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lan_secret: String,
+}
+/// Fresh LAN secret: UUID v4 rendered without dashes (32 alphanumerics).
+pub fn generate_lan_secret() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+pub fn is_valid_lan_secret(secret: &str) -> bool {
+    (16..=64).contains(&secret.len()) && secret.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+impl Preferences {
+    /// Replace the LAN secret and return the new value.
+    pub fn regenerate_lan_secret(&mut self) -> String {
+        self.lan_secret = generate_lan_secret();
+        self.lan_secret.clone()
+    }
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -60,17 +90,24 @@ impl Default for Preferences {
             quit_on_close: false,
             onboarding_complete: false,
             hotkeys: Hotkeys::default(),
+            lan_secret: generate_lan_secret(),
         }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Hotkeys {
     pub start_delay: Option<String>,
     pub go_live: Option<String>,
     pub toggle_overlay: Option<String>,
     pub custom_delay: Option<String>,
     pub custom_delay_ms: u64,
+    /// K6: shortcut sending `dump` of `dump_seconds`.
+    pub dump: Option<String>,
+    /// K6: shortcut sending `panic`.
+    pub panic: Option<String>,
+    /// K6: seconds cut by the dump shortcut and the dashboard button (1–600).
+    pub dump_seconds: u64,
 }
 impl Default for Hotkeys {
     fn default() -> Self {
@@ -80,12 +117,14 @@ impl Default for Hotkeys {
             toggle_overlay: None,
             custom_delay: None,
             custom_delay_ms: 60_000,
+            dump: None,
+            panic: None,
+            dump_seconds: 5,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct Route {
     pub id: String,
     pub name: String,
@@ -95,8 +134,28 @@ pub struct Route {
     pub enabled: bool,
     pub include_in_group: bool,
 }
+impl Route {
+    /// True when the configured upstream sends media (and the stream key) in
+    /// clear text. Legacy `rtmp://` routes stay valid; the UI should warn.
+    pub fn is_cleartext(&self) -> bool {
+        // AGY I7: the scheme the engine connects with (the URL parser skips
+        // surrounding whitespace), not the first seven characters.
+        url::Url::parse(&self.upstream_url).is_ok_and(|url| url.scheme() == "rtmp")
+    }
+}
+/// Result of [`Config::load_recovering`].
+#[derive(Debug, Clone)]
+pub struct LoadOutcome {
+    pub config: Config,
+    /// Recoverable problem worth surfacing to the user (quarantined file,
+    /// regenerated secret that could not be saved, ...).
+    pub warning: Option<String>,
+    /// AGY I8: false when the file could not be read or moved aside: it is
+    /// still at the path and must not be overwritten by the defaults.
+    pub can_persist: bool,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default = "Config::deserialization_defaults")]
 pub struct Config {
     pub preferences: Preferences,
     pub routes: Vec<Route>,
@@ -108,16 +167,32 @@ impl Default for Config {
 }
 
 impl Config {
+    fn deserialization_defaults() -> Self {
+        let mut config = Self::initial();
+        config.preferences.lan_secret.clear();
+        config
+    }
+
     pub fn initial() -> Self {
         let mut config = Self {
             preferences: Preferences::default(),
             routes: vec![],
         };
         for (id, name, upstream) in [
-            ("twitch", "Twitch", "rtmp://live.twitch.tv/app"),
+            (
+                "twitch",
+                "Twitch",
+                // Twitch "Default" ingest (url_template_secure published by
+                // https://ingest.twitch.tv/ingests).
+                "rtmps://ingest.global-contribute.live-video.net/app",
+            ),
             ("tiktok", "TikTok", ""),
             ("kick", "Kick", ""),
-            ("youtube", "YouTube", "rtmp://a.rtmp.youtube.com/live2"),
+            (
+                "youtube",
+                "YouTube",
+                "rtmps://a.rtmps.youtube.com:443/live2",
+            ),
             ("restream", "Restream", ""),
             ("custom", "Custom RTMP", ""),
         ] {
@@ -140,10 +215,13 @@ impl Config {
             || p.buffer_ms > MAX_DELAY_MS
             || p.hotkeys.custom_delay_ms < 1_000
             || p.hotkeys.custom_delay_ms > MAX_DELAY_MS
+            || p.hotkeys.dump_seconds == 0
+            || p.hotkeys.dump_seconds > MAX_DELAY_MS / 1000
             || p.disk_bytes < 1024 * 1024
             || p.disk_bytes > 32 * 1024 * 1024 * 1024
             || p.cache_bytes > 256 * 1024 * 1024
             || (p.api_port != 0 && p.api_port == p.rtmp_port)
+            || !is_valid_lan_secret(&p.lan_secret)
         {
             return Err(CoreError::Invalid("Invalid preferences".into()));
         }
@@ -153,6 +231,8 @@ impl Config {
             &p.hotkeys.go_live,
             &p.hotkeys.toggle_overlay,
             &p.hotkeys.custom_delay,
+            &p.hotkeys.dump,
+            &p.hotkeys.panic,
         ]
         .into_iter()
         .flatten()
@@ -167,7 +247,9 @@ impl Config {
         let mut ids = HashSet::new();
         let mut apps = HashSet::new();
         for route in &self.routes {
-            Self::validate_route(route)?;
+            // RR4: SEC7 (key-like server path) is checked when a route is
+            // written (`validate_route`), not on the whole configuration.
+            Self::validate_route_shape(route)?;
             if !ids.insert(&route.id) || !apps.insert(&route.local_app) {
                 return Err(CoreError::Invalid(
                     "Route ids and local paths must be unique".into(),
@@ -176,7 +258,22 @@ impl Config {
         }
         Ok(())
     }
+    /// Validation of a route being written: its shape, and SEC7 (no stream
+    /// key pasted in the server URL path).
     pub fn validate_route(route: &Route) -> Result<(), CoreError> {
+        Self::validate_route_shape(route)?;
+        // AGY I7: what is saved is exactly what is connected to.
+        if route.upstream_url.trim() != route.upstream_url {
+            return Err(CoreError::Invalid(
+                "The upstream URL must not start or end with spaces".into(),
+            ));
+        }
+        if server_path_has_stream_key(route) {
+            return Err(CoreError::Invalid(STREAM_KEY_IN_URL.into()));
+        }
+        Ok(())
+    }
+    fn validate_route_shape(route: &Route) -> Result<(), CoreError> {
         for value in [&route.id, &route.local_app] {
             if value.is_empty()
                 || value.len() > 64
@@ -212,11 +309,129 @@ impl Config {
         }
         Ok(())
     }
+    /// Load at startup, returning defaults and a warning if recovery is needed.
+    /// Invalid files are moved aside. Read failures leave the path intact.
+    /// A missing or invalid LAN secret is regenerated and persisted.
+    pub fn load_recovering(path: impl AsRef<Path>) -> LoadOutcome {
+        let path = path.as_ref();
+        let parsed = match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<Self>(&bytes).map_err(CoreError::from),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return LoadOutcome {
+                    config: Self::initial(),
+                    warning: None,
+                    can_persist: true,
+                }
+            }
+            Err(error) => {
+                return LoadOutcome {
+                    config: Self::initial(),
+                    warning: Some(format!(
+                        "Configuration could not be read ({error}); defaults are used for this session"
+                    )),
+                    can_persist: false,
+                };
+            }
+        };
+        let mut config = match parsed {
+            Ok(config) => config,
+            Err(error) => return Self::quarantine(path, error),
+        };
+        let needs_secret = !is_valid_lan_secret(&config.preferences.lan_secret);
+        if needs_secret {
+            config.preferences.regenerate_lan_secret();
+        }
+        if let Err(error) = config.validate() {
+            return Self::quarantine(path, error);
+        }
+        let disabled = config.disable_key_like_routes();
+        let mut warnings = Vec::new();
+        if !disabled.is_empty() {
+            warnings.push(format!(
+                "Route(s) {} disabled: the server URL path looked like it contained a stream key, which was removed from the saved configuration; enter only the server URL there and the stream key in its own field",
+                disabled.join(", ")
+            ));
+        }
+        if needs_secret || !disabled.is_empty() {
+            if let Err(error) = config.save(path) {
+                warnings.push(if disabled.is_empty() {
+                    format!("A new LAN secret was generated but could not be saved: {error}")
+                } else {
+                    format!("The recovered configuration could not be saved: {error}")
+                });
+            }
+        }
+        let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+        LoadOutcome {
+            config,
+            warning,
+            can_persist: true,
+        }
+    }
+    /// RR4: a saved route that trips SEC7 (older file) is kept but disabled
+    /// until it is corrected; the rest of the file is used. SR5: the
+    /// key-like path segments are removed too (enabled route or not), so
+    /// the key does not stay in the saved file. Returns the routes changed.
+    fn disable_key_like_routes(&mut self) -> Vec<String> {
+        let mut disabled = Vec::new();
+        for route in &mut self.routes {
+            if server_path_has_stream_key(route) {
+                route.upstream_url = without_stream_key_segments(&route.upstream_url);
+                route.enabled = false;
+                disabled.push(route.id.clone());
+            }
+        }
+        disabled
+    }
+    fn quarantine(path: &Path, error: CoreError) -> LoadOutcome {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let mut name = path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| "config.json".into());
+        name.push(format!(".bad-{stamp}-{}", uuid::Uuid::new_v4().simple()));
+        let backup: PathBuf = path.with_file_name(name);
+        let (warning, can_persist) = match fs::rename(path, &backup) {
+            Ok(()) => (
+                format!(
+                    "Configuration was invalid ({error}); it was moved to {} and defaults were restored",
+                    backup.display()
+                ),
+                true,
+            ),
+            Err(rename) => (
+                format!(
+                    "Configuration was invalid ({error}) and could not be moved aside ({rename}); defaults are used for this session"
+                ),
+                false,
+            ),
+        };
+        LoadOutcome {
+            config: Self::initial(),
+            warning: Some(warning),
+            can_persist,
+        }
+    }
     pub fn load(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let path = path.as_ref();
         match fs::read(path) {
             Ok(bytes) => {
-                let config: Self = serde_json::from_slice(&bytes)?;
+                let mut config: Self = serde_json::from_slice(&bytes)?;
+                // Files written before the LAN secret existed: create it
+                // once and persist it so LAN publish URLs stay stable.
+                let needs_secret = config.preferences.lan_secret.is_empty();
+                if needs_secret {
+                    config.preferences.regenerate_lan_secret();
+                }
                 config.validate()?;
+                // AGY I7: the SR5 clean-up of `load_recovering`.
+                let disabled = config.disable_key_like_routes();
+                if needs_secret || !disabled.is_empty() {
+                    config.save(path)?;
+                }
                 Ok(config)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::initial()),
@@ -231,7 +446,12 @@ impl Config {
                 fs::create_dir_all(parent)?;
             }
         }
-        let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+        // AGY I8: unique per save, so a leftover never blocks the next one.
+        let temporary = path.with_extension(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
         let bytes = serde_json::to_vec_pretty(self)?;
         let mut file = fs::OpenOptions::new()
             .create_new(true)
@@ -248,5 +468,106 @@ impl Config {
             let _ = fs::remove_file(&temporary);
         }
         result
+    }
+}
+
+const STREAM_KEY_IN_URL: &str = "The server URL path looks like it contains a stream key; enter only the server URL here and the stream key in its own field";
+
+/// SEC7: a path segment of the route's server URL looks like a stream key.
+fn server_path_has_stream_key(route: &Route) -> bool {
+    url::Url::parse(&route.upstream_url).is_ok_and(|url| {
+        url.path_segments()
+            .into_iter()
+            .flatten()
+            .any(looks_like_stream_key)
+    })
+}
+
+/// SR5: the server URL without its key-like path segments.
+fn without_stream_key_segments(upstream: &str) -> String {
+    let Ok(mut url) = url::Url::parse(upstream) else {
+        return String::new();
+    };
+    let kept: Vec<String> = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|segment| !segment.is_empty() && !looks_like_stream_key(segment))
+        .map(str::to_owned)
+        .collect();
+    url.set_path(&kept.join("/"));
+    url.as_str().to_owned()
+}
+
+/// Heuristic for SEC7: a path segment that is long and random-looking, or uses
+/// a well-known key prefix, is almost certainly a pasted stream key.
+fn looks_like_stream_key(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    let known_prefix = ["live_", "sk_", "fb-", "stream-", "key_", "upload_"]
+        .iter()
+        .any(|p| lower.starts_with(p));
+    if known_prefix && segment.len() >= 12 {
+        return true;
+    }
+    // AGY: classic four-group YouTube keys have 19 characters.
+    if segment.len() < 19 {
+        return false;
+    }
+    let digits = segment.bytes().any(|b| b.is_ascii_digit());
+    let letters = segment.bytes().any(|b| b.is_ascii_alphabetic());
+    if !digits || !letters {
+        return false;
+    }
+    let mut counts = std::collections::HashMap::new();
+    for c in segment.chars() {
+        *counts.entry(c).or_insert(0u32) += 1;
+    }
+    let len = segment.chars().count() as f64;
+    let entropy: f64 = counts
+        .values()
+        .map(|&n| {
+            let p = f64::from(n) / len;
+            -p * p.log2()
+        })
+        .sum();
+    entropy >= STREAM_KEY_ENTROPY_BITS
+}
+const STREAM_KEY_ENTROPY_BITS: f64 = 3.6;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_key_heuristic() {
+        assert!(looks_like_stream_key(
+            "live_123456789_AbCdEfGhIjKlMnOpQrStUv"
+        ));
+        assert!(looks_like_stream_key("x7k2-9mfp-3d1q-ab4c-8hz0"));
+        assert!(looks_like_stream_key("Q2xhdWRlS2V5U2VjcmV0MTIzNDU2"));
+        assert!(!looks_like_stream_key("live2"));
+        assert!(!looks_like_stream_key("app"));
+        assert!(!looks_like_stream_key("my-company-streaming-server"));
+        assert!(!looks_like_stream_key("2024-conference-live"));
+    }
+
+    #[test]
+    fn lan_secret_validation() {
+        assert!(is_valid_lan_secret(&generate_lan_secret()));
+        assert!(!is_valid_lan_secret(""));
+        assert!(!is_valid_lan_secret("0123456789abcde"));
+        assert!(!is_valid_lan_secret("0123456789abcdef-"));
+        assert!(is_valid_lan_secret(&"a".repeat(64)));
+        assert!(!is_valid_lan_secret(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn cleartext_detection() {
+        let mut route = Config::initial().routes[0].clone();
+        assert!(!route.is_cleartext());
+        route.upstream_url = "RTMP://host/app".into();
+        assert!(route.is_cleartext());
+        route.upstream_url.clear();
+        assert!(!route.is_cleartext());
     }
 }

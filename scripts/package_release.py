@@ -10,7 +10,7 @@ from package_source import package_source
 from release_metadata import REPOSITORY, file_record, updater_manifest, validate_versions
 
 
-def package_release(root: Path, repository: str, tag: str | None = None) -> dict:
+def package_release(root: Path, repository: str, tag: str | None = None, authenticode_signed: bool = False) -> dict:
     version = validate_versions(root, tag)
     dist = root / "dist"
     binary = root / "target/release/open-delay-desktop.exe"
@@ -40,7 +40,7 @@ def package_release(root: Path, repository: str, tag: str | None = None) -> dict
     manifest = {
         "name": "Open-Delay", "version": version, "repository": repository,
         "updater_signature": {"algorithm": "minisign", "file": signature.name, "present": True},
-        "authenticode_signed": False,
+        "authenticode_signed": authenticode_signed,
         "embedded_assets": assets,
         "files": [file_record(path) for path in files],
     }
@@ -55,5 +55,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", REPOSITORY))
     parser.add_argument("--tag")
+    parser.add_argument("--authenticode-signed", action="store_true",
+        help="record that the release workflow applied and verified Authenticode (C-9)")
     args = parser.parse_args()
-    print(json.dumps(package_release(Path(__file__).resolve().parents[1], args.repository, args.tag), indent=2))
+    print(json.dumps(package_release(Path(__file__).resolve().parents[1], args.repository, args.tag, args.authenticode_signed), indent=2))

@@ -11,19 +11,30 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: windows-release
   cancel-in-progress: false
 
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  CARGO_TERM_COLOR: always
+  TAURI_CLI_VERSION: '2.12.3'
+
 jobs:
-  release:
+  # SR4 / AGY I21: every third-party build (npm packages, Cargo build scripts
+  # and proc macros, beforeBuildCommand) runs in this job, which has no
+  # environment, no secret and a read-only token. It hands an UNSIGNED binary
+  # and its bundle resources to `sign-and-release` as a run artifact.
+  build:
     runs-on: windows-latest
     timeout-minutes: 60
-    env:
-      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-      CARGO_TERM_COLOR: always
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -45,10 +56,9 @@ jobs:
           toolchain: '1.93.1'
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-      - name: Verify tag, version and signing configuration
+      - name: Verify tag and version
+        id: version
         shell: pwsh
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Expected a stable version tag' }
           git show-ref --verify --quiet "refs/tags/$env:RELEASE_TAG"
@@ -59,14 +69,11 @@ jobs:
           $version = python scripts/release_metadata.py --tag $env:RELEASE_TAG
           if ($LASTEXITCODE -ne 0) { throw 'Release versions do not match' }
           "VERSION=$version" >> $env:GITHUB_ENV
-          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) { throw 'TAURI_SIGNING_PRIVATE_KEY repository secret is required' }
-          $config = Get-Content desktop/tauri.conf.json -Raw | ConvertFrom-Json
-          if (-not $config.bundle.createUpdaterArtifacts -or [string]::IsNullOrWhiteSpace($config.plugins.updater.pubkey)) { throw 'Updater artifacts and public key must be configured' }
-          $expected = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json"
-          if ($config.plugins.updater.endpoints.Count -ne 1 -or $config.plugins.updater.endpoints[0] -ne $expected) { throw 'Updater endpoint must match this release repository' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "commit=$headCommit" >> $env:GITHUB_OUTPUT
       - run: npm --prefix ui ci
       - run: npm --prefix integrations/streamdeck ci
-      - run: python -m unittest discover -s scripts -p "test_release_metadata.py"
+      - run: python -m unittest discover -s scripts -p "test_*.py"
       - run: npm --prefix ui run lint
       - run: npm --prefix ui test
       - run: npm --prefix ui run build
@@ -87,15 +94,203 @@ jobs:
       - run: npm --prefix integrations/streamdeck run validate
       - run: npm --prefix integrations/streamdeck run pack
       - name: Install pinned Tauri CLI
-        run: cargo install tauri-cli --version 2.12.3 --locked
-      - name: Build signed Windows installer
+        run: cargo install tauri-cli --version ${{ env.TAURI_CLI_VERSION }} --locked
+      - name: Build desktop binary (unsigned, no secret on this runner)
         working-directory: desktop
+        shell: pwsh
+        run: |
+          cargo tauri build --no-bundle -- --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Tauri build failed' }
+      # The signing job checks these values against its own fresh checkout.
+      - name: Record build manifest
+        shell: pwsh
+        run: |
+          $manifest = [ordered]@{
+            commit = (git rev-parse HEAD)
+            version = $env:VERSION
+            tauri_conf_blob = (git hash-object desktop/tauri.conf.json)
+            binary_sha256 = (Get-FileHash -Algorithm SHA256 target/release/open-delay-desktop.exe).Hash.ToLowerInvariant()
+          }
+          $manifest | ConvertTo-Json | Set-Content -LiteralPath build-manifest.json -Encoding utf8
+      - name: Hand the unsigned build to the signing job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unsigned-build
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            build-manifest.json
+            target/release/open-delay-desktop.exe
+            ui/dist/
+            dist/compliance/
+            integrations/streamdeck/dist/dev.opendelay.streamDeckPlugin
+
+  # SR4 / AGY I21: fresh runner, protected `release` environment. It never
+  # runs npm, a Cargo build of this project or any beforeBuildCommand: it
+  # installs the pinned Tauri CLI (before any secret), downloads the unsigned
+  # build, then only bundles, signs, verifies and publishes.
+  sign-and-release:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 45
+    # Signing secrets live in the protected `release` environment
+    # (required reviewers, `v*` tags only); see docs/RELEASING.md.
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      # No rust-cache here: a cache written by the build job could carry a
+      # replaced cargo-tauri or registry sources into this job.
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.93.1'
+      - name: Install pinned Tauri CLI into an isolated root
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'tauri-cli'
+          cargo install tauri-cli --version $env:TAURI_CLI_VERSION --locked --root $root
+          if ($LASTEXITCODE -ne 0) { throw 'Tauri CLI installation failed' }
+          $cli = Join-Path $root 'bin\cargo-tauri.exe'
+          $reported = & $cli --version
+          if ($LASTEXITCODE -ne 0 -or $reported -ne "tauri-cli $env:TAURI_CLI_VERSION") { throw "Unexpected Tauri CLI: $reported" }
+          "TAURI_CLI=$cli" >> $env:GITHUB_ENV
+      - name: Download the unsigned build
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: unsigned-build
+          path: ${{ runner.temp }}/unsigned-build
+      - name: Verify the build against this checkout and place it
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Expected a stable version tag' }
+          $tagCommit = git rev-list -n 1 $env:RELEASE_TAG
+          $headCommit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $tagCommit -ne $headCommit) { throw 'Checked-out source does not match the release tag' }
+          $version = python scripts/release_metadata.py --tag $env:RELEASE_TAG
+          if ($LASTEXITCODE -ne 0 -or $version -ne $env:VERSION) { throw 'Release versions do not match the build job' }
+          $build = Join-Path $env:RUNNER_TEMP 'unsigned-build'
+          $manifest = Get-Content -LiteralPath (Join-Path $build 'build-manifest.json') -Raw | ConvertFrom-Json
+          if ($manifest.commit -ne $headCommit -or $manifest.commit -ne '${{ needs.build.outputs.commit }}') { throw 'The build artifact was not produced from this commit' }
+          if ($manifest.version -ne $env:VERSION) { throw 'The build artifact has another version' }
+          # tauri.conf.json drives bundling (`tauri bundle` runs build.beforeBundleCommand):
+          # it must be the committed file, byte for byte, here and in the build job.
+          $committed = git rev-parse "HEAD:desktop/tauri.conf.json"
+          $checkedOut = git hash-object desktop/tauri.conf.json
+          if ($checkedOut -ne $committed -or $manifest.tauri_conf_blob -ne $committed) { throw 'desktop/tauri.conf.json differs from the release commit' }
+          $config = Get-Content desktop/tauri.conf.json -Raw | ConvertFrom-Json
+          if ($null -ne $config.build.beforeBundleCommand) { throw 'beforeBundleCommand would run code in the signing job' }
+          if (-not $config.bundle.createUpdaterArtifacts -or [string]::IsNullOrWhiteSpace($config.plugins.updater.pubkey)) { throw 'Updater artifacts and public key must be configured' }
+          $expected = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json"
+          if ($config.plugins.updater.endpoints.Count -ne 1 -or $config.plugins.updater.endpoints[0] -ne $expected) { throw 'Updater endpoint must match this release repository' }
+          $binary = Join-Path $build 'target/release/open-delay-desktop.exe'
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $binary).Hash.ToLowerInvariant() -ne $manifest.binary_sha256) { throw 'Unsigned binary does not match the build manifest' }
+          # Only the expected, git-ignored build outputs are placed; nothing is executed.
+          New-Item -ItemType Directory -Force target/release, ui, dist, integrations/streamdeck/dist | Out-Null
+          Copy-Item -LiteralPath $binary -Destination target/release/open-delay-desktop.exe
+          Copy-Item -LiteralPath (Join-Path $build 'ui/dist') -Destination ui -Recurse
+          Copy-Item -LiteralPath (Join-Path $build 'dist/compliance') -Destination dist -Recurse
+          Copy-Item -LiteralPath (Join-Path $build 'integrations/streamdeck/dist/dev.opendelay.streamDeckPlugin') -Destination integrations/streamdeck/dist/
+          $changed = git status --porcelain --untracked-files=no
+          if ($changed) { throw "Tracked files changed: $changed" }
+      - name: Check that the updater signing key is configured
+        shell: pwsh
+        env:
+          # Mineur 11: a boolean, the key itself never reaches this step.
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if ($env:HAS_UPDATER_KEY -ne 'true') { throw 'TAURI_SIGNING_PRIVATE_KEY secret of the release environment is required' }
+      # C-9: Authenticode is optional. With the PFX secrets, the certificate is
+      # imported into the runner's user store and Tauri's native signing
+      # (bundle.windows.certificateThumbprint: signtool /fd sha256 /tr RFC 3161)
+      # is enabled through a --config override, so tauri.conf.json stays
+      # unsigned for local builds. Tauri Authenticode-signs the app, the
+      # uninstaller and the installer BEFORE it writes the updater .sig: the
+      # minisign signature therefore covers the final, Authenticode-signed file.
+      - name: Prepare optional Authenticode signing
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE)) {
+            '::warning title=Authenticode skipped::WINDOWS_CERTIFICATE secret is not set; the installer is NOT Authenticode-signed (Windows SmartScreen shows an unknown publisher).'
+            "### Authenticode: skipped`n`nNo ``WINDOWS_CERTIFICATE`` secret: the app and installer are **not** Authenticode-signed. The updater (minisign) signature is still applied and cryptographically verified. See docs/RELEASING.md." >> $env:GITHUB_STEP_SUMMARY
+            'AUTHENTICODE=false' >> $env:GITHUB_ENV
+            exit 0
+          }
+          if ([string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE_PASSWORD)) { throw 'WINDOWS_CERTIFICATE is set but WINDOWS_CERTIFICATE_PASSWORD is missing' }
+          $pfx = Join-Path $env:RUNNER_TEMP 'authenticode.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+            $imported = @(Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password)
+            # AGY I22: record EVERY imported certificate (leaf and CAs) before any
+            # validation, so the always() cleanup removes them even if one fails.
+            "AUTHENTICODE_IMPORTED=$(($imported | ForEach-Object Thumbprint) -join ',')" >> $env:GITHUB_ENV
+          } finally {
+            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+          }
+          $signing = @($imported | Where-Object { $_.HasPrivateKey -and ($_.EnhancedKeyUsageList.ObjectId -contains '1.3.6.1.5.5.7.3.3') })
+          if ($signing.Count -ne 1) { throw 'The PFX must contain exactly one code-signing certificate with its private key' }
+          if ($signing[0].NotAfter -lt (Get-Date)) { throw 'The Authenticode certificate has expired' }
+          $timestamp = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_TIMESTAMP_URL)) { 'http://timestamp.digicert.com' } else { $env:WINDOWS_TIMESTAMP_URL }
+          $override = @{ bundle = @{ windows = @{ certificateThumbprint = $signing[0].Thumbprint; digestAlgorithm = 'sha256'; timestampUrl = $timestamp; tsp = $true } } }
+          $overridePath = Join-Path $env:RUNNER_TEMP 'tauri.authenticode.conf.json'
+          "AUTHENTICODE_CONFIG=$overridePath" >> $env:GITHUB_ENV
+          $override | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $overridePath -Encoding utf8
+          'AUTHENTICODE=true' >> $env:GITHUB_ENV
+          "AUTHENTICODE_THUMBPRINT=$($signing[0].Thumbprint)" >> $env:GITHUB_ENV
+          "### Authenticode: enabled`n`nSubject ``$($signing[0].Subject)``, expires $($signing[0].NotAfter.ToString('yyyy-MM-dd')), SHA-256 digest, RFC 3161 timestamp ``$timestamp``." >> $env:GITHUB_STEP_SUMMARY
+      # Only bundling (Authenticode via signtool, then the minisign .sig of
+      # the signed installer) sees the updater key; nothing is compiled here.
+      - name: Bundle and sign Windows installer
+        working-directory: desktop
+        shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: cargo tauri build --bundles nsis -- --locked
+        run: |
+          $override = if ($env:AUTHENTICODE -eq 'true') { @('--config', $env:AUTHENTICODE_CONFIG) } else { @() }
+          & $env:TAURI_CLI bundle --bundles nsis @override
+          if ($LASTEXITCODE -ne 0) { throw 'Tauri bundling failed' }
+      - name: Verify Authenticode signatures and RFC 3161 timestamps
+        if: env.AUTHENTICODE == 'true'
+        shell: pwsh
+        run: |
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw 'signtool.exe not found in the Windows SDK' }
+          $files = @('target/release/open-delay-desktop.exe', "target/release/bundle/nsis/Open-Delay_$($env:VERSION)_x64-setup.exe")
+          foreach ($file in $files) {
+            & $signtool.FullName verify /pa /tw /v $file
+            if ($LASTEXITCODE -ne 0) { throw "Authenticode verification failed: $file" }
+            $signature = Get-AuthenticodeSignature -FilePath $file
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $env:AUTHENTICODE_THUMBPRINT -or -not $signature.TimeStamperCertificate) { throw "Unexpected Authenticode signer or missing timestamp: $file" }
+          }
       - name: Package current release and signed updater manifest
-        run: python scripts/package_release.py --repository $env:GITHUB_REPOSITORY --tag $env:RELEASE_TAG
+        shell: pwsh
+        run: |
+          $authenticode = if ($env:AUTHENTICODE -eq 'true') { @('--authenticode-signed') } else { @() }
+          python scripts/package_release.py --repository $env:GITHUB_REPOSITORY --tag $env:RELEASE_TAG @authenticode
+          if ($LASTEXITCODE -ne 0) { throw 'Release packaging failed' }
+      # F5: cryptographic check of the exact files that will be published,
+      # against the public key committed in tauri.conf.json. A failure stops
+      # the job before any artifact upload or GitHub release.
+      - name: Verify updater signature and latest.json cryptographically
+        shell: pwsh
+        run: |
+          python scripts/verify_updater_signature.py --config desktop/tauri.conf.json --installer "dist/Open-Delay_$($env:VERSION)_x64-setup.exe" --latest dist/latest.json --version $env:VERSION --repository $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw 'Updater signature verification failed; nothing is published' }
       - name: Retain release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -127,3 +322,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Cannot upload all release assets; release remains a draft' }
           gh release edit $env:RELEASE_TAG --draft=false --latest
           if ($LASTEXITCODE -ne 0) { throw 'Cannot publish complete release' }
+      # AGY I22: runs whenever a certificate was imported, even if a validation
+      # of the import step failed; removes every imported certificate and key.
+      - name: Remove imported Authenticode certificates
+        if: always() && env.AUTHENTICODE_IMPORTED != ''
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($thumbprint in $env:AUTHENTICODE_IMPORTED -split ',' | Where-Object { $_ }) {
+            foreach ($store in 'Cert:\CurrentUser\My', 'Cert:\CurrentUser\CA') {
+              $path = Join-Path $store $thumbprint
+              if (-not (Test-Path -LiteralPath $path)) { continue }
+              try { Remove-Item -LiteralPath $path -DeleteKey -ErrorAction Stop }
+              catch { $failed += "${thumbprint}: $($_.Exception.Message)" }
+            }
+          }
+          if ($env:AUTHENTICODE_CONFIG) { Remove-Item -LiteralPath $env:AUTHENTICODE_CONFIG -Force -ErrorAction SilentlyContinue }
+          if ($failed) { $failed | ForEach-Object { "::error::Imported certificate not removed: $_" }; exit 1 }

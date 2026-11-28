@@ -2,10 +2,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+/// Default bound on retained packet metadata entries (all routes together).
+pub const DEFAULT_ENTRY_CAPACITY: usize = 200_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryError {
@@ -19,6 +22,11 @@ pub enum HistoryError {
     InvalidCapacity,
     #[error("Media sequence counter exhausted")]
     SequenceExhausted,
+    /// The append would exceed [`DiskHistory::entry_capacity`] and the ring
+    /// overwrite cannot make room. The ring is left unchanged: retained
+    /// packets are never evicted to satisfy the entry bound.
+    #[error("History packet entry limit reached")]
+    EntryLimit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +50,109 @@ pub struct StoredPacket {
     pub payload: Arc<[u8]>,
 }
 
+/// Retained packet metadata and its payload when already available in memory.
+pub type HistoryLookup = (PacketMeta, Option<Arc<[u8]>>);
+
+/// Per route/generation index. Every container is in ascending sequence order;
+/// entries only ever leave a route as a prefix (global front eviction or
+/// `retain_from`) or all at once (`remove_route`).
+struct RouteIndex {
+    sequences: VecDeque<u64>,
+    /// Non-configuration keyframes: (sequence, timestamp_ms).
+    keyframes: VecDeque<(u64, u64)>,
+    /// True while keyframe timestamps are non-decreasing (binary search allowed).
+    keyframes_ordered: bool,
+    configurations: HashMap<u8, VecDeque<u64>>,
+    bytes: u64,
+}
+impl Default for RouteIndex {
+    fn default() -> Self {
+        Self {
+            sequences: VecDeque::new(),
+            keyframes: VecDeque::new(),
+            keyframes_ordered: true,
+            configurations: HashMap::new(),
+            bytes: 0,
+        }
+    }
+}
+impl RouteIndex {
+    fn push(&mut self, meta: &PacketMeta) {
+        self.sequences.push_back(meta.sequence);
+        self.bytes += meta.size as u64;
+        if meta.configuration {
+            self.configurations
+                .entry(meta.type_id)
+                .or_default()
+                .push_back(meta.sequence);
+        } else if meta.keyframe {
+            if self
+                .keyframes
+                .back()
+                .is_some_and(|(_, ts)| *ts > meta.timestamp_ms)
+            {
+                self.keyframes_ordered = false;
+            }
+            self.keyframes.push_back((meta.sequence, meta.timestamp_ms));
+        }
+    }
+    /// Remove `meta`, which must be this route's oldest entry.
+    fn pop_front(&mut self, meta: &PacketMeta) {
+        debug_assert_eq!(self.sequences.front(), Some(&meta.sequence));
+        self.sequences.pop_front();
+        self.bytes -= meta.size as u64;
+        if meta.configuration {
+            if let Some(list) = self.configurations.get_mut(&meta.type_id) {
+                list.pop_front();
+                if list.is_empty() {
+                    self.configurations.remove(&meta.type_id);
+                }
+            }
+        } else if meta.keyframe {
+            self.keyframes.pop_front();
+            if self.keyframes.is_empty() {
+                self.keyframes_ordered = true;
+            }
+        }
+    }
+}
+
+/// Payload accepted by [`DiskHistory::begin_append`] but not yet on disk.
+/// Hand it to a single FIFO [`HistoryWriter`], then call [`DiskHistory::finish_append`].
+#[derive(Debug, Clone)]
+pub struct PendingWrite {
+    pub meta: PacketMeta,
+    payload: Arc<[u8]>,
+}
+
+/// Independent read handle on the ring file. Cloneable; does not touch the index.
+/// Bytes it returns are only valid if [`DiskHistory::commit_read`] confirms
+/// the packet is still retained afterwards.
+#[derive(Clone)]
+pub struct HistoryReader {
+    file: Arc<File>,
+}
+impl HistoryReader {
+    pub fn read(&self, meta: &PacketMeta) -> Result<Arc<[u8]>, HistoryError> {
+        let mut bytes = vec![0; meta.size];
+        read_exact_at(&self.file, &mut bytes, meta.offset)?;
+        Ok(bytes.into())
+    }
+}
+
+/// Independent write handle on the ring file. Writes must be applied by one
+/// owner in `begin_append` order so a newer packet always lands after an older
+/// overlapping one.
+pub struct HistoryWriter {
+    file: File,
+}
+impl HistoryWriter {
+    pub fn write(&self, pending: &PendingWrite) -> Result<(), HistoryError> {
+        write_all_at(&self.file, &pending.payload, pending.meta.offset)?;
+        Ok(())
+    }
+}
+
 /// One global ring shared by all routes. Metadata count and cached bytes are separately bounded.
 /// The file is ephemeral: packet offsets are never persisted as recoverable session state.
 pub struct DiskHistory {
@@ -51,14 +162,25 @@ pub struct DiskHistory {
     cursor: u64,
     sequence: u64,
     used_bytes: u64,
-    entries: VecDeque<PacketMeta>,
+    /// Live entries keyed by (globally increasing) sequence.
+    entries: BTreeMap<u64, PacketMeta>,
+    routes: HashMap<String, HashMap<u64, RouteIndex>>,
     max_entries: usize,
     regions: BTreeMap<u64, (u64, usize)>,
     cache: HashMap<u64, Arc<[u8]>>,
+    /// Insertion order of cached sequences; may hold stale (released) sequences,
+    /// which are skipped lazily and compacted when they dominate.
     cache_order: VecDeque<u64>,
     cache_capacity: usize,
     cache_bytes: usize,
+    /// Payloads indexed by `begin_append` and not yet confirmed on disk.
+    pending: HashMap<u64, Arc<[u8]>>,
+    /// SF3: told why the ring file could not be removed on drop.
+    cleanup_failure: Option<CleanupFailureHandler>,
 }
+/// Receives the ring path, its size and the removal error when a dropped
+/// [`DiskHistory`] cannot remove its file.
+pub type CleanupFailureHandler = Box<dyn FnOnce(&Path, u64, &std::io::Error) + Send>;
 impl DiskHistory {
     pub fn new(
         path: impl AsRef<Path>,
@@ -78,7 +200,12 @@ impl DiskHistory {
             .write(true)
             .create_new(true)
             .open(&path)?;
-        file.set_len(capacity)?;
+        if let Err(error) = file.set_len(capacity) {
+            // AGY minor 6: no ring file is left behind by a failed creation.
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(error.into());
+        }
         Ok(Self {
             file: Some(file),
             path: path.as_ref().to_owned(),
@@ -86,15 +213,26 @@ impl DiskHistory {
             cursor: 0,
             sequence: 0,
             used_bytes: 0,
-            entries: VecDeque::new(),
-            max_entries: 200_000,
+            entries: BTreeMap::new(),
+            routes: HashMap::new(),
+            max_entries: DEFAULT_ENTRY_CAPACITY,
             regions: BTreeMap::new(),
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
             cache_capacity,
             cache_bytes: 0,
+            pending: HashMap::new(),
+            cleanup_failure: None,
         })
     }
+    /// SF3: `handler` runs (besides the standard error line) if the ring file
+    /// cannot be removed when this history is dropped.
+    pub fn on_cleanup_failure(&mut self, handler: CleanupFailureHandler) {
+        self.cleanup_failure = Some(handler);
+    }
+    /// Synchronous [`Self::begin_append`] + write + [`Self::finish_append`]
+    /// on the owned handle. Blocks on disk I/O: never call it under a lock
+    /// shared with latency-sensitive work.
     #[allow(clippy::too_many_arguments)]
     pub fn append(
         &mut self,
@@ -108,87 +246,120 @@ impl DiskHistory {
         keyframe: bool,
         configuration: bool,
     ) -> Result<PacketMeta, HistoryError> {
-        if payload.is_empty() || payload.len() as u64 > self.capacity {
-            return Err(HistoryError::PacketTooLarge);
-        }
-        let sequence = self
-            .sequence
-            .checked_add(1)
-            .ok_or(HistoryError::SequenceExhausted)?;
-        if self.cursor + payload.len() as u64 > self.capacity {
-            self.cursor = 0;
-        }
-        let end = self.cursor + payload.len() as u64;
-        // Removal can leave holes, so find every overwritten region rather than assuming
-        // the first chronological entry overlaps. Drop through the newest overlap.
-        let mut overwritten = self
-            .regions
-            .range(self.cursor..end)
-            .map(|(_, entry)| entry.0)
-            .max();
-        if let Some((offset, (sequence, size))) = self.regions.range(..self.cursor).next_back() {
-            if offset + *size as u64 > self.cursor {
-                overwritten = Some(overwritten.map_or(*sequence, |last| last.max(*sequence)));
-            }
-        }
-        while self
-            .entries
-            .front()
-            .is_some_and(|p| overwritten.is_some_and(|last| p.sequence <= last))
-            || self.entries.len() >= self.max_entries
-        {
-            self.evict_front();
-        }
-        let file = self
-            .file
-            .as_mut()
-            .ok_or_else(|| std::io::Error::other("History is closed"))?;
-        file.seek(SeekFrom::Start(self.cursor))?;
-        file.write_all(payload)?;
-        let meta = PacketMeta {
-            sequence,
-            route_id: route_id.into(),
+        let pending = self.begin_append(
+            route_id,
             generation,
             timestamp_ms,
             type_id,
             csid,
             stream_id,
+            Arc::from(payload),
             keyframe,
             configuration,
-            size: payload.len(),
-            offset: self.cursor,
-        };
-        self.cursor = end;
-        self.sequence = sequence;
-        self.used_bytes += payload.len() as u64;
-        self.regions.insert(meta.offset, (sequence, meta.size));
-        self.entries.push_back(meta.clone());
-        self.insert_cache(sequence, Arc::from(payload));
-        Ok(meta)
+        )?;
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("History is closed"))?;
+        write_all_at(file, &pending.payload, pending.meta.offset)?;
+        self.finish_append(&pending);
+        Ok(pending.meta)
     }
+    /// Index a packet without file I/O. The payload stays readable from memory
+    /// until [`Self::finish_append`]. Reserve room in the writer queue before
+    /// calling this method and use one FIFO writer for every append to this ring.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_append(
+        &mut self,
+        route_id: &str,
+        generation: u64,
+        timestamp_ms: u64,
+        type_id: u8,
+        csid: u32,
+        stream_id: u32,
+        payload: Arc<[u8]>,
+        keyframe: bool,
+        configuration: bool,
+    ) -> Result<PendingWrite, HistoryError> {
+        let (sequence, offset) = self.reserve(payload.len())?;
+        let meta = self.index(
+            sequence,
+            offset,
+            route_id,
+            generation,
+            timestamp_ms,
+            type_id,
+            csid,
+            stream_id,
+            payload.len(),
+            keyframe,
+            configuration,
+        );
+        self.pending.insert(sequence, payload.clone());
+        self.insert_cache(sequence, payload.clone());
+        Ok(PendingWrite { meta, payload })
+    }
+    /// Release the in-memory pending payload after a successful file write.
+    /// If the write fails, retry it before later writes or stop using the ring.
+    pub fn finish_append(&mut self, pending: &PendingWrite) {
+        self.pending.remove(&pending.meta.sequence);
+    }
+    /// Synchronous [`Self::lookup`] + read + [`Self::commit_read`] on the
+    /// owned handle. Blocks on disk I/O for uncached packets.
     pub fn read(&mut self, sequence: u64) -> Result<StoredPacket, HistoryError> {
-        let meta = self
-            .entries
-            .iter()
-            .find(|p| p.sequence == sequence)
-            .ok_or(HistoryError::Expired)?
-            .clone();
-        if let Some(payload) = self.cache.get(&sequence) {
-            return Ok(StoredPacket {
-                meta,
-                payload: payload.clone(),
-            });
+        let (meta, cached) = self.lookup(sequence)?;
+        if let Some(payload) = cached {
+            return Ok(StoredPacket { meta, payload });
         }
         let mut bytes = vec![0; meta.size];
         let file = self
             .file
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| std::io::Error::other("History is closed"))?;
-        file.seek(SeekFrom::Start(meta.offset))?;
-        file.read_exact(&mut bytes)?;
-        let payload: Arc<[u8]> = bytes.into();
-        self.insert_cache(sequence, payload.clone());
+        read_exact_at(file, &mut bytes, meta.offset)?;
+        self.commit_read(&meta, bytes.into())
+    }
+    /// Metadata plus the in-memory payload when one is available (cache or a
+    /// pending write). No file I/O; meant to be called under a short lock.
+    pub fn lookup(&self, sequence: u64) -> Result<HistoryLookup, HistoryError> {
+        let meta = self
+            .entries
+            .get(&sequence)
+            .ok_or(HistoryError::Expired)?
+            .clone();
+        let payload = self
+            .cache
+            .get(&sequence)
+            .or_else(|| self.pending.get(&sequence))
+            .cloned();
+        Ok((meta, payload))
+    }
+    /// Validate bytes read through a [`HistoryReader`] outside the lock: fails
+    /// with `Expired` if the packet was released or overwritten meanwhile.
+    /// On success the payload is cached exactly like [`Self::read`] would.
+    pub fn commit_read(
+        &mut self,
+        meta: &PacketMeta,
+        payload: Arc<[u8]>,
+    ) -> Result<StoredPacket, HistoryError> {
+        let (meta, cached) = self.lookup(meta.sequence)?;
+        if let Some(payload) = cached {
+            return Ok(StoredPacket { meta, payload });
+        }
+        self.insert_cache(meta.sequence, payload.clone());
         Ok(StoredPacket { meta, payload })
+    }
+    /// Open an independent read handle on the ring file.
+    pub fn reader(&self) -> Result<HistoryReader, HistoryError> {
+        let file = OpenOptions::new().read(true).open(&self.path)?;
+        Ok(HistoryReader {
+            file: Arc::new(file),
+        })
+    }
+    /// Open an independent write handle on the ring file (one per history).
+    pub fn writer(&self) -> Result<HistoryWriter, HistoryError> {
+        let file = OpenOptions::new().write(true).open(&self.path)?;
+        Ok(HistoryWriter { file })
     }
     pub fn seek_keyframe(
         &self,
@@ -196,17 +367,19 @@ impl DiskHistory {
         generation: u64,
         target_ms: u64,
     ) -> Option<PacketMeta> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|p| {
-                p.route_id == route_id
-                    && p.generation == generation
-                    && p.keyframe
-                    && !p.configuration
-                    && p.timestamp_ms <= target_ms
-            })
-            .cloned()
+        let index = self.route(route_id, generation)?;
+        let keyframes = &index.keyframes;
+        let found = if index.keyframes_ordered {
+            let end = keyframes.partition_point(|(_, ts)| *ts <= target_ms);
+            end.checked_sub(1).map(|i| keyframes[i].0)
+        } else {
+            keyframes
+                .iter()
+                .rev()
+                .find(|(_, ts)| *ts <= target_ms)
+                .map(|(seq, _)| *seq)
+        };
+        found.and_then(|seq| self.entries.get(&seq).cloned())
     }
     pub fn first_keyframe_after(
         &self,
@@ -214,37 +387,33 @@ impl DiskHistory {
         generation: u64,
         target_ms: u64,
     ) -> Option<PacketMeta> {
-        self.entries
-            .iter()
-            .find(|p| {
-                p.route_id == route_id
-                    && p.generation == generation
-                    && p.keyframe
-                    && !p.configuration
-                    && p.timestamp_ms >= target_ms
-            })
-            .cloned()
+        let index = self.route(route_id, generation)?;
+        let keyframes = &index.keyframes;
+        let found = if index.keyframes_ordered {
+            let start = keyframes.partition_point(|(_, ts)| *ts < target_ms);
+            keyframes.get(start).map(|(seq, _)| *seq)
+        } else {
+            keyframes
+                .iter()
+                .find(|(_, ts)| *ts >= target_ms)
+                .map(|(seq, _)| *seq)
+        };
+        found.and_then(|seq| self.entries.get(&seq).cloned())
     }
     pub fn next(&self, route_id: &str, generation: u64, after_sequence: u64) -> Option<PacketMeta> {
-        self.entries
-            .iter()
-            .find(|p| {
-                p.route_id == route_id && p.generation == generation && p.sequence > after_sequence
-            })
-            .cloned()
+        let sequences = &self.route(route_id, generation)?.sequences;
+        let at = sequences.partition_point(|seq| *seq <= after_sequence);
+        sequences
+            .get(at)
+            .and_then(|seq| self.entries.get(seq).cloned())
     }
     pub fn oldest(&self, route_id: &str, generation: u64) -> Option<PacketMeta> {
-        self.entries
-            .iter()
-            .find(|p| p.route_id == route_id && p.generation == generation)
-            .cloned()
+        let seq = self.route(route_id, generation)?.sequences.front()?;
+        self.entries.get(seq).cloned()
     }
     pub fn latest(&self, route_id: &str, generation: u64) -> Option<PacketMeta> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|p| p.route_id == route_id && p.generation == generation)
-            .cloned()
+        let seq = self.route(route_id, generation)?.sequences.back()?;
+        self.entries.get(seq).cloned()
     }
     pub fn configurations(
         &self,
@@ -252,76 +421,98 @@ impl DiskHistory {
         generation: u64,
         before_sequence: u64,
     ) -> Vec<PacketMeta> {
-        let mut found = HashMap::new();
-        for p in self.entries.iter().rev().filter(|p| {
-            p.route_id == route_id
-                && p.generation == generation
-                && p.sequence <= before_sequence
-                && p.configuration
-        }) {
-            found.entry(p.type_id).or_insert_with(|| p.clone());
-        }
-        let mut packets: Vec<_> = found.into_values().collect();
+        let Some(index) = self.route(route_id, generation) else {
+            return Vec::new();
+        };
+        let mut packets: Vec<_> = index
+            .configurations
+            .values()
+            .filter_map(|list| {
+                let end = list.partition_point(|seq| *seq <= before_sequence);
+                // AGY minor 6: lookups never panic under the history lock.
+                end.checked_sub(1)
+                    .and_then(|i| list.get(i))
+                    .and_then(|seq| self.entries.get(seq).cloned())
+            })
+            .collect();
         packets.sort_by_key(|p| p.sequence);
         packets
     }
     pub fn route_bytes(&self, route_id: &str, generation: u64) -> u64 {
-        self.entries
-            .iter()
-            .filter(|p| p.route_id == route_id && p.generation == generation)
-            .map(|p| p.size as u64)
-            .sum()
+        self.route(route_id, generation).map_or(0, |r| r.bytes)
+    }
+    /// Retained packets of one route/generation.
+    pub fn entry_count_for(&self, route_id: &str, generation: u64) -> usize {
+        self.route(route_id, generation)
+            .map_or(0, |r| r.sequences.len())
+    }
+    /// Maximum number of retained packet entries across all routes.
+    pub fn entry_capacity(&self) -> usize {
+        self.max_entries
+    }
+    /// Takes effect on the next append; appends beyond it are refused with
+    /// [`HistoryError::EntryLimit`].
+    pub fn set_entry_capacity(&mut self, entries: usize) -> Result<(), HistoryError> {
+        if entries == 0 {
+            return Err(HistoryError::InvalidCapacity);
+        }
+        self.max_entries = entries;
+        Ok(())
     }
     pub fn remove_route(&mut self, route_id: &str, generation: u64) {
-        let remove: Vec<_> = self
-            .entries
-            .iter()
-            .filter(|p| p.route_id == route_id && p.generation == generation)
-            .map(|p| p.sequence)
-            .collect();
-        for sequence in remove {
-            if let Some(p) = self.cache.remove(&sequence) {
-                self.cache_bytes -= p.len();
+        let Some(index) = self
+            .routes
+            .get_mut(route_id)
+            .and_then(|by_generation| by_generation.remove(&generation))
+        else {
+            return;
+        };
+        if self.routes.get(route_id).is_some_and(HashMap::is_empty) {
+            self.routes.remove(route_id);
+        }
+        for sequence in index.sequences {
+            if let Some(meta) = self.entries.remove(&sequence) {
+                self.release(&meta);
             }
         }
-        self.entries
-            .retain(|p| p.route_id != route_id || p.generation != generation);
-        let survivors: std::collections::HashSet<_> =
-            self.entries.iter().map(|p| p.sequence).collect();
-        self.regions.retain(|_, (seq, _)| survivors.contains(seq));
-        self.cache_order.retain(|seq| self.cache.contains_key(seq));
-        self.used_bytes = self.entries.iter().map(|p| p.size as u64).sum();
+        self.compact_cache_order();
     }
     /// Release an expired prefix of one session without touching another route
     /// or the retained boundary packet. Codec contexts are pinned by the session.
     pub fn retain_from(&mut self, route_id: &str, generation: u64, first_sequence: u64) -> usize {
-        if self
-            .oldest(route_id, generation)
-            .is_none_or(|p| p.sequence >= first_sequence)
-        {
+        let Some(index) = self
+            .routes
+            .get_mut(route_id)
+            .and_then(|by_generation| by_generation.get_mut(&generation))
+        else {
             return 0;
-        }
-        let before = self.entries.len();
-        let mut removed = Vec::new();
-        self.entries.retain(|packet| {
-            let remove = packet.route_id == route_id
-                && packet.generation == generation
-                && packet.sequence < first_sequence;
-            if remove {
-                removed.push((packet.sequence, packet.offset, packet.size));
+        };
+        let mut removed = 0;
+        while let Some(&sequence) = index.sequences.front() {
+            if sequence >= first_sequence {
+                break;
             }
-            !remove
-        });
-        for (sequence, offset, size) in removed {
-            self.used_bytes -= size as u64;
-            self.regions.remove(&offset);
-            if let Some(payload) = self.cache.remove(&sequence) {
-                self.cache_bytes -= payload.len();
-            }
+            // RR10: an index entry without its packet (never expected) is
+            // dropped instead of panicking under the history lock.
+            let Some(meta) = self.entries.remove(&sequence) else {
+                index.sequences.pop_front();
+                continue;
+            };
+            index.pop_front(&meta);
+            Self::release_parts(
+                &meta,
+                &mut self.used_bytes,
+                &mut self.regions,
+                &mut self.cache,
+                &mut self.cache_bytes,
+                &mut self.pending,
+            );
+            removed += 1;
         }
-        self.cache_order
-            .retain(|sequence| self.cache.contains_key(sequence));
-        before - self.entries.len()
+        if removed > 0 {
+            self.compact_cache_order();
+        }
+        removed
     }
     pub fn capacity(&self) -> u64 {
         self.capacity
@@ -350,13 +541,107 @@ impl DiskHistory {
         self.path.clear();
         Ok(())
     }
-    fn evict_front(&mut self) {
-        if let Some(p) = self.entries.pop_front() {
-            self.regions.remove(&p.offset);
-            self.used_bytes -= p.size as u64;
-            if let Some(bytes) = self.cache.remove(&p.sequence) {
-                self.cache_bytes -= bytes.len();
+    fn route(&self, route_id: &str, generation: u64) -> Option<&RouteIndex> {
+        self.routes.get(route_id)?.get(&generation)
+    }
+    /// Choose the next ring offset and evict whatever it overwrites. Refuses
+    /// (without evicting) an append the entry bound cannot accommodate.
+    fn reserve(&mut self, len: usize) -> Result<(u64, u64), HistoryError> {
+        if len == 0 || len as u64 > self.capacity {
+            return Err(HistoryError::PacketTooLarge);
+        }
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or(HistoryError::SequenceExhausted)?;
+        let start = if len as u64 > self.capacity - self.cursor {
+            0
+        } else {
+            self.cursor
+        };
+        let end = start + len as u64;
+        // Removal can leave holes, so find every overwritten region rather than assuming
+        // the first chronological entry overlaps. Drop through the newest overlap.
+        let mut overwritten = self
+            .regions
+            .range(start..end)
+            .map(|(_, entry)| entry.0)
+            .max();
+        if let Some((offset, (sequence, size))) = self.regions.range(..start).next_back() {
+            if offset + *size as u64 > start {
+                overwritten = Some(overwritten.map_or(*sequence, |last| last.max(*sequence)));
             }
+        }
+        if self.entries.len() >= self.max_entries {
+            let needed = self.entries.len() - self.max_entries + 1;
+            if overwritten
+                .is_none_or(|last| self.entries.range(..=last).take(needed).count() < needed)
+            {
+                return Err(HistoryError::EntryLimit);
+            }
+        }
+        if let Some(last) = overwritten {
+            while self
+                .entries
+                .keys()
+                .next()
+                .is_some_and(|&front| front <= last)
+            {
+                self.evict_front();
+            }
+        }
+        Ok((sequence, start))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn index(
+        &mut self,
+        sequence: u64,
+        offset: u64,
+        route_id: &str,
+        generation: u64,
+        timestamp_ms: u64,
+        type_id: u8,
+        csid: u32,
+        stream_id: u32,
+        size: usize,
+        keyframe: bool,
+        configuration: bool,
+    ) -> PacketMeta {
+        let meta = PacketMeta {
+            sequence,
+            route_id: route_id.into(),
+            generation,
+            timestamp_ms,
+            type_id,
+            csid,
+            stream_id,
+            keyframe,
+            configuration,
+            size,
+            offset,
+        };
+        self.cursor = offset + size as u64;
+        self.sequence = sequence;
+        self.used_bytes += size as u64;
+        self.regions.insert(offset, (sequence, size));
+        let by_generation = match self.routes.get_mut(route_id) {
+            Some(by_generation) => by_generation,
+            None => self.routes.entry(route_id.to_owned()).or_default(),
+        };
+        by_generation.entry(generation).or_default().push(&meta);
+        self.entries.insert(sequence, meta.clone());
+        meta
+    }
+    fn evict_front(&mut self) {
+        if let Some((_, p)) = self.entries.pop_first() {
+            if let Some(index) = self
+                .routes
+                .get_mut(p.route_id.as_str())
+                .and_then(|by_generation| by_generation.get_mut(&p.generation))
+            {
+                index.pop_front(&p);
+            }
+            self.release(&p);
         }
         while self
             .cache_order
@@ -364,6 +649,40 @@ impl DiskHistory {
             .is_some_and(|seq| !self.cache.contains_key(seq))
         {
             self.cache_order.pop_front();
+        }
+    }
+    /// Drop storage bookkeeping for an entry already removed from `entries`.
+    fn release(&mut self, meta: &PacketMeta) {
+        Self::release_parts(
+            meta,
+            &mut self.used_bytes,
+            &mut self.regions,
+            &mut self.cache,
+            &mut self.cache_bytes,
+            &mut self.pending,
+        );
+    }
+    fn release_parts(
+        meta: &PacketMeta,
+        used_bytes: &mut u64,
+        regions: &mut BTreeMap<u64, (u64, usize)>,
+        cache: &mut HashMap<u64, Arc<[u8]>>,
+        cache_bytes: &mut usize,
+        pending: &mut HashMap<u64, Arc<[u8]>>,
+    ) {
+        *used_bytes -= meta.size as u64;
+        regions.remove(&meta.offset);
+        if let Some(bytes) = cache.remove(&meta.sequence) {
+            *cache_bytes -= bytes.len();
+        }
+        pending.remove(&meta.sequence);
+    }
+    /// Stale sequences are harmless (skipped on eviction) but must not grow
+    /// without bound; compact once they outnumber live ones. Amortized O(1).
+    fn compact_cache_order(&mut self) {
+        if self.cache_order.len() > 2 * self.cache.len() + 64 {
+            let cache = &self.cache;
+            self.cache_order.retain(|seq| cache.contains_key(seq));
         }
     }
     fn insert_cache(&mut self, sequence: u64, payload: Arc<[u8]>) {
@@ -391,10 +710,55 @@ impl Drop for DiskHistory {
             if let Err(error) = std::fs::remove_file(&self.path) {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     eprintln!("Open-Delay history cleanup failed: {error}");
+                    if let Some(handler) = self.cleanup_failure.take() {
+                        let size = std::fs::metadata(&self.path).map_or(0, |m| m.len());
+                        handler(&self.path, size, &error);
+                    }
                 }
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+#[cfg(unix)]
+fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
+}
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+#[cfg(windows)]
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_write(buf, offset) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                buf = &buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

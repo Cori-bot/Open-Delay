@@ -8,6 +8,7 @@ const prefs = { language:'en',mode:'instant',buffer_ms:60000,disk_bytes:21474836
 const status = { sequence:1,version:'0.1.0',mode:'instant',effective_mode:'live',is_connected:false,desired_delay_ms:0,effective_delay_ms:0,transition_in_progress:false,overlay_hidden:false,routes:[],preferences:prefs };
 const control = { config:null,revision:0,source_recent:false,test:null };
 const commands = [];
+let failOverlayStatus=false;
 let holdNextRead=false; let releaseRead; let heldRead; let failNextSave=false;
 const errors = [];
 try {
@@ -39,6 +40,7 @@ try {
       control.test=body.state==='stop'?null:{id:crypto.randomUUID(),state:body.state,delay_ms:body.delay_ms,expires_at_ms:Date.now()+5000};
       data=control;
     } else if(url.pathname.endsWith('/overlay-status')) {
+      if(failOverlayStatus) return route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({message:'Engine stopped for test'})});
       if(url.searchParams.has('viewer')) control.source_recent=true;
       data={...status,...control};
     } else if(url.pathname.endsWith('/events')) return route.fulfill({status:503,body:'unavailable'});
@@ -46,6 +48,7 @@ try {
     else if(url.pathname.endsWith('/preferences')) data=prefs;
     else if(url.pathname.endsWith('/routes')) data={routes:[]};
     else if(url.pathname.endsWith('/commands')) { commands.push(request.postDataJSON()); data={success:true,status}; }
+    else if(url.pathname.endsWith('/metrics')) return route.fulfill({status:503,body:'unavailable'});
     else throw new Error(`Unexpected request ${url.pathname}`);
     await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(data)});
   });
@@ -78,6 +81,20 @@ try {
   await legacy.goto(`${origin}/overlay?theme=studio`); await legacy.waitForTimeout(700);
   assert.equal(await legacy.locator('.overlay-canvas').count(),0);
   await legacy.close();
+  console.log('Checking disconnected overlay signal (S8)');
+  failOverlayStatus=true;
+  const liveSource=await context.newPage(); const liveWarnings=[]; liveSource.on('console',message=>{ if(message.type()==='warning') liveWarnings.push(message.text()); }); liveSource.on('pageerror',e=>errors.push(e.message));
+  await liveSource.goto(`${origin}/overlay?managed=true`); await liveSource.waitForTimeout(900);
+  assert.equal(await liveSource.locator('.overlay-disconnected').count(),0,'A live OBS source never shows the disconnected indicator');
+  assert.equal(await liveSource.locator('.overlay-canvas').count(),0,'A live OBS source stays hidden while the engine is unreachable');
+  assert.ok(liveWarnings.some(text=>/overlay/i.test(text)),'The fetch failure is logged instead of being swallowed');
+  const previewSource=await context.newPage(); previewSource.on('pageerror',e=>errors.push(e.message));
+  await previewSource.goto(`${origin}/overlay?preview=true&lang=en`);
+  await previewSource.locator('.overlay-disconnected').waitFor();
+  assert.match(await previewSource.locator('.overlay-disconnected').innerText(),/Overlay disconnected/);
+  failOverlayStatus=false;
+  await previewSource.locator('.overlay-disconnected').waitFor({state:'detached'});
+  await liveSource.close(); await previewSource.close();
   console.log('Checking async responses');
   // A read started before a mutation must not undo its Stop-test state.
   holdNextRead=true;
@@ -95,6 +112,28 @@ try {
   await page.waitForTimeout(1800);
   assert.match(await page.getByRole('alert').innerText(),/Save rejected/);
   await page.getByRole('button',{name:'Apply to source',exact:true}).click();
+  console.log('Checking popup expiry across a language change (F4)');
+  await page.getByRole('button',{name:'Apply to source',exact:true}).waitFor();
+  for(let tries=0;control.config?.text!=='RETRY SAVE' && tries<100;tries++) await new Promise(resolve=>setTimeout(resolve,30));
+  control.test=null; Object.assign(status,{mode:'overlay',is_connected:true,effective_mode:'live',effective_delay_ms:0});
+  const popupSource=await context.newPage(); popupSource.on('pageerror',e=>errors.push(e.message));
+  await popupSource.goto(`${origin}/overlay?managed=true`);
+  await popupSource.locator('.overlay-badge').waitFor(); await popupSource.waitForTimeout(700);
+  Object.assign(status,{effective_mode:'delayed',effective_delay_ms:15000});
+  await popupSource.locator('.overlay-popup').waitFor(); const shownAt=Date.now();
+  await popupSource.waitForTimeout(1000);
+  // AGY-m10: a language change never restarts the status loop (no body class churn on the OBS source).
+  const readsBefore=await popupSource.evaluate(()=>{ window.__bodyClassChanges=0; new MutationObserver(records=>{ window.__bodyClassChanges+=records.length; }).observe(document.body,{attributes:true,attributeFilter:['class']}); return performance.getEntriesByType('resource').filter(entry=>entry.name.includes('/overlay-status')).length; });
+  control.config={...control.config,lang:control.config.lang==='en'?'fr':'en'};
+  await popupSource.waitForFunction(lang=>document.documentElement.lang===lang,control.config.lang);
+  await popupSource.waitForTimeout(50);
+  assert.equal(await popupSource.evaluate(()=>window.__bodyClassChanges),0,'The transparent background is never removed by a language change');
+  assert.ok(readsBefore>0);
+  await popupSource.waitForTimeout(Math.max(0,4200-(Date.now()-shownAt)));
+  assert.equal(await popupSource.locator('.overlay-popup').count(),0,'The popup still hides 3.5 s after it appeared when the language changes meanwhile');
+  assert.equal(await popupSource.locator('.overlay-badge').count(),1);
+  await popupSource.close();
+  Object.assign(status,{mode:'instant',is_connected:false,effective_mode:'live',effective_delay_ms:0});
   // First launch presentation, immediate skip, then real setup wizard.
   prefs.onboarding_complete=false;
   await page.goto(`${origin}/?page=dashboard`);

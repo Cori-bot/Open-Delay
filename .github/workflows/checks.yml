@@ -26,7 +26,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - run: python scripts/release_metadata.py
-      - run: python -m unittest discover -s scripts -p "test_release_metadata.py"
+      - run: python -m unittest discover -s scripts -p "test_*.py"
       - run: npm --prefix ui ci
       - run: npm --prefix ui run lint
       - run: npm --prefix ui test

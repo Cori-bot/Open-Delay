@@ -1,10 +1,11 @@
-import type { CommandResult, Preferences, RouteConfig, RouteStatus, Status } from './types';
+import type { CommandResult, LanInfo, Preferences, RouteConfig, RouteStatus, Status } from './types';
 
 type RecordValue = Record<string, unknown>;
 const object = (value: unknown): value is RecordValue => value !== null && typeof value === 'object' && !Array.isArray(value);
 const number = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const text = (value: unknown): value is string => typeof value === 'string';
 const optionalText = (value: unknown) => value === undefined || value === null || text(value);
+const optionalBoolean = (value: unknown) => value === undefined || typeof value === 'boolean';
 const mode = (value: unknown) => value === 'instant' || value === 'overlay';
 const port = (value: unknown) => number(value) && value <= 65535;
 
@@ -18,7 +19,10 @@ export function isPreferences(value: unknown): value is Preferences {
     && number(value.disk_bytes) && number(value.cache_bytes) && port(value.api_port) && port(value.rtmp_port)
     && ['lan_ingest', 'startup', 'quit_on_close', 'onboarding_complete'].every(key => typeof value[key] === 'boolean')
     && ['start_delay', 'go_live', 'toggle_overlay', 'custom_delay'].every(key => keys[key] === null || text(keys[key]) && keys[key].length <= 80)
-    && number(keys.custom_delay_ms) && keys.custom_delay_ms >= 1000 && keys.custom_delay_ms <= 600000;
+    && number(keys.custom_delay_ms) && keys.custom_delay_ms >= 1000 && keys.custom_delay_ms <= 600000
+    // K6 fields are absent on older engines.
+    && ['dump', 'panic'].every(key => keys[key] === undefined || keys[key] === null || text(keys[key]) && keys[key].length <= 80)
+    && (keys.dump_seconds === undefined || number(keys.dump_seconds) && keys.dump_seconds >= 1 && keys.dump_seconds <= 600);
 }
 export function parsePreferences(value: unknown): Preferences { return isPreferences(value) ? value : invalid('preferences'); }
 
@@ -30,13 +34,30 @@ export function parseRoutes(value: unknown): RouteConfig[] {
   const routes = Array.isArray(value) ? value : object(value) ? value.routes : undefined;
   return Array.isArray(routes) && routes.length <= 32 && routes.every(isRouteConfig) ? routes : invalid('routes');
 }
+const revision = (value: unknown) => value === undefined || text(value) && value.length <= 64;
+/** Routes with the configuration revision they were read at (absent on older engines). */
+export function parseRouteList(value: unknown): { routes: RouteConfig[]; revision: string | null } {
+  const routes = parseRoutes(value);
+  const found = object(value) ? value.revision : undefined;
+  return revision(found) ? { routes, revision: typeof found === 'string' ? found : null } : invalid('routes');
+}
+/** C-3: optional on older engines; when present every diagnostic must be well formed. */
+function isRouteWarnings(value: unknown): boolean {
+  return value === undefined || Array.isArray(value) && value.length <= 32 && value.every(item => object(item)
+    && text(item.code) && item.code.length <= 64 && text(item.severity) && item.severity.length <= 16
+    && optionalText(item.detail) && (item.params === undefined || object(item.params)));
+}
 function isRouteStatus(value: unknown): value is RouteStatus {
   if (!object(value) || !object(value.buffer)) return false;
   return text(value.id) && typeof value.is_connected === 'boolean' && number(value.generation)
     && text(value.transport_state) && text(value.effective_mode) && number(value.desired_delay_ms)
     && number(value.effective_delay_ms) && number(value.bytes_received) && number(value.bytes_sent)
     && number(value.buffer.fill_ms) && number(value.buffer.target_ms) && number(value.buffer.size_bytes)
-    && typeof value.buffer.ready === 'boolean' && typeof value.buffer.degraded === 'boolean' && optionalText(value.error);
+    && typeof value.buffer.ready === 'boolean' && typeof value.buffer.degraded === 'boolean' && optionalText(value.error)
+    // K4 fields are optional so an older engine stays readable, but must be well-typed when present.
+    && optionalBoolean(value.enabled) && optionalBoolean(value.include_in_group) && optionalText(value.name)
+    && optionalText(value.platform) && optionalText(value.recovery) && (value.revision === undefined || number(value.revision))
+    && isRouteWarnings(value.warnings);
 }
 function isEndpoints(value: unknown): boolean {
   if (!object(value) || !text(value.api_base) || !port(value.rtmp_port) || value.rtmp_port === 0) return false;
@@ -51,7 +72,7 @@ export function parseStatus(value: unknown): Status {
     || typeof value.is_connected !== 'boolean' || !number(value.desired_delay_ms) || !number(value.effective_delay_ms)
     || typeof value.transition_in_progress !== 'boolean' || typeof value.overlay_hidden !== 'boolean'
     || !Array.isArray(value.routes) || value.routes.length > 32 || !value.routes.every(isRouteStatus)
-    || !isPreferences(value.preferences) || value.endpoints !== undefined && !isEndpoints(value.endpoints)) return invalid('status');
+    || !isPreferences(value.preferences) || !revision(value.routes_revision) || !revision(value.preferences_revision) || value.endpoints !== undefined && !isEndpoints(value.endpoints)) return invalid('status');
   return value as Status;
 }
 export function parseCommandResult(value: unknown): CommandResult {
@@ -62,7 +83,7 @@ export function parseCommandResult(value: unknown): CommandResult {
   return { ...value, status } as CommandResult;
 }
 export function parseSavedPreferences(value: unknown): { success: boolean; restart_required: boolean; preferences: Preferences } {
-  if (!object(value) || value.success !== true || typeof value.restart_required !== 'boolean') return invalid('saved preferences');
+  if (!object(value) || value.success !== true || typeof value.restart_required !== 'boolean' || !revision(value.revision)) return invalid('saved preferences');
   return { success: true, restart_required: value.restart_required, preferences: parsePreferences(value.preferences) };
 }
 export function parseDiagnostics(value: unknown): { entries: { at: string; level: string; message: string }[] } {
@@ -78,4 +99,16 @@ export function parseOverlayStatus(value: unknown): OverlayStatus {
     || !mode(value.mode) || typeof value.overlay_hidden !== 'boolean' || typeof value.is_connected !== 'boolean'
     || value.buffer !== undefined && (!object(value.buffer) || !number(value.buffer.fill_ms) || !number(value.buffer.target_ms))) return invalid('overlay status');
   return value as OverlayStatus;
+}
+
+const lanUrl = (value: unknown) => text(value) && value.length <= 256 && /^rtmp:\/\/[0-9.]+:\d{1,5}\/[A-Za-z0-9_-]+~[A-Za-z0-9]+$/.test(value);
+const ipv4 = (value: unknown) => text(value) && /^(\d{1,3}\.){3}\d{1,3}$/.test(value);
+/** `GET /api/v1/lan` and `POST /api/v1/lan/regenerate` (C-6). */
+export function parseLan(value: unknown): LanInfo {
+  if (!object(value) || !['enabled', 'configured', 'restart_required'].every(key => typeof value[key] === 'boolean') || !port(value.rtmp_port)) invalid('LAN');
+  const { addresses, routes } = value;
+  if (!Array.isArray(addresses) || addresses.length > 32 || !addresses.every(item => object(item) && ipv4(item.ip) && (item.interface === undefined || text(item.interface) && item.interface.length <= 64))) invalid('LAN');
+  if (!Array.isArray(routes) || routes.length > 32 || !routes.every(item => object(item) && ['id', 'name', 'platform'].every(key => text(item[key])) && typeof item.enabled === 'boolean'
+    && (item.url === null || lanUrl(item.url)) && Array.isArray(item.urls) && item.urls.length === addresses.length && item.urls.every(lanUrl))) invalid('LAN');
+  return value as LanInfo;
 }

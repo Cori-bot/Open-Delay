@@ -1,6 +1,8 @@
 import base64
 import json
 from pathlib import Path
+import posixpath
+import re
 import tempfile
 import unittest
 import zipfile
@@ -82,6 +84,35 @@ class ReleaseMetadataTests(unittest.TestCase):
         with zipfile.ZipFile(archive) as zipped:
             self.assertIn("Open-Delay/scripts/public.py", zipped.namelist())
             self.assertFalse(any(b"PRIVATE" in zipped.read(name) for name in zipped.namelist()))
+
+    def test_source_archive_ships_public_guides_and_docs(self):
+        # AGY I23: the README of the source ZIP links docs/guides and docs/*.md.
+        for name in ("docs/guides/obs-studio.md", "docs/BENCHMARK.md", "docs/MARKET_BENCHMARK_ANALYSIS.md",
+                     "docs/AUDIT-2026-11.md", "docs/reviews/review.md", "docs/research/private.md"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("PRIVATE" if "research" in name else "public", encoding="utf-8")
+        selected = source_files(self.root)
+        for name in ("docs/guides/obs-studio.md", "docs/BENCHMARK.md", "docs/MARKET_BENCHMARK_ANALYSIS.md",
+                     "docs/AUDIT-2026-11.md", "docs/reviews/review.md"):
+            self.assertIn(name, selected)
+        self.assertNotIn("docs/research/private.md", selected)
+
+    def test_markdown_links_of_the_real_source_archive_resolve_inside_it(self):
+        # AGY I23: every relative link of a shipped .md file targets a shipped file.
+        repository = Path(__file__).resolve().parents[1]
+        selected = set(source_files(repository))
+        broken = []
+        for name in sorted(n for n in selected if n.endswith(".md")):
+            text = (repository / name).read_text(encoding="utf-8")
+            for target in re.findall(r"\]\(([^)\s]+)\)", text):
+                target = target.split("#", 1)[0]
+                if not target or re.match(r"[a-z][a-z0-9+.-]*:", target):
+                    continue
+                resolved = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
+                if resolved not in selected and not any(item.startswith(resolved + "/") for item in selected):
+                    broken.append(f"{name} -> {target}")
+        self.assertEqual(broken, [])
 
     def test_packaging_uses_current_version_and_never_collects_stale_dist(self):
         installer, signature = self.artifacts()

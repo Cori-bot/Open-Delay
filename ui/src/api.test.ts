@@ -29,6 +29,35 @@ describe('engine API', () => {
     expect(fetcher.mock.calls.filter(call => String(call[0]).endsWith('/commands'))).toHaveLength(1);
     expect(fetcher.mock.calls[3][1].headers['X-OpenDelay-Token']).toBe('fresh');
   });
+  it('AGY-I14: asks again for the engine address and session after a network failure (engine restarted elsewhere)', async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'old' })).mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce(response({ token: 'fresh' })).mockResolvedValueOnce(response({ routes: [] }));
+    vi.stubGlobal('fetch', fetcher);
+    const { api } = await import('./api');
+    await expect(api.routes()).rejects.toThrow('Failed to fetch');
+    await api.routes();
+    expect(String(fetcher.mock.calls[2][0])).toMatch(/\/api\/v1\/session$/);
+    expect(fetcher.mock.calls[3][1].headers['X-OpenDelay-Token']).toBe('fresh');
+  });
+  it('AGY-I19: a failed engine restart forgets the cached address and session before the next call', async () => {
+    let base = 'http://127.0.0.1:49871';
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'service_info') return { api_base: base };
+      if (command === 'retry_service') { base = 'http://127.0.0.1:50001'; throw new Error('port in use'); }
+      throw new Error(command);
+    });
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke }));
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+    const fetcher = vi.fn(async (input: string, _init?: RequestInit) => response(String(input).endsWith('/session') ? { token: String(input).includes('50001') ? 'fresh' : 'old' } : { routes: [] }));
+    vi.stubGlobal('fetch', fetcher);
+    const { api, retryService } = await import('./api');
+    await api.routes();
+    await expect(retryService(0, 0)).rejects.toThrow('port in use');
+    await api.routes();
+    const after = fetcher.mock.calls.slice(2);
+    expect(after.map(call => String(call[0]))).toEqual(['http://127.0.0.1:50001/api/v1/session', 'http://127.0.0.1:50001/api/v1/routes']);
+    expect((after[1][1] as { headers: Record<string, string> }).headers['X-OpenDelay-Token']).toBe('fresh');
+    vi.doUnmock('@tauri-apps/api/core');
+  });
   it('parses status events split across chunks and CRLF boundaries', async () => {
     const encoder = new TextEncoder();
     const encoded = JSON.stringify(status(7));
@@ -42,6 +71,43 @@ describe('engine API', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(response({ token: 'test' })).mockResolvedValueOnce(response({ sequence: 3, routes: null })));
     const { api } = await import('./api');
     await expect(api.status()).rejects.toThrow('Invalid status response');
+  });
+  it('F3: reads the route list with its configuration revision', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(response({ token: 'test' })).mockResolvedValueOnce(response({ routes: [], revision: 'abc' })));
+    const { api } = await import('./api');
+    expect(await api.routeList()).toEqual({ routes: [], revision: 'abc' });
+  });
+  it('U-I3: writes preferences conditionally and reapplies the edit after a conflict', async () => {
+    const etag = (value: unknown, tag: string) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json', ETag: `"${tag}"` } });
+    const elsewhere = { ...defaultPreferences, buffer_ms: 30000 };
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response({ token: 'test' }))
+      .mockResolvedValueOnce(etag(defaultPreferences, 'r1'))
+      .mockResolvedValueOnce(response({ success: false, reason: 'preferences_conflict', revision: 'r2', message: 'stale' }, 409))
+      .mockResolvedValueOnce(etag(elsewhere, 'r2'))
+      .mockResolvedValueOnce(response({ success: true, restart_required: false, revision: 'r3', preferences: { ...elsewhere, language: 'en' } }));
+    vi.stubGlobal('fetch', fetcher);
+    const { editPreferences } = await import('./api');
+    const saved = await editPreferences(current => ({ ...current, language: 'en' }));
+    expect(saved.preferences).toEqual({ ...elsewhere, language: 'en' });
+    const posts = fetcher.mock.calls.filter(call => call[1]?.method === 'POST');
+    expect(posts.map(call => call[1].headers['If-Match'])).toEqual(['"r1"', '"r2"']);
+    // The retry keeps the value changed elsewhere and only reapplies the edited field.
+    expect(JSON.parse(posts[1][1].body)).toEqual({ ...elsewhere, language: 'en' });
+  });
+  it('U-I3: stops after repeated conflicts with a coded error, and stays unconditional for engines without a revision', async () => {
+    const conflict = () => response({ success: false, reason: 'preferences_conflict', message: 'stale' }, 409);
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'test' }));
+    for (let attempt = 0; attempt < 3; attempt++) fetcher.mockResolvedValueOnce(new Response(JSON.stringify(defaultPreferences), { headers: { ETag: `"r${attempt}"` } })).mockResolvedValueOnce(conflict());
+    vi.stubGlobal('fetch', fetcher);
+    const { editPreferences } = await import('./api');
+    await expect(editPreferences(current => current)).rejects.toMatchObject({ status: 409, reason: 'preferences_conflict' });
+    vi.resetModules();
+    const legacy = vi.fn().mockResolvedValueOnce(response({ token: 'test' })).mockResolvedValueOnce(response(defaultPreferences)).mockResolvedValueOnce(response({ success: true, restart_required: false, preferences: defaultPreferences }));
+    vi.stubGlobal('fetch', legacy);
+    const fresh = await import('./api');
+    await fresh.editPreferences(current => current);
+    expect(legacy.mock.calls[2][1].headers['If-Match']).toBeUndefined();
   });
   it('does not deliver structurally invalid SSE events to React', async () => {
     const stream = new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('event: status\ndata: {"sequence":2}\n\n')); controller.close(); } });

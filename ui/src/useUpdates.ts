@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { isDesktop } from './api';
+import { describeError } from './engineLogic';
+import type { Problem } from './engineLogic';
 
 const phases = ['idle', 'checking', 'available', 'up_to_date', 'downloading', 'installing', 'error'] as const;
 export type UpdateStatus = { configured: boolean; phase: typeof phases[number]; current_version: string; version: string | null; notes: string | null; downloaded: number; total: number | null; error: string | null };
@@ -13,7 +15,7 @@ export function parseUpdateStatus(value: unknown): UpdateStatus {
 }
 export function useUpdates() {
   const [status, setStatus] = useState<UpdateStatus | null>(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<Problem | null>(null);
   const mounted = useRef(false);
   const generation = useRef(0);
   useEffect(() => {
@@ -24,7 +26,7 @@ export function useUpdates() {
       const remove = await listen<unknown>('update-status', event => {
         if (stopped) return;
         try { const next = parseUpdateStatus(event.payload); generation.current++; setStatus(next); }
-        catch (cause) { setError(String(cause)); }
+        catch (cause) { setError(describeError(cause)); }
       });
       if (stopped) { remove(); return; }
       unlisten = remove;
@@ -38,14 +40,14 @@ export function useUpdates() {
         if (!stopped && checkEpoch === generation.current) setStatus(next);
       }
     }
-    void start().catch(cause => { if (!stopped) setError(String(cause)); });
+    void start().catch(cause => { if (!stopped) setError(describeError(cause)); });
     return () => { stopped = true; mounted.current = false; unlisten?.(); };
   }, []);
   const run = async (command: 'check_update' | 'install_update') => {
-    setError('');
+    setError(null);
     const epoch = generation.current;
     try { const next = parseUpdateStatus(await invoke(command)); if (mounted.current && epoch === generation.current) setStatus(next); }
-    catch (cause) { if (mounted.current) setError(String(cause)); }
+    catch (cause) { if (mounted.current) setError(describeError(cause)); }
   };
   return { status, error, check: () => run('check_update'), install: () => run('install_update') };
 }

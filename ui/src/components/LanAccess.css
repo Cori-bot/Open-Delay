@@ -1,0 +1,18 @@
+/* C-6: LAN ingest panel and per-destination LAN address. */
+.lan-panel{display:grid;gap:12px;margin:0 0 16px;min-width:0}
+.lan-head{display:flex;align-items:center;gap:10px;min-width:0}
+.lan-head svg{flex:none;color:var(--muted)}
+.lan-head h2{margin:0;min-width:0;overflow-wrap:anywhere}
+.lan-panel p.lan-status{margin:0;font-size:13px;line-height:1.55;color:var(--muted);overflow-wrap:anywhere}
+.lan-panel p.lan-status strong{color:var(--text,#ededed);font-weight:600;font-variant-numeric:tabular-nums}
+.lan-panel p.lan-status.warning{color:var(--warning)}
+.lan-panel .lan-firewall{display:flex;align-items:flex-start;gap:8px}
+.lan-panel .lan-firewall svg{flex:none;margin-top:2px;color:var(--warning)}
+.lan-panel .lan-address{margin:0;min-width:0}
+.lan-panel .lan-address small{display:block;margin-top:6px;color:var(--muted)}
+.lan-regenerate{justify-self:start;display:inline-flex;align-items:center;gap:8px;max-width:100%}
+.route-lan{display:grid;gap:6px;min-width:0}
+.route-lan>span{font-size:12px;font-weight:600;color:var(--muted)}
+.route-lan .copy-field{margin-bottom:0}
+.route-lan small{color:var(--muted);font-size:12px}
+@media(max-width:480px){.lan-regenerate{justify-self:stretch;justify-content:center}}

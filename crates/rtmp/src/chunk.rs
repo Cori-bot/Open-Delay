@@ -4,7 +4,10 @@ use std::collections::HashMap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const MAX_MESSAGE: usize = 16 * 1024 * 1024 - 1;
-const MAX_PARTIAL_BYTES: usize = 32 * 1024 * 1024;
+/// Default per-connection bound on buffered input plus partially assembled payloads.
+pub const DEFAULT_MAX_PARTIAL_BYTES: usize = 32 * 1024 * 1024;
+/// Recommended receive budget for LAN publishers.
+pub const LAN_MAX_PARTIAL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CSID_COUNT: usize = 128;
 const MAX_CHUNK: usize = 1024 * 1024;
 const EXTENDED: u32 = 0x00ff_ffff;
@@ -47,6 +50,7 @@ pub struct ChunkDecoder {
     streams: HashMap<u32, StreamState>,
     chunk_size: usize,
     partial_bytes: usize,
+    max_partial_bytes: usize,
     pub bytes_received: u64,
 }
 
@@ -58,17 +62,33 @@ impl Default for ChunkDecoder {
 
 impl ChunkDecoder {
     pub fn new() -> Self {
+        Self::with_max_partial_bytes(DEFAULT_MAX_PARTIAL_BYTES)
+    }
+
+    /// Decoder with a combined byte budget for buffered input and partial
+    /// payloads. The budget includes headers still in the input buffer.
+    pub fn with_max_partial_bytes(limit: usize) -> Self {
         Self {
             input: BytesMut::new(),
             streams: HashMap::new(),
             chunk_size: 128,
             partial_bytes: 0,
+            max_partial_bytes: limit,
             bytes_received: 0,
         }
     }
 
+    pub fn max_partial_bytes(&self) -> usize {
+        self.max_partial_bytes
+    }
+
+    /// Applies to subsequent input; already buffered bytes are kept.
+    pub fn set_max_partial_bytes(&mut self, limit: usize) {
+        self.max_partial_bytes = limit;
+    }
+
     pub fn feed(&mut self, input: &[u8]) -> Result<()> {
-        if self.input.len().saturating_add(input.len()) > MAX_PARTIAL_BYTES {
+        if input.len() > self.remaining_budget() {
             return Err(Error::Limit("input buffer"));
         }
         self.input.extend_from_slice(input);
@@ -78,6 +98,9 @@ impl ChunkDecoder {
 
     pub fn buffered_bytes(&self) -> usize {
         self.input.len() + self.partial_bytes
+    }
+    fn remaining_budget(&self) -> usize {
+        self.max_partial_bytes.saturating_sub(self.buffered_bytes())
     }
     pub fn chunk_size(&self) -> u32 {
         self.chunk_size as u32
@@ -197,9 +220,6 @@ impl ChunkDecoder {
             if data.len() < pos + payload_len {
                 return Ok(None);
             }
-            if self.partial_bytes.saturating_add(payload_len) > MAX_PARTIAL_BYTES {
-                return Err(Error::Limit("interleaved payload budget"));
-            }
             if !self.streams.contains_key(&csid) {
                 if self.streams.len() >= MAX_CSID_COUNT {
                     return Err(Error::Limit("chunk stream count"));
@@ -230,7 +250,7 @@ impl ChunkDecoder {
                     timestamp: state.header.timestamp,
                     type_id: state.header.type_id,
                     stream_id: state.header.stream_id,
-                    payload: state.body.split().freeze(),
+                    payload: std::mem::take(&mut state.body).freeze(),
                 };
                 self.partial_bytes -= message.payload.len();
                 if message.type_id == SET_CHUNK_SIZE {
@@ -249,7 +269,7 @@ impl ChunkDecoder {
                     let aborted = u32::from_be_bytes(message.payload[..].try_into().unwrap());
                     if let Some(state) = self.streams.get_mut(&aborted) {
                         self.partial_bytes -= state.body.len();
-                        state.body.clear();
+                        state.body = BytesMut::new();
                         state.assembling = false;
                     }
                 }
@@ -266,10 +286,20 @@ pub struct ChunkReader<R> {
 
 impl<R: AsyncRead + Unpin> ChunkReader<R> {
     pub fn new(reader: R) -> Self {
+        Self::with_max_partial_bytes(reader, DEFAULT_MAX_PARTIAL_BYTES)
+    }
+    /// See [`ChunkDecoder::with_max_partial_bytes`].
+    pub fn with_max_partial_bytes(reader: R, limit: usize) -> Self {
         Self {
             reader,
-            decoder: ChunkDecoder::new(),
+            decoder: ChunkDecoder::with_max_partial_bytes(limit),
         }
+    }
+    pub fn max_partial_bytes(&self) -> usize {
+        self.decoder.max_partial_bytes()
+    }
+    pub fn set_max_partial_bytes(&mut self, limit: usize) {
+        self.decoder.set_max_partial_bytes(limit);
     }
     pub fn bytes_received(&self) -> u64 {
         self.decoder.bytes_received
@@ -287,7 +317,11 @@ impl<R: AsyncRead + Unpin> ChunkReader<R> {
                 return Ok(message);
             }
             let mut bytes = [0; 8192];
-            let count = self.reader.read(&mut bytes).await?;
+            let available = self.decoder.remaining_budget().min(bytes.len());
+            if available == 0 {
+                return Err(Error::Limit("input buffer"));
+            }
+            let count = self.reader.read(&mut bytes[..available]).await?;
             if count == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -325,23 +359,9 @@ impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
     /// Writes cannot be canceled and resumed: serialize them in one owner task.
     /// Sending Set Chunk Size changes framing only after that message is sent.
     pub async fn write_message(&mut self, message: &Message) -> Result<()> {
-        validate_message(message)?;
-        let extended = message.timestamp >= EXTENDED;
-        let header = first_header(message);
-        self.writer.write_all(&header).await?;
-        self.bytes_sent += header.len() as u64;
-        for (index, chunk) in message.payload.chunks(self.chunk_size).enumerate() {
-            if index != 0 {
-                let mut header = basic_header(3, message.csid);
-                if extended {
-                    header.extend_from_slice(&message.timestamp.to_be_bytes());
-                }
-                self.writer.write_all(&header).await?;
-                self.bytes_sent += header.len() as u64;
-            }
-            self.writer.write_all(chunk).await?;
-            self.bytes_sent += chunk.len() as u64;
-        }
+        let encoded = encode_message(message, self.chunk_size as u32)?;
+        self.writer.write_all(&encoded).await?;
+        self.bytes_sent += encoded.len() as u64;
         self.writer.flush().await?;
         if message.type_id == SET_CHUNK_SIZE {
             self.set_chunk_size(u32::from_be_bytes(message.payload[..].try_into().unwrap()))?;
@@ -354,15 +374,20 @@ impl<W: AsyncWrite + Unpin> ChunkWriter<W> {
 pub fn encode_message(message: &Message, chunk_size: u32) -> Result<Vec<u8>> {
     validate_message(message)?;
     validate_chunk_size(chunk_size)?;
+    let chunk_size = chunk_size as usize;
     let mut output = first_header(message);
-    for (index, chunk) in message.payload.chunks(chunk_size as usize).enumerate() {
-        if index != 0 {
-            output.extend(basic_header(3, message.csid));
-            if message.timestamp >= EXTENDED {
-                output.extend_from_slice(&message.timestamp.to_be_bytes());
-            }
+    let mut chunks = message.payload.chunks(chunk_size);
+    if let Some(first) = chunks.next() {
+        let mut continuation = basic_header(3, message.csid);
+        if message.timestamp >= EXTENDED {
+            continuation.extend_from_slice(&message.timestamp.to_be_bytes());
         }
-        output.extend_from_slice(chunk);
+        output.reserve_exact(message.payload.len() + chunks.len() * continuation.len());
+        output.extend_from_slice(first);
+        for chunk in chunks {
+            output.extend_from_slice(&continuation);
+            output.extend_from_slice(chunk);
+        }
     }
     Ok(output)
 }

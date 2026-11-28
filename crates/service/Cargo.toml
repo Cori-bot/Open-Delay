@@ -25,9 +25,15 @@ clap = { version = "4", features = ["derive"] }
 thiserror = "2"
 fs2 = "0.4"
 sha2 = "0.10"
+if-addrs = "0.15"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tempfile = "3"
 
+
+# C-8: process CPU time and working set. Same version tokio already pulls in:
+# no new crate in the build (sysinfo would add several).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }

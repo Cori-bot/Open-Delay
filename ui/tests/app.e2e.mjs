@@ -8,7 +8,9 @@ const pages = ['dashboard','routes','overlay','streamdeck','setup','help','setti
 const preferences = { language:'fr', mode:'instant', buffer_ms:60000, disk_bytes:2147483648, cache_bytes:67108864, api_port:49154, rtmp_port:49155, lan_ingest:false, startup:false, quit_on_close:false, onboarding_complete:true, hotkeys:{start_delay:null,go_live:null,toggle_overlay:null,custom_delay:null,custom_delay_ms:60000} };
 const route = {id:'youtube',name:'YouTube',platform:'youtube',local_app:'youtube',upstream_url:'rtmp://a.rtmp.youtube.com/live2',enabled:true,include_in_group:true};
 let configuredRoutes = [route];
-const runtime = {id:'youtube',is_connected:true,generation:1,transport_state:'connected',effective_mode:'instant_delayed',desired_delay_ms:30000,effective_delay_ms:30000,buffer:{fill_ms:60000,target_ms:60000,ready:true,degraded:false,size_bytes:5000000},bytes_received:10000000,bytes_sent:9000000,error:null};
+const runtime = {id:'youtube',is_connected:true,generation:1,transport_state:'connected',effective_mode:'instant_delayed',desired_delay_ms:30000,effective_delay_ms:30000,buffer:{fill_ms:60000,target_ms:60000,ready:true,degraded:false,size_bytes:5000000},bytes_received:10000000,bytes_sent:9000000,error:null,warnings:[{code:'keyframe_interval',severity:'error',detail:'Keyframe interval up to 6000 ms',params:{interval_ms:6000,recommended_ms:2000,max_ms:4000,irregular:false}},{code:'bitrate_spike',severity:'warning',detail:'Spike',params:{peak_kbps:9000,declared_kbps:6000}}]};
+const twitchIngests = {source:'https://ingest.twitch.tv/ingests',cached:false,ingests:[{name:'Default',url_template:'rtmps://ingest.global-contribute.live-video.net/app/{stream_key}',rtmps_url:'rtmps://ingest.global-contribute.live-video.net/app',priority:0,default:false},{name:'Europe (Paris)',url_template:'rtmps://euw30.contribute.live-video.net/app/{stream_key}',rtmps_url:'rtmps://euw30.contribute.live-video.net/app',priority:1,default:false}]};
+const metrics = {process:{cpu_percent:0.3,cpu_window_ms:10000,logical_cores:8,working_set_bytes:14680064},history:{used_bytes:1288490189,capacity_bytes:2147483648,write_queue_bytes:0,write_queue_limit_bytes:67108864}};
 const status = {sequence:1,version:'0.1.0',mode:'instant',effective_mode:'instant_delayed',is_connected:true,desired_delay_ms:30000,effective_delay_ms:30000,transition_in_progress:false,overlay_hidden:false,routes:[runtime],preferences,endpoints:{api_base:'http://127.0.0.1:49154',rtmp_port:49155}};
 try {
   await server.listen(); const address=server.httpServer.address(); const origin=`http://127.0.0.1:${address.port}`;
@@ -17,9 +19,22 @@ try {
     preferences.onboarding_complete = true;
     status.is_connected = true;
     status.routes = [runtime];
-    const page=await browser.newPage({viewport:{width,height:820},reducedMotion:'reduce'}); const errors=[]; const commands=[];
+    const page=await browser.newPage({viewport:{width,height:820},reducedMotion:'reduce'}); const errors=[]; const commands=[]; const bodies=[];
     let overlayConfig = null;
+    let releaseDelay;
+    let holdDelay = false;
+    let releaseDump;
+    let holdDump = false;
+    let eventStatus = null;
+    let statusAfterTimeout = null;
+    let routeReads = 0;
+    let failLanguageSave = false;
+    let lanReads = 0;
+    let twitchReads = 0;
+    const metricsFail = width === 640;
+    const warnings = [];
     page.on('pageerror', e=>errors.push(e.message));
+    page.on('console', message=>{ if (message.type() === 'warning') warnings.push(message.text()); });
     await page.addInitScript((value)=>{ localStorage.setItem('open-delay.language',value); localStorage.setItem('open-delay.intro-v1','seen'); },lang);
     await page.route('**/api/v1/**',async routeRequest=>{
       const url=new URL(routeRequest.request().url()); let data;
@@ -28,16 +43,29 @@ try {
         if (routeRequest.request().method() === 'POST') overlayConfig = routeRequest.request().postDataJSON();
         data={config:overlayConfig,revision:0,source_recent:false,test:null};
       }
-      else if(url.pathname.endsWith('/events')) return routeRequest.fulfill({status:503,body:'unavailable'});
-      else if(url.pathname.endsWith('/status')) data={...status,preferences:{...preferences,language:lang},endpoints:{...status.endpoints,api_base:origin}};
-      else if(url.pathname.endsWith('/routes')) data={routes:configuredRoutes};
+      else if(url.pathname.endsWith('/events')) {
+        if (eventStatus) return routeRequest.fulfill({ contentType:'text/event-stream', body:`event: status\ndata: ${JSON.stringify(eventStatus)}\n\n` });
+        return routeRequest.fulfill({status:503,body:'unavailable'});
+      }
+      else if(url.pathname.endsWith('/status')) data={...status,...statusAfterTimeout,preferences:{...preferences,language:lang},endpoints:{...status.endpoints,api_base:origin}};
+      else if(url.pathname.endsWith('/routes')) { routeReads++; data={routes:configuredRoutes}; }
+      else if(url.pathname.endsWith('/twitch/ingests')) { twitchReads++; data=twitchIngests; }
+      else if(url.pathname.endsWith('/metrics')) { if (metricsFail) return routeRequest.fulfill({status:500,contentType:'application/json',body:'{}'}); data=metrics; }
+      else if(url.pathname.includes('/lan')) { lanReads++; data={}; }
       else if(url.pathname.endsWith('/preferences')) {
         if (routeRequest.request().method() === 'POST') {
+          if (failLanguageSave) return routeRequest.fulfill({status:409,contentType:'application/json',body:JSON.stringify({reason:'invalid_delay'})});
           Object.assign(preferences, routeRequest.request().postDataJSON());
           data={success:true,restart_required:false,preferences:{...preferences,language:lang}};
         } else data={...preferences,language:lang};
       }
-      else if(url.pathname.endsWith('/commands')) { const command=routeRequest.request().postDataJSON(); commands.push(command.action); if(command.action==='set_delay') await new Promise(resolve=>setTimeout(resolve,1200)); data={success:true,status:{...status,sequence:2,version:undefined,preferences:{...preferences,language:lang}},results:[]}; }
+      else if(url.pathname.endsWith('/commands')) {
+        const body=routeRequest.request().postDataJSON(); const { action }=body;
+        commands.push(action); bodies.push(body);
+        if(action==='set_delay' && holdDelay) await new Promise(resolve=>{ releaseDelay=resolve; });
+        if(action==='dump' && holdDump) await new Promise(resolve=>{ releaseDump=resolve; });
+        data={success:action!=='set_delay',status:{...status,sequence:2,version:undefined,preferences:{...preferences,language:lang}},results:[]};
+      }
       else data={entries:[]};
       await routeRequest.fulfill({status:200,contentType:'application/json',body:JSON.stringify(data)});
     });
@@ -47,6 +75,73 @@ try {
       assert.equal(await page.locator('main h1').count(),1,`${lang}/${width}/${current}: heading`);
       const overflow=await page.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth);
       assert.ok(overflow<=1,`${lang}/${width}/${current}: horizontal overflow ${overflow}px`);
+      if (current === 'routes') {
+        assert.equal(await page.locator('.lan-panel, .route-lan').count(), 0, `${lang}/${width}: nothing LAN while LAN input is off`);
+        assert.equal(lanReads, 0, `${lang}/${width}: LAN view not read while LAN input is off`);
+      }
+      if (current === 'dashboard') {
+        // C-8: quiet engine resource line, separate from the delay state; hidden when unmeasured.
+        const line = page.locator('.engine-resources');
+        if (metricsFail) assert.equal(await line.count(), 0, `${lang}/${width}: no made-up metrics`);
+        else {
+          await line.waitFor({ state: 'visible', timeout: 3000 });
+          assert.equal(await line.innerText().then(text => text.replace(/\s+/g, ' ').trim()), lang === 'fr' ? 'Moteur CPU 0,3 % RAM 14 Mo Historique 1,2/2 Go' : 'Engine CPU 0.3% RAM 14 MB History 1.2/2 GB');
+          const box = await line.boundingBox();
+          assert.ok(box && box.x >= 0 && box.x + box.width <= width + 1, `${lang}/${width}: metrics inside viewport`);
+          assert.equal(await page.locator('.delay-stage .engine-resources').count(), 0, 'metrics stay outside the delay stage');
+        }
+      }
+      if (current === 'routes' && (width === 320 || width === 1440)) {
+        // C-7: Twitch is asked only on the explicit click; choosing a server fills the field.
+        assert.equal(twitchReads, 0, `${lang}/${width}: no Twitch request on page load`);
+        await page.locator('.route-card').filter({ hasText: 'Twitch' }).getByRole('button').last().click();
+        const dialog = page.getByRole('dialog');
+        const server = dialog.locator('input[placeholder="rtmps://server.example/app"]');
+        assert.equal(await server.inputValue(), 'rtmps://ingest.global-contribute.live-video.net/app');
+        assert.equal(twitchReads, 0, `${lang}/${width}: no Twitch request when the form opens`);
+        await dialog.getByRole('button', { name: lang === 'fr' ? 'Choisir un serveur Twitch' : 'Choose a Twitch server', exact: true }).click();
+        const paris = dialog.locator('.twitch-ingest').filter({ hasText: 'Europe (Paris)' });
+        await paris.waitFor({ state: 'visible', timeout: 3000 });
+        assert.match(await dialog.locator('.twitch-ingest').first().innerText(), lang === 'fr' ? /Recommandé par Twitch/ : /Recommended by Twitch/);
+        await paris.click();
+        assert.equal(await server.inputValue(), 'rtmps://euw30.contribute.live-video.net/app');
+        assert.equal(await paris.getAttribute('aria-pressed'), 'true');
+        await server.fill('rtmps://manual.example/app');
+        assert.equal(await paris.getAttribute('aria-pressed'), 'false', 'manual entry stays possible');
+        const list = await dialog.locator('.twitch-ingest-list').boundingBox();
+        assert.ok(list && list.x >= 0 && list.x + list.width <= width + 1, `${lang}/${width}: Twitch list inside viewport`);
+        assert.equal(twitchReads, 1);
+        await page.keyboard.press('Escape');
+        await dialog.waitFor({ state: 'detached', timeout: 3000 });
+      }      if (current === 'dashboard' || current === 'routes') {
+        // C-3: the live OBS diagnostic badge is visible, labelled apart from the delay state.
+        const badge = page.locator('.route-warnings-badge').first();
+        assert.ok(await badge.isVisible(), `${lang}/${width}/${current}: warning badge`);
+        assert.match(await badge.innerText(), lang === 'fr' ? /Réglages OBS/ : /OBS settings/);
+        assert.match(await page.locator('.state-pill').first().innerText(), lang === 'fr' ? /DÉLAI ACTIF/ : /DELAY ACTIVE/, `${lang}/${width}/${current}: delay state kept`);
+        const box = await badge.boundingBox();
+        assert.ok(box && box.x >= 0 && box.x + box.width <= width + 1, `${lang}/${width}/${current}: badge inside viewport`);
+        if (width === 1440 || width === 320) {
+          await badge.click();
+          const popup = page.locator('.route-warnings-popup');
+          await popup.waitFor({ state: 'visible', timeout: 3000 });
+          const detail = await popup.innerText();
+          assert.match(detail, lang === 'fr' ? /Paramètres → Sortie → Intervalle d’images clés = 2/ : /Settings → Output → Keyframe Interval = 2/);
+          assert.match(detail, lang === 'fr' ? /Refus probable/i : /Likely refused/i);
+          const popupBox = await popup.boundingBox();
+          assert.ok(popupBox && popupBox.x >= 0 && popupBox.x + popupBox.width <= width + 1, `${lang}/${width}/${current}: popup inside viewport`);
+          await page.keyboard.press('Escape');
+          await popup.waitFor({ state: 'hidden', timeout: 3000 });
+        }
+      }
+      if (current === 'help') {
+        // AGY-I26: the media and "live now" answers match what the engine ships.
+        const help = await page.locator('main').innerText();
+        assert.doesNotMatch(help, /pas encore pris en charge|not supported yet/, `${lang}/${width}: no outdated codec claim`);
+        assert.match(help, lang === 'fr' ? /Enhanced RTMP[\s\S]*multipiste/ : /Enhanced RTMP[\s\S]*multitrack/);
+        await page.locator('details summary', {hasText: lang === 'fr' ? 'Je dois revenir au direct immédiatement' : 'I need to return to live now'}).click();
+        assert.match(await page.locator('details[open]').innerText(), lang === 'fr' ? /Panique[\s\S]*Couper/ : /Panic[\s\S]*Cut/);
+      }
       if (lang === 'en' && width === 320 && current === 'dashboard') {
         const presets = await page.locator('.presets button').evaluateAll(buttons => buttons.map(button => {
           const bounds = button.getBoundingClientRect();
@@ -87,7 +182,12 @@ try {
       }
       if(current==='streamdeck') {
         const keys = page.locator('.deck-preview button[aria-pressed]');
-        assert.ok(await keys.count() >= 4, 'Stream Deck action previews');
+        // AGY-I26: the six plugin actions, Dump and Panic included.
+        assert.equal(await page.locator('button.deck-preview-key[aria-pressed]').count(), 6, 'Stream Deck action previews');
+        assert.deepEqual(await page.locator('button.deck-preview-key').evaluateAll(els=>els.map(el=>el.getAttribute('aria-label').split(' — ')[0])), ['Set Delay','Go Live','Toggle Delay','Status','Dump','Panic']);
+        assert.match(await page.locator('main').innerText(), /Set Delay · Go Live · Toggle Delay · Status · Dump · Panic/);
+        await page.locator('button.deck-preview-key').nth(5).click();
+        assert.match(await page.locator('.deck-action-detail').innerText(), lang === 'fr' ? /Panic[\s\S]*aucun contenu différé[\s\S]*N\/A/ : /Panic[\s\S]*no delayed content[\s\S]*N\/A/);
         const toggleKey = page.locator('button.deck-preview-key').nth(2);
         await toggleKey.focus(); await toggleKey.press('Space');
         assert.equal(await toggleKey.getAttribute('aria-pressed'), 'true');
@@ -113,7 +213,165 @@ try {
         await page.keyboard.press('Escape');
         await page.setViewportSize({width,height:820});
       }
-      if(lang==='fr' && width===1100 && current==='dashboard') { await page.locator('.presets button').nth(1).click(); await page.getByRole('button',{name:'Revenir au direct',exact:true}).click(); await page.waitForTimeout(100); assert.deepEqual(commands,['set_delay']); await page.waitForTimeout(1300); assert.deepEqual(commands.slice(0,2),['set_delay','go_live']); assert.equal(await page.locator('.version').innerText(), 'Open-Delay 0.1.0'); }
+      if(width===1440 && current==='dashboard') {
+        // K6: "Cut" and "Panic" need a second click (armed 4 s), are disabled when not applicable, and follow their shortcuts.
+        const fr = lang === 'fr';
+        const before = commands.length;
+        const cut = page.locator('.cut-button'); const panic = page.locator('.panic-button');
+        assert.match(await cut.innerText(), fr ? /Couper 5 s/ : /Cut 5 s/);
+        await cut.click();
+        assert.match(await cut.innerText(), fr ? /Confirmer : couper 5 s/ : /Confirm: cut 5 s/);
+        assert.equal(commands.length, before, 'a single click never cuts');
+        await page.waitForTimeout(450);
+        await cut.click();
+        for (let i = 0; i < 40 && commands.length === before; i++) await page.waitForTimeout(50);
+        assert.deepEqual(bodies.at(-1), {...bodies.at(-1), action:'dump', seconds:5});
+        await page.locator('.cut-length button', {hasText:'30'}).click();
+        assert.equal(await cut.getAttribute('aria-disabled'), 'true', '30 s cut on a 30 s delay is unavailable');
+        // UR5: an unavailable button stays focusable so its explanation is read; a click does nothing.
+        await cut.focus();
+        assert.equal(await cut.evaluate(element => element === document.activeElement), true, 'unavailable Cut stays focusable');
+        await cut.click({force:true});
+        assert.match(await cut.innerText(), fr ? /^Couper 30 s$/ : /^Cut 30 s$/, 'an unavailable Cut never arms');
+        assert.match(await page.locator('.cut-status').innerText(), fr ? /Panique/ : /Panic/);
+        await page.locator('.cut-length button', {hasText:'10'}).click();
+        assert.notEqual(await cut.getAttribute('aria-disabled'), 'true');
+        await panic.click();
+        assert.match(await panic.innerText(), fr ? /Confirmer : direct immédiat/ : /Confirm: live now/);
+        await page.keyboard.press('Escape');
+        assert.match(await panic.innerText(), fr ? /^Panique$/ : /^Panic$/);
+        const count = commands.length;
+        await panic.click(); await page.waitForTimeout(450); await panic.click();
+        for (let i = 0; i < 40 && commands.length === count; i++) await page.waitForTimeout(50);
+        assert.equal(commands.at(-1), 'panic');
+        // UR1: a double click or a held Enter never confirms; a deliberate second click does.
+        let mark = commands.length;
+        await cut.dblclick();
+        await page.waitForTimeout(300);
+        assert.equal(commands.length, mark, 'a double click never cuts');
+        assert.match(await cut.innerText(), fr ? /Confirmer/ : /Confirm/, 'a double click leaves Cut armed');
+        await page.waitForTimeout(500);
+        await cut.click();
+        for (let i = 0; i < 40 && commands.length === mark; i++) await page.waitForTimeout(50);
+        assert.equal(commands.length, mark + 1, 'two clicks 500 ms apart cut once');
+        assert.equal(commands.at(-1), 'dump');
+        mark = commands.length;
+        await panic.focus();
+        await page.keyboard.down('Enter');
+        await page.waitForTimeout(500);
+        await page.keyboard.down('Enter');
+        await page.keyboard.down('Enter');
+        await page.keyboard.up('Enter');
+        await page.waitForTimeout(300);
+        assert.equal(commands.length, mark, 'a held Enter never goes live');
+        assert.match(await panic.innerText(), fr ? /Confirmer/ : /Confirm/, 'a held Enter only arms');
+        await page.keyboard.press('Escape');
+        // UR5: Escape disarms wherever the focus is; leaving the controls disarms too.
+        await page.evaluate(() => document.activeElement instanceof HTMLElement && document.activeElement.blur());
+        await panic.dispatchEvent('click');
+        assert.match(await panic.innerText(), fr ? /Confirmer/ : /Confirm/);
+        await page.keyboard.press('Escape');
+        assert.match(await panic.innerText(), fr ? /^Panique$/ : /^Panic$/, 'Escape disarms with the focus outside');
+        await panic.click();
+        await page.locator('#custom-delay').focus();
+        assert.match(await panic.innerText(), fr ? /^Panique$/ : /^Panic$/, 'leaving the controls disarms');
+        // UR5: a second Cut is ignored while the first one is still running.
+        holdDump = true;
+        try {
+          mark = commands.length;
+          await cut.click(); await page.waitForTimeout(450); await cut.click();
+          for (let i = 0; i < 40 && commands.length === mark; i++) await page.waitForTimeout(50);
+          await cut.click(); await page.waitForTimeout(450); await cut.click();
+          await page.waitForTimeout(200);
+        } finally { holdDump = false; releaseDump?.(); }
+        await page.waitForTimeout(400);
+        assert.equal(commands.length, mark + 1, 'Cut ignored while a Cut is busy');
+        // AGY-m10: looking at the length field without changing it keeps Cut armed.
+        mark = commands.length;
+        await cut.click();
+        await page.locator('#cut-seconds').focus();
+        await page.waitForTimeout(450);
+        await cut.click();
+        for (let i = 0; i < 40 && commands.length === mark; i++) await page.waitForTimeout(50);
+        assert.equal(commands.length, mark + 1, 'an unchanged length field never disarms Cut');
+        // UR5: seconds fields can be emptied while typing and are clamped on blur.
+        const cutSeconds = page.locator('#cut-seconds');
+        await cutSeconds.fill('');
+        assert.equal(await cutSeconds.inputValue(), '', 'cut seconds can be emptied');
+        await cutSeconds.fill('900'); await cutSeconds.blur();
+        assert.equal(await cutSeconds.inputValue(), '600', 'cut seconds clamped on blur');
+        await cutSeconds.fill(''); await cutSeconds.blur();
+        assert.equal(await cutSeconds.inputValue(), '600', 'an empty field keeps the last value');
+        await cutSeconds.fill('10'); await cutSeconds.blur();
+        const customDelay = page.locator('#custom-delay');
+        await customDelay.fill('');
+        assert.equal(await customDelay.inputValue(), '', 'custom delay can be emptied');
+        await customDelay.fill('700'); await customDelay.blur();
+        assert.equal(await customDelay.inputValue(), '600', 'custom delay clamped on blur');
+        const saved = preferences.hotkeys;
+        preferences.hotkeys = {...saved, dump:'Ctrl+Shift+X', panic:'F9', dump_seconds:10};
+        try {
+          await page.reload({waitUntil:'domcontentloaded'}); await page.locator('.cut-button').waitFor();
+          await page.locator('.cut-button', {hasText: fr ? 'Couper 10 s' : 'Cut 10 s'}).waitFor({timeout:4000});
+          const keyed = commands.length;
+          await page.keyboard.press('F9');
+          for (let i = 0; i < 40 && commands.length === keyed; i++) await page.waitForTimeout(50);
+          assert.equal(commands.at(-1), 'panic', 'panic shortcut');
+          await page.keyboard.press('Control+Shift+X');
+          for (let i = 0; i < 40 && commands.length === keyed + 1; i++) await page.waitForTimeout(50);
+          assert.deepEqual([bodies.at(-1).action, bodies.at(-1).seconds], ['dump', 10], 'dump shortcut');
+        } finally { preferences.hotkeys = saved; }
+      }
+      if(width===1440 && current==='settings') {
+        await page.getByText(lang === 'fr' ? 'Panique (direct immédiat)' : 'Panic (live now)', {exact:true}).waitFor();
+        await page.getByText(lang === 'fr' ? 'Couper le différé' : 'Cut the delayed output', {exact:true}).waitFor();
+        // UR5: seconds fields can be emptied while typing and are clamped on blur.
+        for (const name of lang === 'fr' ? ['Durée du raccourci personnalisé', 'Durée coupée par « Couper » et son raccourci'] : ['Custom shortcut delay', 'Length cut by “Cut” and its shortcut']) {
+          const field = page.getByLabel(name, {exact:true});
+          await field.fill('');
+          assert.equal(await field.inputValue(), '', `${name}: can be emptied`);
+          await field.fill('0'); await field.blur();
+          assert.equal(await field.inputValue(), '1', `${name}: clamped to 1 on blur`);
+          await field.fill('601'); await field.blur();
+          assert.equal(await field.inputValue(), '600', `${name}: clamped to 600 on blur`);
+        }
+      }
+      if(lang==='fr' && width===1100 && current==='dashboard') {
+        holdDelay = true;
+        await page.locator('.presets button').nth(1).click();
+        const liveResponse = page.waitForResponse(response => response.url().endsWith('/commands') && response.request().postDataJSON().action === 'go_live', {timeout:4000});
+        try {
+          await page.getByRole('button',{name:'Revenir au direct',exact:true}).click();
+          await liveResponse;
+          assert.deepEqual(commands,['set_delay','go_live']);
+          // AGY-m10: like the 0 s preset, the form's "Go live" stays available while a command runs.
+          const customDelay = page.locator('#custom-delay'); const typed = await customDelay.inputValue();
+          await customDelay.fill('0');
+          assert.equal(await page.locator('.custom-delay button.primary').isDisabled(), false, '0 s form button usable while busy');
+          await customDelay.fill('60'); assert.equal(await page.locator('.custom-delay button.primary').isDisabled(), true, 'a delay waits for the running command');
+          await customDelay.fill(typed);
+        } finally { holdDelay = false; releaseDelay?.(); }
+        await page.getByText('Commande refusée par le moteur', {exact:true}).waitFor();
+        assert.equal(await page.locator('.version').innerText(), 'Open-Delay 0.1.0');
+        await page.getByRole('button',{name:'Réessayer',exact:true}).click();
+        await page.getByRole('alert').waitFor({state:'hidden'});
+        assert.ok(warnings.some(message => message.includes('status event stream') && message.includes('503')));
+        // Shorten the network deadline for the held command while using the real timeout path.
+        await page.evaluate(() => {
+          const timeout = AbortSignal.timeout.bind(AbortSignal);
+          const fetchRequest = window.fetch.bind(window);
+          window.fetch = (input, init) => String(input).endsWith('/commands')
+            ? fetchRequest(input, {...init,signal:timeout(400)})
+            : fetchRequest(input, init);
+        });
+        holdDelay = true;
+        statusAfterTimeout = {sequence:3,desired_delay_ms:15000,effective_delay_ms:15000,routes:[{...runtime,desired_delay_ms:15000,effective_delay_ms:15000}]};
+        try {
+          await page.locator('.presets button').nth(1).click();
+          await page.getByText(/Résultat incertain.*Vérifiez le délai effectif/).waitFor();
+          await page.waitForFunction(()=>document.querySelector('.delay-number span')?.textContent==='15');
+        } finally { holdDelay = false; releaseDelay?.(); statusAfterTimeout = null; }
+      }
       console.log(`OK ${lang} ${width} ${current}`);
     }
     if (lang === 'fr' && width === 1100) {
@@ -129,8 +387,18 @@ try {
       await page.getByRole('navigation').getByRole('button', {name:'Paramètres',exact:true}).click();
       assert.equal(await delayField.inputValue(), '60');
       await delayField.fill('70');
+      // Simulate another client editing a field immediately before this save.
+      preferences.buffer_ms = 75000;
       await page.getByRole('button', {name:'Enregistrer les réglages',exact:true}).click();
       await page.getByText('Réglages enregistrés.', {exact:true}).waitFor();
+      assert.equal(preferences.buffer_ms, 75000);
+      assert.equal(preferences.hotkeys.custom_delay_ms, 70000);
+      preferences.buffer_ms = 60000;
+      failLanguageSave = true;
+      await page.getByRole('button', {name:'EN',exact:true}).click();
+      await page.getByText('Requête refusée : délai invalide (0 à 600 s).', {exact:true}).waitFor();
+      assert.equal(await page.getByRole('button', {name:'FR',exact:true}).getAttribute('aria-pressed'), 'true');
+      failLanguageSave = false;
       await page.getByRole('navigation').getByRole('button', {name:'Aide',exact:true}).click();
       assert.equal(await page.getByRole('dialog').count(), 0);
       preferences.hotkeys.custom_delay_ms = 60000;
@@ -152,6 +420,37 @@ try {
       assert.ok(saveBox.y >= 0 && saveBox.y + saveBox.height <= 400, 'Dialog save reachable in short window');
       await page.keyboard.press('Escape');
       assert.equal(await page.getByRole('dialog').count(), 0);
+      // SSE knows about the group change before the route list fetch completes.
+      const second = {...route,id:'youtube-2',local_app:'youtube-2',name:'YouTube secondaire'};
+      configuredRoutes = [{...route,include_in_group:false}];
+      preferences.hotkeys.go_live = 'Ctrl+Shift+L';
+      await page.goto(`${origin}/?page=dashboard`);
+      const goLive = page.getByRole('button',{name:'Revenir au direct',exact:true});
+      await page.getByText('Commandes du groupe · 0 sortie(s) activée(s), 0 connectée(s)', {exact:true}).waitFor();
+      assert.equal(await goLive.isDisabled(),true);
+      const reads = routeReads;
+      configuredRoutes = [route,second];
+      eventStatus = {...status,sequence:10,routes:[{...runtime,enabled:true,include_in_group:true,name:route.name,platform:route.platform},{...runtime,id:second.id,enabled:true,include_in_group:true,name:second.name,platform:second.platform}],preferences,endpoints:{...status.endpoints,api_base:origin}};
+      await page.getByRole('button',{name:/YouTube secondaire/}).waitFor();
+      assert.ok(routeReads > reads, 'SSE triggered a route list refresh');
+      assert.equal(await goLive.isEnabled(),true);
+      await goLive.focus();
+      const shortcutResponse = page.waitForResponse(response => response.url().endsWith('/commands') && response.request().postDataJSON().action === 'go_live');
+      await page.keyboard.press('Control+Shift+l');
+      await shortcutResponse;
+      eventStatus = {...eventStatus,sequence:11,routes:eventStatus.routes.map(value=>({...value,is_connected:false,transport_state:'disconnected'}))};
+      await page.getByRole('navigation').getByRole('button', {name:'Multi-stream',exact:true}).click();
+      const secondCard = page.locator('.route-card').filter({hasText:second.name});
+      await secondCard.getByRole('button',{name:'Modifier la destination',exact:true}).click();
+      const secondDialog = page.getByRole('dialog');
+      assert.equal(await secondDialog.getByLabel('Nom',{exact:true}).inputValue(),second.name);
+      await secondDialog.getByRole('button',{name:'Retirer cette destination',exact:true}).click();
+      assert.match(await secondDialog.getByRole('alert').innerText(),/YouTube secondaire/);
+      await secondDialog.getByRole('button',{name:'Annuler',exact:true}).click();
+      assert.equal(await secondDialog.getByRole('button',{name:'Confirmer la suppression',exact:true}).count(),0);
+      await page.keyboard.press('Escape');
+      configuredRoutes = [route];
+      preferences.hotkeys.go_live = null;
     }
     if (lang==='en' && width===1100) {
       status.is_connected=false; status.routes=[{...runtime,is_connected:false,transport_state:'error',error:'Output unavailable'}];
@@ -211,6 +510,22 @@ try {
       await page.goto(`${origin}/?page=dashboard`);
       await page.getByRole('dialog').waitFor();
       await page.getByRole('button',{name:'Continue',exact:true}).click();
+      // AGY-I26: the first-run assistant offers the Twitch server list too.
+      const onboarding = page.getByRole('dialog');
+      await onboarding.getByRole('combobox',{name:'Platform',exact:true}).click();
+      await page.getByRole('option',{name:'Twitch',exact:true}).click();
+      await onboarding.getByRole('button',{name:'Choose a Twitch server',exact:true}).click();
+      const parisServer = onboarding.locator('.twitch-ingest').filter({hasText:'Europe (Paris)'});
+      await parisServer.waitFor({state:'visible',timeout:3000});
+      await parisServer.click();
+      assert.equal(await onboarding.getByRole('textbox',{name:'Server',exact:true}).inputValue(), 'rtmps://euw30.contribute.live-video.net/app');
+      await page.setViewportSize({width:320,height:820});
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth+1), 'onboarding Twitch list fits 320px');
+      const ingestList = await onboarding.locator('.twitch-ingest-list').boundingBox();
+      assert.ok(ingestList && ingestList.x >= 0 && ingestList.x + ingestList.width <= 321, 'onboarding Twitch list inside a 320px viewport');
+      await page.setViewportSize({width,height:820});
+      await onboarding.getByRole('combobox',{name:'Platform',exact:true}).click();
+      await page.getByRole('option',{name:'YouTube',exact:true}).click();
       await page.getByRole('button',{name:'Continue',exact:true}).click();
       await page.getByRole('button',{name:'Continue',exact:true}).click();
       await page.getByRole('button',{name:'Skip this step',exact:true}).click();
@@ -221,5 +536,278 @@ try {
     }
     assert.deepEqual(errors,[]); await page.close();
   }
-} finally { await browser?.close(); await server.close(); }
+  {
+    // Two sessions (desktop window + OBS dock) on one stateful engine with revisions (F3, U-I3).
+    console.log('Checking two clients editing the same engine');
+    const engine = { routes:[{...route}], prefs:structuredClone({...preferences,language:'fr',onboarding_complete:true,quit_on_close:false,lan_ingest:false,hotkeys:{...preferences.hotkeys,go_live:null,custom_delay_ms:60000}}), routesRev:1, prefsRev:1, sequence:100, raceOnNextDockRead:false, conflicts:0 };
+    const snapshot = () => ({...status,sequence:engine.sequence,is_connected:false,routes:engine.routes.map(item=>({...runtime,id:item.id,is_connected:false,transport_state:'disconnected',effective_mode:'live',desired_delay_ms:0,effective_delay_ms:0,enabled:item.enabled,include_in_group:item.include_in_group,name:item.name,platform:item.platform})),preferences:engine.prefs,routes_revision:`r${engine.routesRev}`,preferences_revision:`p${engine.prefsRev}`,endpoints:{...status.endpoints,api_base:origin}});
+    const json = (request, data, code = 200, headers = {}) => request.fulfill({status:code,contentType:'application/json',headers,body:JSON.stringify(data)});
+    const attach = async (page, who) => page.route('**/api/v1/**', async request => {
+      const url = new URL(request.request().url()); const method = request.request().method();
+      if (url.pathname.endsWith('/session')) return json(request, {token:'isolated-test'});
+      if (url.pathname.endsWith('/events')) return request.fulfill({status:503,body:'unavailable'});
+      if (url.pathname.endsWith('/status')) return json(request, snapshot());
+      if (url.pathname.endsWith('/overlay-control')) return json(request, {config:null,revision:0,source_recent:false,test:null});
+      if (url.pathname.endsWith('/routes')) {
+        if (method === 'POST') {
+          const saved = request.request().postDataJSON();
+          engine.routes = engine.routes.some(item => item.id === saved.id) ? engine.routes.map(item => item.id === saved.id ? saved : item) : [...engine.routes, saved];
+          engine.routesRev++; engine.sequence++;
+          return json(request, {success:true,routes:engine.routes,revision:`r${engine.routesRev}`});
+        }
+        return json(request, {routes:engine.routes,revision:`r${engine.routesRev}`});
+      }
+      if (url.pathname.endsWith('/preferences')) {
+        const etag = () => ({ETag:`"p${engine.prefsRev}"`});
+        if (method === 'POST') {
+          const expected = request.request().headers()['if-match'];
+          if (expected && expected !== `"p${engine.prefsRev}"`) { engine.conflicts++; return json(request, {success:false,reason:'preferences_conflict',revision:`p${engine.prefsRev}`,message:'stale'}, 409, etag()); }
+          engine.prefs = request.request().postDataJSON(); engine.prefsRev++; engine.sequence++;
+          return json(request, {success:true,restart_required:false,revision:`p${engine.prefsRev}`,preferences:engine.prefs}, 200, etag());
+        }
+        const read = json(request, engine.prefs, 200, etag());
+        if (who === 'dock' && engine.raceOnNextDockRead) {
+          // The desktop saves between the dock's read and its write.
+          engine.raceOnNextDockRead = false;
+          await read;
+          engine.prefs = {...engine.prefs,lan_ingest:true}; engine.prefsRev++; engine.sequence++;
+          return;
+        }
+        return read;
+      }
+      if (url.pathname.endsWith('/commands')) return json(request, {success:true,status:snapshot(),results:[]});
+      return json(request, {entries:[]});
+    });
+    const context = await browser.newContext({viewport:{width:1100,height:820},reducedMotion:'reduce'});
+    await context.addInitScript(()=>{ localStorage.setItem('open-delay.language','fr'); localStorage.setItem('open-delay.intro-v1','seen'); });
+    const desktop = await context.newPage(); const dock = await context.newPage(); const errors = [];
+    for (const [page, who] of [[desktop,'desktop'],[dock,'dock']]) { page.on('pageerror', e=>errors.push(`${who}: ${e.message}`)); await attach(page, who); await page.goto(`${origin}/?page=routes`); await page.locator('.route-server').first().waitFor(); }
+    // F3: only the address and local path change in the dock; the desktop must follow without a reload.
+    await dock.getByRole('button',{name:'Modifier la destination',exact:true}).first().click();
+    const dialog = dock.getByRole('dialog');
+    await dialog.getByLabel('Serveur de destination').fill('rtmps://b.rtmps.youtube.com/live2');
+    await dialog.getByLabel('Chemin RTMP local').fill('youtube-main');
+    await dialog.getByRole('button',{name:'Enregistrer',exact:true}).click();
+    await dialog.waitFor({state:'detached'});
+    await desktop.getByText('rtmps://b.rtmps.youtube.com/live2',{exact:true}).waitFor({timeout:5000});
+    await desktop.locator('.copy-field').filter({hasText:'/youtube-main'}).waitFor({timeout:5000});
+    // U-I3: both sessions save settings from the same stale revision; no change is lost.
+    for (const page of [desktop, dock]) { await page.goto(`${origin}/?page=settings`); await page.getByLabel('Durée du raccourci personnalisé',{exact:true}).waitFor(); }
+    await desktop.getByRole('checkbox',{name:/Quitter à la fermeture de la fenêtre/}).check({force:true});
+    await desktop.getByRole('button',{name:'Enregistrer les réglages',exact:true}).click();
+    await desktop.getByText('Réglages enregistrés.',{exact:true}).waitFor();
+    assert.equal(engine.prefs.quit_on_close, true);
+    await dock.getByLabel('Durée du raccourci personnalisé',{exact:true}).fill('75');
+    engine.raceOnNextDockRead = true;
+    await dock.getByRole('button',{name:'Enregistrer les réglages',exact:true}).click();
+    await dock.getByText('Réglages enregistrés.',{exact:true}).waitFor();
+    assert.equal(engine.conflicts, 1, 'The stale write was refused once, then reapplied');
+    assert.equal(engine.prefs.hotkeys.custom_delay_ms, 75000);
+    assert.equal(engine.prefs.quit_on_close, true, 'The desktop change survives the dock save');
+    assert.equal(engine.prefs.lan_ingest, true, 'The change saved during the dock write survives');
+    // Each session shows the other one's saved values.
+    const desktopDelay = desktop.getByLabel('Durée du raccourci personnalisé',{exact:true});
+    for (let tries = 0; await desktopDelay.inputValue() !== '75' && tries < 50; tries++) await desktop.waitForTimeout(100);
+    assert.equal(await desktopDelay.inputValue(), '75');
+    assert.equal(await dock.getByRole('checkbox',{name:/Quitter à la fermeture de la fenêtre/}).isChecked(), true);
+    assert.deepEqual(errors, []);
+    await context.close();
+    console.log('OK two clients: route address and settings stay in sync without overwriting');
+  }
+  {
+    // C-6: LAN addresses per destination, IP choice, copy, regeneration with confirmation.
+    console.log('Checking the LAN ingest panel');
+    const secrets = ['0123456789abcdef0123456789abcdef', 'fedcba9876543210fedcba9876543210', '00112233445566778899aabbccddeeff'];
+    const captures = process.env.LAN_CAPTURE_DIR;
+    for (const lang of ['fr','en']) for (const [width, height] of [[320,820],[360,800],[640,820],[1280,720],[1440,900]]) for (const scenario of ['two','none']) {
+      let secret = 0; const posts = []; let lanGets = 0; let lanDelay = 0; let instance = 'first'; let failRegenerate = false; let failLanRead = false; let holdRegenerate = null;
+      const fr = lang === 'fr';
+      const lanPrefs = {...preferences, language:lang, lan_ingest:true, onboarding_complete:true};
+      const addresses = scenario === 'two' ? [{ip:'192.168.1.20',interface:'Ethernet'},{ip:'10.0.0.4',interface:'Wi-Fi'}] : [];
+      const view = () => ({enabled:true,configured:true,restart_required:false,rtmp_port:49155,addresses,routes:[{id:'youtube',name:'YouTube',platform:'youtube',enabled:true,urls:addresses.map(item=>`rtmp://${item.ip}:49155/youtube~${secrets[secret]}`),url:addresses.length?`rtmp://${addresses[0].ip}:49155/youtube~${secrets[secret]}`:null}]});
+      const context = await browser.newContext({viewport:{width,height},reducedMotion:'reduce',permissions:['clipboard-read','clipboard-write']});
+      const page = await context.newPage(); const errors = [];
+      page.on('pageerror', e=>errors.push(e.message));
+      await page.addInitScript((value)=>{ localStorage.setItem('open-delay.language',value); localStorage.setItem('open-delay.intro-v1','seen'); },lang);
+      await page.route('**/api/v1/**', async request => {
+        const url = new URL(request.request().url()); let data;
+        if (url.pathname.endsWith('/session')) data = {token:'isolated-test'};
+        else if (url.pathname.endsWith('/events')) return request.fulfill({status:503,body:'unavailable'});
+        else if (url.pathname.endsWith('/status')) data = {...status,instance_id:instance,is_connected:false,routes:[{...runtime,is_connected:false,transport_state:'disconnected',effective_mode:'live',warnings:[]}],preferences:lanPrefs,endpoints:{...status.endpoints,api_base:origin}};
+        else if (url.pathname.endsWith('/routes')) data = {routes:[route]};
+        else if (url.pathname.endsWith('/preferences')) data = lanPrefs;
+        else if (url.pathname.endsWith('/lan/regenerate')) {
+          posts.push(request.request().method());
+          if (failRegenerate) return request.fulfill({status:500,contentType:'application/json',body:'{}'});
+          if (holdRegenerate) await holdRegenerate;
+          secret = Math.min(secret + 1, secrets.length - 1); data = view();
+        }
+        else if (url.pathname.endsWith('/lan')) { lanGets++; if (failLanRead) return request.fulfill({status:500,contentType:'application/json',body:'{}'}); data = view(); if (lanDelay) await new Promise(resolve => setTimeout(resolve, lanDelay)); }
+        else data = {entries:[]};
+        await request.fulfill({status:200,contentType:'application/json',body:JSON.stringify(data)});
+      });
+      await page.goto(`${origin}/?page=routes`,{waitUntil:'domcontentloaded'});
+      const panel = page.locator('.lan-panel'); await panel.waitFor({timeout:5000});
+      const label = `${lang}/${width}/${scenario}`;
+      assert.match(await panel.innerText(), lang === 'fr' ? /OBS sur un autre PC/ : /OBS on another PC/, label);
+      const regenerate = panel.getByRole('button',{name:lang === 'fr' ? 'Régénérer le secret LAN' : 'Regenerate the LAN secret'});
+      if (scenario === 'none') {
+        await panel.getByText(lang === 'fr' ? /Aucune adresse réseau local trouvée/ : /No local network address found/).waitFor();
+        assert.equal(await page.locator('.route-lan').count(), 0, `${label}: no LAN URL without an address`);
+        assert.equal(await regenerate.count(), 1, `${label}: regeneration stays available`);
+      } else {
+        const lanCopy = page.locator('.route-lan .copy-field code');
+        await lanCopy.waitFor();
+        // UR2: the LAN secret is masked by default; it can be shown and hidden again.
+        assert.equal(await lanCopy.innerText(), 'rtmp://192.168.1.20:49155/youtube~••••••••', label);
+        assert.equal((await page.locator('body').innerText()).includes(secrets[0]), false, `${label}: secret not visible by default`);
+        const show = page.locator('.route-lan').getByRole('button', {name: fr ? 'Afficher le secret' : 'Show the secret', exact:true});
+        await show.click();
+        assert.equal(await lanCopy.innerText(), `rtmp://192.168.1.20:49155/youtube~${secrets[0]}`, `${label}: secret shown on request`);
+        await page.locator('.route-lan').getByRole('button', {name: fr ? 'Masquer le secret' : 'Hide the secret', exact:true}).click();
+        assert.equal(await lanCopy.innerText(), 'rtmp://192.168.1.20:49155/youtube~••••••••', `${label}: secret hidden again`);
+        assert.match(await page.locator('.route-lan').innerText(), lang === 'fr' ? /Clé de stream inchangée/ : /Stream key unchanged/);
+        assert.match(await panel.innerText(), lang === 'fr' ? /réseaux privés uniquement/ : /private networks only/);
+        // SR1: the LAN stream and its secret travel in clear text.
+        assert.match(await panel.innerText(), lang === 'fr' ? /circulent en clair : à utiliser uniquement sur un réseau privé de confiance/ : /travel unencrypted: use them only on a trusted private network/, `${label}: clear-text warning`);
+        // The local address stays next to the LAN one.
+        await page.locator('.copy-field code', {hasText:'rtmp://127.0.0.1:49155/youtube'}).first().waitFor();
+        if (captures && (width === 1280 || width === 360)) await page.screenshot({path:`${captures}/lan-${lang}-${width}.png`, fullPage: width === 360});
+        // Choose the other network: every LAN URL follows.
+        await panel.getByRole('combobox').click();
+        await page.getByRole('option',{name:/10\.0\.0\.4/}).click();
+        await page.waitForFunction(()=>document.querySelector('.route-lan code')?.textContent?.includes('10.0.0.4'));
+        // Copy puts the exact LAN URL on the clipboard.
+        await page.locator('.route-lan').getByRole('button', {name: fr ? 'Copier' : 'Copy', exact:true}).click();
+        await page.locator('.route-lan .copy-feedback').waitFor();
+        assert.equal(await page.evaluate(()=>navigator.clipboard.readText()), `rtmp://10.0.0.4:49155/youtube~${secrets[0]}`, `${label}: copied URL`);
+        // Regeneration asks first; cancelling changes nothing.
+        await regenerate.click();
+        let dialog = page.getByRole('dialog'); await dialog.waitFor();
+        assert.match(await dialog.innerText(), lang === 'fr' ? /déconnectés immédiatement[\s\S]*OBS sur ce PC n’est pas affecté/ : /disconnected immediately[\s\S]*OBS on this PC is not affected/);
+        await dialog.getByRole('button',{name:lang === 'fr' ? 'Annuler' : 'Cancel',exact:true}).click();
+        await dialog.waitFor({state:'detached'});
+        assert.deepEqual(posts, [], `${label}: cancel does not regenerate`);
+        // AGY-I17: a secret shown before the regeneration never shows the new one in clear.
+        await page.locator('.route-lan').getByRole('button', {name: fr ? 'Afficher le secret' : 'Show the secret', exact:true}).click();
+        assert.ok((await lanCopy.innerText()).endsWith(`~${secrets[0]}`), `${label}: old secret shown`);
+        await regenerate.click();
+        dialog = page.getByRole('dialog'); await dialog.waitFor();
+        // UR3 (one size per language): a slow read started before the regeneration never brings the old secret back.
+        const slow = width === 1440;
+        if (slow) {
+          const reads = lanGets;
+          lanDelay = 1500; instance = 'second';
+          for (let i = 0; i < 60 && lanGets === reads; i++) await page.waitForTimeout(50);
+          assert.ok(lanGets > reads, `${label}: a LAN read is in flight`);
+        }
+        await dialog.getByRole('button',{name:lang === 'fr' ? 'Régénérer' : 'Regenerate',exact:true}).click();
+        await dialog.waitFor({state:'detached'});
+        assert.deepEqual(posts, ['POST'], `${label}: one regeneration`);
+        assert.equal(await lanCopy.innerText(), 'rtmp://10.0.0.4:49155/youtube~••••••••', `${label}: the new secret is masked after a regeneration`);
+        await page.locator('.route-lan').getByRole('button', {name: fr ? 'Afficher le secret' : 'Show the secret', exact:true}).click();
+        await page.waitForFunction(value=>document.querySelector('.route-lan code')?.textContent?.endsWith(value), `~${secrets[1]}`);
+        if (slow) {
+          await page.waitForTimeout(1800);
+          lanDelay = 0;
+          assert.ok((await page.locator('.route-lan code').innerText()).endsWith(`~${secrets[1]}`), `${label}: the new secret is kept after a slow read`);
+          // AGY-I16: a read triggered while the regeneration is in flight (instance change) never brings the old secret back.
+          let releaseRegenerate; holdRegenerate = new Promise(resolve => { releaseRegenerate = resolve; });
+          await regenerate.click();
+          dialog = page.getByRole('dialog'); await dialog.waitFor();
+          await dialog.getByRole('button',{name:fr ? 'Régénérer' : 'Regenerate',exact:true}).click();
+          for (let i = 0; i < 60 && posts.length < 2; i++) await page.waitForTimeout(50);
+          instance = 'third';
+          await page.waitForTimeout(1600);
+          releaseRegenerate(); holdRegenerate = null;
+          await dialog.waitFor({state:'detached'});
+          await page.waitForTimeout(400);
+          assert.equal((await page.locator('.route-lan code').innerText()).endsWith(`~${secrets[1]}`), false, `${label}: the previous secret is not brought back by a read started during the regeneration`);
+          await page.locator('.route-lan').getByRole('button', {name: fr ? 'Afficher le secret' : 'Show the secret', exact:true}).click();
+          assert.ok((await page.locator('.route-lan code').innerText()).endsWith(`~${secrets[2]}`), `${label}: the regenerated secret survives a read started during the regeneration`);
+          // UR3: after a failed regeneration, the addresses are read again and the outcome is called uncertain.
+          failRegenerate = true;
+          const reads = lanGets;
+          await regenerate.click();
+          dialog = page.getByRole('dialog'); await dialog.waitFor();
+          await dialog.getByRole('button',{name:fr ? 'Régénérer' : 'Regenerate',exact:true}).click();
+          await dialog.getByRole('alert').waitFor();
+          assert.match(await dialog.getByRole('alert').innerText(), fr ? /Résultat incertain : adresses rechargées/ : /Uncertain outcome: addresses reloaded/);
+          for (let i = 0; i < 40 && lanGets === reads; i++) await page.waitForTimeout(50);
+          assert.ok(lanGets > reads, `${label}: addresses reloaded after a failed regeneration`);
+          // AGY-I16: if the addresses cannot be read again either, the previous secret is no longer shown.
+          failLanRead = true;
+          await dialog.getByRole('button',{name:fr ? 'Régénérer' : 'Regenerate',exact:true}).click();
+          await page.waitForFunction(text => document.querySelector('[role=dialog] [role=alert]')?.textContent?.includes(text), fr ? 'adresses LAN indisponibles' : 'LAN addresses unavailable', {timeout:3000});
+          assert.doesNotMatch(await dialog.getByRole('alert').innerText(), fr ? /adresses rechargées/ : /addresses reloaded/);
+          assert.equal(await page.locator('.route-lan').count(), 0, `${label}: no LAN address (possibly revoked) left on screen`);
+          failRegenerate = false; failLanRead = false;
+          await dialog.getByRole('button',{name:fr ? 'Annuler' : 'Cancel',exact:true}).click();
+          await dialog.waitFor({state:'detached'});
+          await panel.getByRole('button',{name:fr ? 'Réessayer' : 'Retry',exact:true}).click();
+          await page.locator('.route-lan .copy-field code').waitFor();
+        }
+      }
+      if (captures && scenario === 'none' && lang === 'fr' && width === 360) await page.screenshot({path:`${captures}/lan-none-${lang}-${width}.png`, fullPage: true});
+      const overflow = await page.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth);
+      assert.ok(overflow <= 1, `${label}: horizontal overflow ${overflow}px`);
+      const outside = await page.locator('.lan-panel, .route-lan').evaluateAll((items, viewport) => items.filter(item => { const box = item.getBoundingClientRect(); return box.left < -1 || box.right > viewport + 1; }).length, width);
+      assert.equal(outside, 0, `${label}: LAN blocks inside the viewport`);
+      assert.deepEqual(errors, [], label);
+      await context.close();
+    }
+    console.log('OK LAN panel: conditional display, IP choice, copy, confirmed regeneration, no overflow');
+  }
+  {
+    // AGY-I18: a route list change is never lost (read already in flight, failed read, restart at the same sequence).
+    console.log('Checking route list reloads');
+    const engine = { instance:'a', sequence:5, revision:1, hold:false, release:null, failNext:false };
+    const snapshot = () => ({...status,instance_id:engine.instance,sequence:engine.sequence,is_connected:false,routes:[{...runtime,is_connected:false,transport_state:'disconnected',effective_mode:'live',desired_delay_ms:0,effective_delay_ms:0,warnings:[]}],routes_revision:`r${engine.revision}`,preferences:{...preferences,language:'en',lan_ingest:false,onboarding_complete:true},endpoints:{...status.endpoints,api_base:origin}});
+    const context = await browser.newContext({viewport:{width:1100,height:820},reducedMotion:'reduce'});
+    await context.addInitScript(()=>{ localStorage.setItem('open-delay.language','en'); localStorage.setItem('open-delay.intro-v1','seen'); });
+    const page = await context.newPage(); const errors = [];
+    page.on('pageerror', e=>errors.push(e.message));
+    await page.route('**/api/v1/**', async request => {
+      const url = new URL(request.request().url()); let data;
+      if (url.pathname.endsWith('/session')) data = {token:'isolated-test'};
+      else if (url.pathname.endsWith('/events')) return request.fulfill({status:503,body:'unavailable'});
+      else if (url.pathname.endsWith('/status')) data = snapshot();
+      else if (url.pathname.endsWith('/routes')) {
+        // The answer is the configuration at the time of the request.
+        data = {routes:[{...route,name:`YouTube r${engine.revision}`}],revision:`r${engine.revision}`};
+        if (engine.failNext) { engine.failNext = false; return request.fulfill({status:500,contentType:'application/json',body:'{}'}); }
+        if (engine.hold) { engine.hold = false; await new Promise(resolve => { engine.release = resolve; }); }
+      }
+      else if (url.pathname.endsWith('/preferences')) data = snapshot().preferences;
+      else data = {entries:[]};
+      await request.fulfill({status:200,contentType:'application/json',body:JSON.stringify(data)});
+    });
+    const card = name => page.locator('.route-card').filter({hasText:name}).first().waitFor({timeout:6000});
+    await page.goto(`${origin}/?page=routes`);
+    await card('YouTube r1');
+    // Read in flight (r2) when r3 is announced: r3 is still read.
+    engine.hold = true; engine.revision = 2; engine.sequence = 6;
+    for (let i = 0; i < 60 && !engine.release; i++) await page.waitForTimeout(50);
+    assert.ok(engine.release, 'a route read is in flight');
+    engine.revision = 3; engine.sequence = 7;
+    await page.waitForTimeout(1500);
+    engine.release();
+    await card('YouTube r3');
+    // A failed read is retried without a new status sequence.
+    engine.failNext = true; engine.revision = 4; engine.sequence = 8;
+    await card('YouTube r4');
+    // The engine restarted: same sequence, new instance and revision.
+    engine.instance = 'b'; engine.revision = 5;
+    await card('YouTube r5');
+    assert.deepEqual(errors, []);
+    await context.close();
+    console.log('OK route list reloads: in-flight read, failed read, restart at the same sequence');
+  }
+} finally {
+  // TR4: each step runs even if the previous one failed; a cleanup failure fails the run
+  // without hiding the test's own error.
+  for (const [label, close] of [['browser', () => browser?.close()], ['Vite server', () => server.close()]]) {
+    try { await close(); } catch (error) { console.error(`Cleanup: ${label} close failed:`, error); process.exitCode ||= 1; }
+  }
+}
 

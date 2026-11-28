@@ -1,6 +1,5 @@
 //! Signed updates stay native: the webview never supplies a package URL or bytes.
-use crate::{DesktopState, ServiceInfo};
-use open_delay_core::Config;
+use crate::{DesktopState, NativeProblem, ServiceInfo};
 use serde::Serialize;
 use std::{
     sync::{
@@ -76,32 +75,90 @@ impl UpdaterState {
     pub fn is_installing(&self) -> bool {
         self.installing.load(Ordering::Acquire)
     }
-    fn snapshot(&self) -> Result<Snapshot, String> {
+    fn snapshot(&self) -> Result<Snapshot, NativeProblem> {
         self.inner
             .lock()
             .map(|inner| inner.snapshot.clone())
-            .map_err(|_| "Updater state unavailable".into())
+            .map_err(|_| state_unavailable())
     }
     fn change(
         &self,
         app: &tauri::AppHandle,
         edit: impl FnOnce(&mut Inner),
-    ) -> Result<Snapshot, String> {
+    ) -> Result<Snapshot, NativeProblem> {
         let snapshot = {
-            let mut inner = self.inner.lock().map_err(|_| "Updater state unavailable")?;
+            let mut inner = self.inner.lock().map_err(|_| state_unavailable())?;
             edit(&mut inner);
             inner.snapshot.clone()
         };
-        app.emit("update-status", &snapshot)
-            .map_err(|e| e.to_string())?;
+        app.emit("update-status", &snapshot).map_err(|e| {
+            NativeProblem::new(
+                "update_notification_failed",
+                format!("Cannot notify the update view: {e}"),
+            )
+        })?;
         Ok(snapshot)
     }
-    fn failure(&self, app: &tauri::AppHandle, error: impl ToString) -> Result<Snapshot, String> {
+    fn failure(
+        &self,
+        app: &tauri::AppHandle,
+        error: impl ToString,
+    ) -> Result<Snapshot, NativeProblem> {
         self.change(app, |inner| {
             inner.snapshot.phase = "error";
             inner.snapshot.error = Some(error.to_string());
         })
     }
+}
+/// AGY-I14: an operation that ends (error, early return, failed
+/// notification) while its phase still says it is running reports an error
+/// instead of leaving the view on "checking"/"downloading" forever.
+/// Returns whether the phase changed.
+fn settle(inner: &mut Inner) -> bool {
+    if !matches!(
+        inner.snapshot.phase,
+        "checking" | "downloading" | "installing"
+    ) {
+        return false;
+    }
+    inner.snapshot.phase = "error";
+    inner.snapshot.error = Some("The update operation stopped unexpectedly; retry it".into());
+    true
+}
+/// Settles the phase when an update command returns, whatever the path.
+struct Settle<'a> {
+    state: &'a UpdaterState,
+    app: &'a tauri::AppHandle,
+}
+impl Drop for Settle<'_> {
+    fn drop(&mut self) {
+        let snapshot = {
+            let Ok(mut inner) = self.state.inner.lock() else {
+                return;
+            };
+            if !settle(&mut inner) {
+                return;
+            }
+            inner.snapshot.clone()
+        };
+        if let Err(error) = self.app.emit("update-status", &snapshot) {
+            eprintln!("Cannot notify the update view: {error}");
+        }
+    }
+}
+/// AGY minor 1: whether to publish download progress; `None` before the
+/// first report (no `Instant` arithmetic that panics right after boot).
+fn progress_due(last: Option<Instant>, downloaded: u64, total: Option<u64>) -> bool {
+    last.is_none_or(|last| last.elapsed() >= Duration::from_millis(100))
+        || total == Some(downloaded)
+}
+/// Command refusals carry a stable code translated by the window (T6), like `NativeProblem`
+/// elsewhere in the shell. Failures of the update itself stay in `Snapshot::error`.
+fn state_unavailable() -> NativeProblem {
+    NativeProblem::new("updater_state_unavailable", "Updater state unavailable")
+}
+fn busy() -> NativeProblem {
+    NativeProblem::new("update_busy", "An update operation is already running")
 }
 fn secure_config(config: &tauri_plugin_updater::Config) -> bool {
     !config.pubkey.trim().is_empty()
@@ -118,11 +175,8 @@ fn secure_config(config: &tauri_plugin_updater::Config) -> bool {
         && !config.allow_downgrades
 }
 fn any_route_connected(service: &open_delay_service::Service) -> Result<bool, String> {
-    let controller = service
-        .controller
-        .lock()
-        .map_err(|_| "Controller unavailable")?;
-    Ok(active_output(&controller.snapshot()))
+    // RR11: a poisoned controller is recovered (and reported) as everywhere else.
+    Ok(active_output(&service.lock_controller().snapshot()))
 }
 fn active_output(status: &open_delay_core::Status) -> bool {
     status.routes.iter().any(|route| route.is_connected)
@@ -148,16 +202,17 @@ impl Drop for Installing<'_> {
 }
 
 #[tauri::command]
-pub fn update_status(app: tauri::AppHandle) -> Result<Snapshot, String> {
+pub fn update_status(app: tauri::AppHandle) -> Result<Snapshot, NativeProblem> {
     app.state::<UpdaterState>().snapshot()
 }
 #[tauri::command]
-pub async fn check_update(app: tauri::AppHandle) -> Result<Snapshot, String> {
+pub async fn check_update(app: tauri::AppHandle) -> Result<Snapshot, NativeProblem> {
     let state = app.state::<UpdaterState>();
-    let _operation = state
-        .operation
-        .try_lock()
-        .map_err(|_| "An update operation is already running")?;
+    let _operation = state.operation.try_lock().map_err(|_| busy())?;
+    let _settle = Settle {
+        state: &state,
+        app: &app,
+    };
     let Some(settings) = state.settings.as_ref() else {
         return state.failure(&app, "Updates are not configured in this build");
     };
@@ -211,12 +266,13 @@ pub async fn check_update(app: tauri::AppHandle) -> Result<Snapshot, String> {
 }
 
 #[tauri::command]
-pub async fn install_update(app: tauri::AppHandle) -> Result<Snapshot, String> {
+pub async fn install_update(app: tauri::AppHandle) -> Result<Snapshot, NativeProblem> {
     let state = app.state::<UpdaterState>();
-    let _operation = state
-        .operation
-        .try_lock()
-        .map_err(|_| "An update operation is already running")?;
+    let _operation = state.operation.try_lock().map_err(|_| busy())?;
+    let _settle = Settle {
+        state: &state,
+        app: &app,
+    };
     if state.settings.is_none() {
         return state.failure(&app, "Updates are not configured in this build");
     }
@@ -226,7 +282,7 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<Snapshot, String> {
     let update = state
         .inner
         .lock()
-        .map_err(|_| "Updater state unavailable")?
+        .map_err(|_| state_unavailable())?
         .pending
         .clone();
     let Some(mut update) = update else {
@@ -242,19 +298,17 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<Snapshot, String> {
         inner.snapshot.total = None;
     })?;
     let mut downloaded = 0u64;
-    let mut last_progress = Instant::now() - Duration::from_secs(1);
+    let mut last_progress = None;
     let bytes = match update
         .download(
             |chunk, total| {
                 downloaded = downloaded.saturating_add(chunk as u64);
-                if last_progress.elapsed() >= Duration::from_millis(100)
-                    || total == Some(downloaded)
-                {
+                if progress_due(last_progress, downloaded, total) {
                     let _ = state.change(&app, |inner| {
                         inner.snapshot.downloaded = downloaded;
                         inner.snapshot.total = total;
                     });
-                    last_progress = Instant::now();
+                    last_progress = Some(Instant::now());
                 }
             },
             || {},
@@ -267,25 +321,39 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<Snapshot, String> {
     // Download verifies the signature. Recheck every route after the wait, then
     // cancel admission under the same controller lock before draining the engine.
     let desktop = app.state::<DesktopState>();
-    let _lifecycle = desktop.lifecycle.lock().await;
+    let lifecycle = desktop.lifecycle.lock().await;
+    // AGY-I14: the refusal is reported (an IPC emit) after both the desktop
+    // and the controller locks are released.
     let previous = {
         let mut guard = desktop
             .running
             .lock()
-            .map_err(|_| "Desktop state unavailable")?;
-        if let Some(running) = guard.as_ref() {
-            let controller = running
-                .service
-                .controller
-                .lock()
-                .map_err(|_| "Controller unavailable")?;
-            if active_output(&controller.snapshot()) {
-                return state.failure(&app, "A streaming output started during download. Stop every output and retry the installation");
+            .map_err(|_| NativeProblem::state_unavailable())?;
+        let streaming = guard.as_ref().is_some_and(|running| {
+            let controller = running.service.lock_controller();
+            let streaming = active_output(&controller.snapshot());
+            if !streaming {
+                running.service.shutdown.cancel();
             }
-            running.service.shutdown.cancel();
+            streaming
+        });
+        if streaming {
+            None
+        } else {
+            Some(guard.take())
         }
-        guard.take()
     };
+    let Some(previous) = previous else {
+        return state.failure(&app, "A streaming output started during download. Stop every output and retry the installation");
+    };
+    // AGY-I14: like `retry_service`, the stopped engine's address is never
+    // advertised while it stops (the window then asks again).
+    desktop
+        .info
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .api_base
+        .clear();
     let recovery_ports = previous
         .as_ref()
         .map(|running| (running.api_addr.port(), running.rtmp_addr.port()));
@@ -295,7 +363,7 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<Snapshot, String> {
         inner.snapshot.phase = "installing";
         inner.snapshot.downloaded = bytes.len() as u64;
     }) {
-        eprintln!("Cannot notify the update view: {error}");
+        eprintln!("{}", error.message);
     }
     if let Some(previous) = previous {
         previous.stop().await;
@@ -303,6 +371,9 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<Snapshot, String> {
     let result = tauri::async_runtime::spawn_blocking(move || update.install(bytes)).await;
     let error = match result {
         Ok(Ok(())) => {
+            // AGY-I15: `restart` goes through `RunEvent::Exit`, which waits
+            // for the lifecycle lock: release it first.
+            drop(lifecycle);
             app.restart();
         }
         Ok(Err(error)) => error.to_string(),
@@ -324,36 +395,21 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<Snapshot, String> {
 
 async fn recover_service(app: &tauri::AppHandle, ports: (u16, u16)) -> Result<(), String> {
     let desktop = app.state::<DesktopState>();
-    let result = async {
-        let path = desktop.data.join("config.json");
-        let mut config = tokio::task::spawn_blocking(move || Config::load(path))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        config.preferences.api_port = ports.0;
-        config.preferences.rtmp_port = ports.1;
-        open_delay_service::start(
-            config,
-            desktop.data.join("config.json"),
-            desktop.data.clone(),
-            desktop.web.clone(),
-        )
-        .await
-        .map_err(|e| e.to_string())
-    }
-    .await;
+    let result = crate::start_engine(&desktop.data, &desktop.web, Some(ports)).await;
     match result {
         Ok(running) => {
+            let prefs = running
+                .service
+                .lock_controller()
+                .config()
+                .preferences
+                .clone();
             let info = ServiceInfo {
                 api_base: format!("http://127.0.0.1:{}", running.api_addr.port()),
                 error: None,
-                native_errors: desktop
-                    .info
-                    .lock()
-                    .map_err(|_| "Desktop state unavailable")?
-                    .native_errors
-                    .clone(),
+                native_errors: crate::apply_engine_preferences(app, &running.service, &prefs),
             };
+            crate::watch_engine(app, &running.service);
             *desktop
                 .running
                 .lock()
@@ -361,18 +417,15 @@ async fn recover_service(app: &tauri::AppHandle, ports: (u16, u16)) -> Result<()
             *desktop
                 .info
                 .lock()
-                .map_err(|_| "Desktop state unavailable")? = info;
+                .map_err(|_| "Desktop state unavailable")? = info.clone();
+            crate::emit_desktop_status(app, &info.native_errors);
             Ok(())
         }
         Err(error) => {
-            let mut info = desktop
-                .info
-                .lock()
-                .map_err(|_| "Desktop state unavailable")?;
-            info.api_base.clear();
-            info.error = Some(format!(
-                "The local engine could not restart after the failed update: {error}"
-            ));
+            crate::mark_engine_down(
+                app,
+                &format!("The local engine could not restart after the failed update: {error}"),
+            );
             Err(error)
         }
     }
@@ -381,6 +434,7 @@ async fn recover_service(app: &tauri::AppHandle, ports: (u16, u16)) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_delay_core::Config;
     #[test]
     fn configuration_requires_secure_endpoints_and_no_bypasses() {
         let value = serde_json::json!({ "pubkey":"public", "endpoints":["https://github.com/Cori-bot/Open-Delay/releases/latest/download/latest.json"] });
@@ -399,6 +453,56 @@ mod tests {
         let mut invalid = value;
         invalid["pubkey"] = "".into();
         assert!(!secure_config(&serde_json::from_value(invalid).unwrap()));
+    }
+    #[test]
+    fn update_command_refusals_are_coded_not_plain_text() {
+        for (problem, code) in [
+            (busy(), "update_busy"),
+            (state_unavailable(), "updater_state_unavailable"),
+        ] {
+            let value = serde_json::to_value(problem).unwrap();
+            assert_eq!(value["code"], code);
+            assert!(value["message"].as_str().is_some_and(|m| !m.is_empty()));
+        }
+    }
+    fn inner(phase: &'static str) -> Inner {
+        Inner {
+            snapshot: Snapshot {
+                configured: true,
+                phase,
+                current_version: "0.0.0".into(),
+                version: None,
+                notes: None,
+                downloaded: 0,
+                total: None,
+                error: None,
+            },
+            pending: None,
+        }
+    }
+    #[test]
+    fn agy_i14_an_interrupted_operation_never_stays_in_progress() {
+        for phase in ["checking", "downloading", "installing"] {
+            let mut state = inner(phase);
+            assert!(settle(&mut state), "{phase}");
+            assert_eq!(state.snapshot.phase, "error");
+            assert!(state
+                .snapshot
+                .error
+                .as_deref()
+                .is_some_and(|e| !e.is_empty()));
+        }
+        for phase in ["idle", "available", "up_to_date", "error"] {
+            let mut state = inner(phase);
+            assert!(!settle(&mut state), "{phase}");
+            assert_eq!(state.snapshot.phase, phase);
+        }
+    }
+    #[test]
+    fn agy_m1_first_progress_needs_no_instant_arithmetic() {
+        assert!(progress_due(None, 1, None));
+        assert!(!progress_due(Some(Instant::now()), 1, None));
+        assert!(progress_due(Some(Instant::now()), 10, Some(10)));
     }
     #[test]
     fn installation_flag_resets_after_a_failed_operation() {

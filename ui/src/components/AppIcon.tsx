@@ -1,6 +1,6 @@
 import {
   ArrowRight, Check, Clock3, Copy, Grid2X2, LayoutDashboard, MonitorPlay,
-  Radio, Settings2, TriangleAlert, CircleHelp, Cable, X,
+  Radio, Settings2, TriangleAlert, CircleHelp, Cable, X, Scissors, Zap, Network, RefreshCw, Eye, EyeOff,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 
@@ -18,6 +18,12 @@ const icons: Record<string, LucideIcon> = {
   clock: Clock3,
   close: X,
   warn: TriangleAlert,
+  cut: Scissors,
+  panic: Zap,
+  lan: Network,
+  refresh: RefreshCw,
+  show: Eye,
+  hide: EyeOff,
 };
 
 export function AppIcon({ name, size = 19, className }: { name: string; size?: number; className?: string }) {

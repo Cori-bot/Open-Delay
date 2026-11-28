@@ -12,8 +12,27 @@ describe('local protocol validation', () => {
   });
   it('rejects malformed preference and endpoint boundaries', () => {
     expect(() => parsePreferences({ ...defaultPreferences, hotkeys: null })).toThrow();
+    // K6: dump/panic hotkeys are optional (older engines) but validated when present.
+    const { dump: _dump, panic: _panic, dump_seconds: _seconds, ...older } = defaultPreferences.hotkeys;
+    expect(parsePreferences({ ...defaultPreferences, hotkeys: older }).hotkeys.dump).toBeUndefined();
+    expect(() => parsePreferences({ ...defaultPreferences, hotkeys: { ...defaultPreferences.hotkeys, dump_seconds: 0 } })).toThrow();
+    expect(() => parsePreferences({ ...defaultPreferences, hotkeys: { ...defaultPreferences.hotkeys, panic: 7 } })).toThrow();
     const snapshot = { sequence: 1, mode: 'instant', effective_mode: 'live', is_connected: false, desired_delay_ms: 0, effective_delay_ms: 0, transition_in_progress: false, overlay_hidden: false, routes: [], preferences: defaultPreferences };
     expect(() => parseStatus({ ...snapshot, endpoints: { api_base: 'https://remote.example', rtmp_port: 49155 } })).toThrow();
     expect(parseStatus({ ...snapshot, endpoints: { api_base: 'http://127.0.0.1:49154', rtmp_port: 49155 } }).sequence).toBe(1);
+  });
+  it('K4: reads the enriched route status and tolerates engines that omit it', () => {
+    const route = { id: 'twitch', is_connected: true, generation: 1, transport_state: 'connected', effective_mode: 'live', desired_delay_ms: 0, effective_delay_ms: 0, buffer: { fill_ms: 0, target_ms: 0, ready: false, degraded: false, size_bytes: 0 }, bytes_received: 0, bytes_sent: 0, error: null };
+    const snapshot = { sequence: 1, mode: 'instant', effective_mode: 'live', is_connected: true, desired_delay_ms: 0, effective_delay_ms: 0, transition_in_progress: false, overlay_hidden: false, preferences: defaultPreferences };
+    const enriched = { ...route, enabled: true, include_in_group: false, name: 'Twitch', platform: 'twitch', revision: 3, recovery: 'idle' };
+    const parsed = parseStatus({ ...snapshot, routes: [enriched] }).routes[0];
+    expect(parsed.include_in_group).toBe(false);
+    expect(parsed.enabled).toBe(true);
+    expect(parsed.recovery).toBe('idle');
+    expect(parseStatus({ ...snapshot, routes: [route] }).routes[0].enabled).toBeUndefined();
+    expect(() => parseStatus({ ...snapshot, routes: [{ ...enriched, include_in_group: 'yes' }] })).toThrow();
+    expect(() => parseStatus({ ...snapshot, routes: [{ ...enriched, revision: -1 }] })).toThrow();
+    expect(parseStatus({ ...snapshot, routes: [], routes_revision: 'a1', preferences_revision: 'b2' }).routes_revision).toBe('a1');
+    expect(() => parseStatus({ ...snapshot, routes: [], preferences_revision: 3 })).toThrow();
   });
 });

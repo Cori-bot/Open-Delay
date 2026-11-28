@@ -4,7 +4,7 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use open_delay_core::{Config, Controller, DiskHistory};
-use open_delay_service::{api, start, Service};
+use open_delay_service::{api, start, start_from_disk, EditError, Service};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -24,9 +24,19 @@ fn local_service(dir: &std::path::Path) -> Service {
     let (wake, _) = watch::channel(0);
     Service {
         controller: Arc::new(Mutex::new(Controller::new(config).unwrap())),
-        history: Arc::new(Mutex::new(
-            DiskHistory::new(dir.join("test.ring"), 1024 * 1024, 4096).unwrap(),
-        )),
+        history: Arc::new(
+            open_delay_service::engine::History::new(
+                // Unique per service: a History dropped on a runtime thread
+                // removes its ring once its writer ends (RR7), not at once.
+                DiskHistory::new(
+                    dir.join(format!("test-{}.ring", uuid::Uuid::new_v4().simple())),
+                    1024 * 1024,
+                    4096,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        ),
         token: Arc::new("test-token".into()),
         config_path: Arc::new(dir.join("config.json")),
         ui_dir: Arc::new(dir.into()),
@@ -39,6 +49,9 @@ fn local_service(dir: &std::path::Path) -> Service {
             open_delay_service::overlay::OverlayControl::load(dir.join("overlay.json")).unwrap(),
         )),
         diagnostics: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        lan: Default::default(),
+        twitch: Default::default(),
+        metrics: Default::default(),
     }
 }
 fn request(path: &str) -> axum::http::request::Builder {
@@ -149,13 +162,357 @@ async fn session_auth_origin_and_overlay_redaction() {
     }
 }
 
+/// AGY-I11: saturating the public quota (health, unauthenticated) never
+/// blocks the desktop window's controls: the CORS preflight WebView2 sends
+/// before `POST /api/v1/commands` (it carries no token) is not charged to it.
 #[tokio::test]
 async fn unauthenticated_rate_limit_cannot_exhaust_control_commands() {
     let dir = tempfile::tempdir().unwrap();
     let s = local_service(dir.path());
     let router = api::router(s);
+    let mut limited = false;
     for _ in 0..150 {
-        let _ = router
+        let response = router
+            .clone()
+            .oneshot(request("/api/v1/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        limited |= response.status() == StatusCode::TOO_MANY_REQUESTS;
+    }
+    assert!(limited, "the public quota must be saturated for this test");
+    let preflight = router
+        .clone()
+        .oneshot(
+            request("/api/v1/commands")
+                .method("OPTIONS")
+                .header("Origin", TAURI)
+                .header("Access-Control-Request-Method", "POST")
+                .header(
+                    "Access-Control-Request-Headers",
+                    "content-type,x-opendelay-token",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(preflight.headers()["Access-Control-Allow-Origin"], TAURI);
+    assert!(preflight.headers()["Access-Control-Allow-Headers"]
+        .to_str()
+        .unwrap()
+        .contains("X-OpenDelay-Token"));
+    assert!(preflight.headers().contains_key("Access-Control-Max-Age"));
+    let response = router
+        .clone()
+        .oneshot(
+            authenticated("/api/v1/commands")
+                .method("POST")
+                .header("Origin", TAURI)
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"id":"i11","action":"panic"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = router
+        .oneshot(authenticated("/api/v1/routes").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+const TAURI: &str = "http://tauri.localhost";
+
+/// AGY-I10: a refusal answered by the guard (401 stale token, 429 quota,
+/// 204 preflight) to an allowed origin carries CORS, or WebView2/fetch hides
+/// it behind a `TypeError` and the window never renews its session; every
+/// guard answer carries the security headers.
+#[tokio::test]
+async fn agy_i10_guard_refusals_carry_cors_and_security_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = api::router(local_service(dir.path()));
+    let secured = |response: &axum::response::Response, what: &str| {
+        let headers = response.headers();
+        assert_eq!(headers["Cache-Control"], "no-store", "{what}");
+        assert_eq!(headers["X-Content-Type-Options"], "nosniff", "{what}");
+        assert_eq!(headers["X-Frame-Options"], "DENY", "{what}");
+        assert!(
+            headers.contains_key("Content-Security-Policy"),
+            "{what}: no CSP"
+        );
+    };
+    let stale = router
+        .clone()
+        .oneshot(
+            request("/api/v1/status")
+                .header("Origin", TAURI)
+                .header("X-OpenDelay-Token", "token-of-a-previous-engine")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(stale.headers()["Access-Control-Allow-Origin"], TAURI);
+    secured(&stale, "401");
+    let preflight = router
+        .clone()
+        .oneshot(
+            request("/api/v1/status")
+                .method("OPTIONS")
+                .header("Origin", TAURI)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    secured(&preflight, "204 preflight");
+    let mut limited = None;
+    for _ in 0..150 {
+        let response = router
+            .clone()
+            .oneshot(
+                request("/api/v1/health")
+                    .header("Origin", TAURI)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            limited = Some(response);
+            break;
+        }
+    }
+    let limited = limited.expect("the public quota must refuse");
+    assert_eq!(limited.headers()["Access-Control-Allow-Origin"], TAURI);
+    secured(&limited, "429");
+    // A refused origin gets no CORS grant, but the security headers.
+    let foreign = router
+        .oneshot(
+            request("/api/v1/status")
+                .header("Origin", "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+    assert!(!foreign
+        .headers()
+        .contains_key("Access-Control-Allow-Origin"));
+    secured(&foreign, "403");
+}
+
+/// AGY-I12: an unknown command field (a typo of `route_ids`, `delay` for
+/// `delay_ms`) is refused instead of widening the command to every route or
+/// applying the default delay.
+#[tokio::test]
+async fn agy_i12_unknown_command_fields_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let before = service.lock_controller().snapshot();
+    for (body, field) in [
+        (
+            r#"{"id":"1","action":"panic","route_id":["twitch"]}"#,
+            "route_id",
+        ),
+        (
+            r#"{"id":"2","action":"toggle_delay","delay":60000}"#,
+            "delay",
+        ),
+        (r#"{"id":"3","action":"go_live","seconds":5}"#, "seconds"),
+    ] {
+        let (status, _, value) = send(&app, "POST", "/api/v1/commands", JSON, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {value}");
+        assert_eq!(value["reason"], "invalid_command", "{body}");
+        assert!(
+            value["detail"].as_str().is_some_and(|d| d.contains(field)),
+            "{value}"
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(service.lock_controller().snapshot()).unwrap(),
+        serde_json::to_value(before).unwrap(),
+        "nothing executed"
+    );
+    // Documented shapes stay accepted, `route_ids: null` included.
+    for body in [
+        r#"{"id":"4","action":"toggle_delay"}"#,
+        r#"{"id":"5","action":"go_live","route_ids":null}"#,
+        r#"{"id":"6","action":"dump","seconds":2,"route_ids":["twitch"]}"#,
+        r#"{"id":"7","action":"set_mode","mode":"overlay"}"#,
+    ] {
+        let (status, _, value) = send(&app, "POST", "/api/v1/commands", JSON, body).await;
+        assert_eq!(status, StatusCode::OK, "{body}: {value}");
+    }
+}
+
+/// AGY minor 2: an empty `If-Match` or body `revision` is a stale revision
+/// (409), a non-string `revision` a malformed body (400); neither turns into
+/// an unconditional write.
+#[tokio::test]
+async fn agy_m2_empty_or_mistyped_revisions_are_not_unconditional() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let config = service.lock_controller().config().clone();
+    let mut body = api_preferences(&config.preferences);
+    body["buffer_ms"] = 5000.into();
+    for if_match in ["", "\"\""] {
+        let response = app
+            .clone()
+            .oneshot(
+                authenticated("/api/v1/preferences")
+                    .method("POST")
+                    .header("Content-Type", "application/json")
+                    .header("If-Match", if_match)
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::CONFLICT,
+            "If-Match {if_match:?}"
+        );
+    }
+    let mut empty = body.clone();
+    empty["revision"] = "".into();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/preferences",
+        JSON,
+        &empty.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    for revision in [
+        serde_json::json!(5),
+        serde_json::json!(null),
+        serde_json::json!({}),
+    ] {
+        let mut mistyped = body.clone();
+        mistyped["revision"] = revision.clone();
+        let (status, _, value) = send(
+            &app,
+            "POST",
+            "/api/v1/preferences",
+            JSON,
+            &mistyped.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{revision}: {value}");
+        assert_eq!(value["reason"], "invalid_body");
+    }
+    assert_eq!(
+        service.lock_controller().config(),
+        &config,
+        "nothing written"
+    );
+}
+
+/// AGY minor 3: an unreadable `overlay.json` is moved aside with a visible
+/// warning instead of preventing the whole engine from starting.
+#[tokio::test]
+async fn agy_m3_invalid_overlay_settings_do_not_block_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let invalid = b"{ not overlay settings";
+    std::fs::write(dir.path().join("overlay.json"), invalid).unwrap();
+    let running = start(
+        test_start_config(),
+        dir.path().join("config.json"),
+        dir.path().into(),
+        dir.path().into(),
+    )
+    .await
+    .unwrap();
+    let backup = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("overlay.json.bad-")
+        })
+        .expect("invalid overlay settings moved aside");
+    assert_eq!(std::fs::read(backup.path()).unwrap(), invalid);
+    let logged = messages(&running.service.diagnostics);
+    assert!(
+        logged
+            .iter()
+            .any(|m| m.starts_with("warning") && m.contains("Overlay settings")),
+        "{logged:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(15), running.stop())
+        .await
+        .unwrap();
+}
+
+/// AGY minor 3: an overlay save stuck on the disk holds no blocking-pool
+/// thread and no lock the overlay readers need: OBS polling keeps answering
+/// and history reads (`spawn_blocking`) are not starved.
+#[test]
+fn agy_m3_stuck_overlay_save_starves_neither_readers_nor_the_blocking_pool() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let service = local_service(dir.path());
+        let app = api::router(service.clone());
+        // Hook: holding the write gate simulates a save stuck in `sync_all`.
+        let gate = service.overlay.lock().unwrap().write_gate();
+        let stuck = gate.lock().await;
+        let config = serde_json::json!({"theme":"minimal","color":"purple","position":"top-right","badgeSize":"s","popupSize":"m","radius":64,"text":"","badge":true,"popup":true,"icon":true,"circleIcon":false,"iconMatchText":false,"hideLive":false,"instantLive":false,"liveGreen":false,"motion":true,"overrideBadgeText":false,"lang":"fr"});
+        let save = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                send(&app, "POST", "/api/v1/overlay-control", JSON, &config.to_string()).await
+            })
+        };
+        for _ in 0..4 {
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                app.clone()
+                    .oneshot(request("/api/v1/overlay-status").body(Body::empty()).unwrap()),
+            )
+            .await
+            .expect("overlay-status waited for the stuck save")
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let read =
+            tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| 42)).await;
+        assert!(matches!(read, Ok(Ok(42))), "blocking pool starved");
+        drop(stuck);
+        let (status, _, value) = tokio::time::timeout(Duration::from_secs(5), save)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["config"]["theme"], "minimal");
+    });
+}
+
+/// SR5: overlay-status (polled by the OBS overlay) has its own quota: a burst
+/// on it never takes the public quota of health/session, and it stays capped.
+#[tokio::test]
+async fn overlay_status_has_its_own_rate_bucket() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = api::router(local_service(dir.path()));
+    let mut limited = false;
+    for _ in 0..150 {
+        let response = router
             .clone()
             .oneshot(
                 request("/api/v1/overlay-status")
@@ -164,17 +521,14 @@ async fn unauthenticated_rate_limit_cannot_exhaust_control_commands() {
             )
             .await
             .unwrap();
+        limited |= response.status() == StatusCode::TOO_MANY_REQUESTS;
     }
-    let response = router
-        .oneshot(
-            request("/api/v1/routes")
-                .header("X-OpenDelay-Token", "test-token")
-                .body(Body::empty())
-                .unwrap(),
-        )
+    assert!(limited, "overlay-status must stay rate limited");
+    let health = router
+        .oneshot(request("/api/v1/health").body(Body::empty()).unwrap())
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(health.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -185,6 +539,7 @@ async fn failed_persistence_does_not_change_runtime() {
     std::fs::write(&parent_file, b"owned fixture").unwrap();
     s.config_path = Arc::new(parent_file.join("config.json"));
     let before = s.controller.lock().unwrap().config().clone();
+    let status_before = s.snapshot().unwrap();
     let mut route = before
         .routes
         .iter()
@@ -206,6 +561,7 @@ async fn failed_persistence_does_not_change_runtime() {
         .unwrap();
     assert!(!response.status().is_success());
     assert_eq!(s.controller.lock().unwrap().config(), &before);
+    assert_eq!(s.snapshot().unwrap(), status_before);
 }
 
 #[tokio::test]
@@ -251,6 +607,156 @@ async fn ports_are_allocated_without_stealing_occupied_listeners_and_sse_stops()
     assert!(TcpStream::connect(occupied_ingest.local_addr().unwrap())
         .await
         .is_ok());
+}
+
+fn history_rings(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("history-") && name.ends_with(".ring"))
+        .collect()
+}
+
+/// T11b: a stopped engine leaves no history ring behind, and a start removes the
+/// ring a killed engine abandoned in its own data directory (and nothing else).
+#[tokio::test]
+async fn t11b_history_ring_is_removed_on_stop_and_orphans_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let orphan = format!("history-{}.ring", uuid::Uuid::new_v4());
+    std::fs::write(dir.path().join(&orphan), b"abandoned").unwrap();
+    std::fs::write(dir.path().join("history-notes.ring"), b"kept").unwrap();
+    let mut config = Config::initial();
+    config.preferences.api_port = 0;
+    config.preferences.rtmp_port = 0;
+    config.preferences.disk_bytes = 1024 * 1024;
+    let running = start(
+        config,
+        dir.path().join("config.json"),
+        dir.path().into(),
+        dir.path().into(),
+    )
+    .await
+    .unwrap();
+    let live = history_rings(dir.path());
+    assert_eq!(live.len(), 2, "{live:?}");
+    assert!(
+        !live.contains(&orphan),
+        "orphan ring removed at start: {live:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), running.stop())
+        .await
+        .unwrap();
+    assert_eq!(history_rings(dir.path()), vec!["history-notes.ring"]);
+}
+
+/// AGY I8: a configuration that cannot be read (here a directory in its
+/// place) starts on defaults without writing over or failing on that path.
+#[tokio::test]
+async fn agy_i8_unreadable_config_starts_on_defaults_without_overwriting_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    std::fs::create_dir(&config_path).unwrap();
+    std::fs::write(config_path.join("keep.txt"), b"kept").unwrap();
+    let running = start_from_disk(
+        config_path.clone(),
+        dir.path().into(),
+        dir.path().into(),
+        Some(0),
+        Some(0),
+    )
+    .await
+    .expect("startup on defaults");
+    assert!(config_path.is_dir());
+    assert_eq!(
+        std::fs::read(config_path.join("keep.txt")).unwrap(),
+        b"kept"
+    );
+    let status = running.service.snapshot().unwrap();
+    assert!(status["configuration_warning"]
+        .as_str()
+        .unwrap()
+        .contains("could not be read"));
+    tokio::time::timeout(Duration::from_secs(5), running.stop())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn invalid_config_is_quarantined_and_warning_is_visible_after_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let invalid = b"{ invalid local fixture";
+    std::fs::write(&config_path, invalid).unwrap();
+    let running = start_from_disk(
+        config_path.clone(),
+        dir.path().into(),
+        dir.path().into(),
+        Some(0),
+        Some(0),
+    )
+    .await
+    .unwrap();
+    let backup = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("config.json.bad-")
+        })
+        .unwrap();
+    assert_eq!(std::fs::read(backup.path()).unwrap(), invalid);
+    assert_eq!(
+        Config::load(config_path).unwrap().preferences.api_port,
+        running.api_addr.port()
+    );
+    let status = running.service.snapshot().unwrap();
+    assert!(status["configuration_warning"]
+        .as_str()
+        .unwrap()
+        .contains("defaults were restored"));
+    assert!(running
+        .service
+        .diagnostics
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.level == "warning" && entry.message.contains("defaults were restored")));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn route_edit_is_revalidated_if_publisher_connects_during_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let config = service.lock_controller().config().clone();
+    config.save(service.config_path.as_ref()).unwrap();
+    let mut route = config
+        .routes
+        .iter()
+        .find(|route| route.id == "twitch")
+        .unwrap()
+        .clone();
+    route.name = "Renamed".into();
+    let live = service.clone();
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let result = service
+        .edit_config(move |draft| {
+            draft
+                .upsert_route(route.clone())
+                .map_err(open_delay_service::Refusal::from)?;
+            // This callback first edits the draft, before the write and live revalidation.
+            if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                live.lock_controller().connect(&route.id).unwrap();
+            }
+            Ok(())
+        })
+        .await;
+    assert!(matches!(result, Err(EditError::Rejected(_))));
+    assert!(service.lock_controller().snapshot().is_connected);
+    assert!(service.lock_controller().config() == &config);
+    assert!(Config::load(service.config_path.as_ref()).unwrap() == config);
 }
 
 #[tokio::test]
@@ -374,4 +880,1610 @@ async fn overlay_controls_are_authenticated_persistent_and_visual_only() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(service.overlay.lock().unwrap().snapshot().test.is_none());
+}
+
+fn set_mode(id: &str, mode: open_delay_core::Mode) -> open_delay_core::Command {
+    open_delay_core::Command {
+        id: id.into(),
+        route_ids: None,
+        action: open_delay_core::Action::SetMode { mode },
+    }
+}
+
+fn poison<T: Send + 'static>(mutex: Arc<Mutex<T>>) {
+    let _ = std::thread::spawn(move || {
+        let _guard = mutex.lock().unwrap();
+        panic!("poison fixture");
+    })
+    .join();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execute_and_persist_writes_outside_the_controller_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let gate = open_delay_service::config_write_gate().lock().await;
+    let worker = service.clone();
+    let task = tokio::spawn(async move {
+        worker
+            .execute_and_persist(set_mode("persist-1", open_delay_core::Mode::Overlay))
+            .await
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut unblocked = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(c) = service.controller.try_lock() {
+            if c.config().preferences.mode == open_delay_core::Mode::Overlay {
+                unblocked = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        unblocked,
+        "command must be applied and the controller lock released while the disk write is pending"
+    );
+    assert!(service.snapshot().is_some());
+    assert!(!task.is_finished(), "write is still blocked by the gate");
+    drop(gate);
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.success);
+    assert_eq!(result.reason, None);
+    let saved = Config::load(dir.path().join("config.json")).unwrap();
+    assert_eq!(saved.preferences.mode, open_delay_core::Mode::Overlay);
+}
+
+#[tokio::test]
+async fn execute_and_persist_reports_save_failure_without_hiding_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = local_service(dir.path());
+    let parent_file = dir.path().join("not-a-directory");
+    std::fs::write(&parent_file, b"owned fixture").unwrap();
+    service.config_path = Arc::new(parent_file.join("config.json"));
+    let result = service
+        .execute_and_persist(set_mode("persist-fail", open_delay_core::Mode::Overlay))
+        .await;
+    assert!(result.success, "the command really executed");
+    assert_eq!(
+        result.reason.as_deref(),
+        Some(open_delay_service::CONFIG_NOT_SAVED)
+    );
+    assert_eq!(
+        service.controller.lock().unwrap().config().preferences.mode,
+        open_delay_core::Mode::Overlay
+    );
+    assert!(service
+        .diagnostics
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.level == "error"));
+
+    let retry = service
+        .execute_and_persist(set_mode("persist-fail", open_delay_core::Mode::Overlay))
+        .await;
+    assert_eq!(
+        retry.reason.as_deref(),
+        Some(open_delay_service::CONFIG_NOT_SAVED)
+    );
+}
+
+#[tokio::test]
+async fn command_api_surfaces_persistence_failure_as_500() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = local_service(dir.path());
+    let parent_file = dir.path().join("not-a-directory");
+    std::fs::write(&parent_file, b"owned fixture").unwrap();
+    service.config_path = Arc::new(parent_file.join("config.json"));
+    let response = api::router(service.clone())
+        .oneshot(
+            request("/api/v1/commands")
+                .method("POST")
+                .header("X-OpenDelay-Token", "test-token")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&set_mode("api-fail", open_delay_core::Mode::Overlay))
+                        .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let value: serde_json::Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value["success"], true);
+    assert_eq!(value["reason"], open_delay_service::CONFIG_NOT_SAVED);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_save_does_not_hold_controller_lock_during_disk_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let mut route = service
+        .controller
+        .lock()
+        .unwrap()
+        .config()
+        .routes
+        .iter()
+        .find(|r| r.id == "custom")
+        .unwrap()
+        .clone();
+    route.name = "Gated".into();
+    let gate = open_delay_service::config_write_gate().lock().await;
+    let router = api::router(service.clone());
+    let task = tokio::spawn(async move {
+        router
+            .oneshot(
+                request("/api/v1/routes")
+                    .method("POST")
+                    .header("X-OpenDelay-Token", "test-token")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&route).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !task.is_finished(),
+        "route writes are serialised with every other config write"
+    );
+    assert!(service.controller.try_lock().is_ok());
+    assert!(service.snapshot().is_some());
+    drop(gate);
+    let response = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = Config::load(dir.path().join("config.json")).unwrap();
+    assert!(saved.routes.iter().any(|r| r.name == "Gated"));
+}
+
+#[tokio::test]
+async fn poisoned_controller_is_reported_as_degraded_not_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let mut events = service.events.subscribe();
+    poison(service.controller.clone());
+    let snapshot = service
+        .snapshot()
+        .expect("a poisoned controller still yields a status");
+    assert_eq!(snapshot["degraded"], "controller_lock_poisoned");
+    service.publish();
+    let published = events.try_recv().expect("publish must not go silent");
+    assert!(published.contains("controller_lock_poisoned"));
+    let response = api::router(service.clone())
+        .oneshot(
+            request("/api/v1/status")
+                .header("X-OpenDelay-Token", "test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    for path in ["/api/v1/routes", "/api/v1/preferences"] {
+        let response = api::router(service.clone())
+            .oneshot(
+                request(path)
+                    .header("X-OpenDelay-Token", "test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    assert!(service
+        .diagnostics
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.level == "error"));
+}
+
+#[tokio::test]
+async fn diagnostics_survive_a_poisoned_log_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    service.record("info", "before poison");
+    poison(service.diagnostics.clone());
+    service.record("info", "after poison");
+    let response = api::router(service.clone())
+        .oneshot(
+            request("/api/v1/diagnostics")
+                .header("X-OpenDelay-Token", "test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: serde_json::Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let logs = value["logs"].as_array().unwrap();
+    assert_eq!(value["diagnostics_degraded"], true);
+    assert!(logs.iter().any(|l| l["message"] == "before poison"));
+    assert!(logs.iter().any(|l| l["message"] == "after poison"));
+}
+
+#[tokio::test]
+async fn overlay_status_reports_unavailable_controls_as_500_with_a_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    poison(service.overlay.clone());
+    let response = api::router(service.clone())
+        .oneshot(
+            request("/api/v1/overlay-status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(service.diagnostics.lock().unwrap().iter().any(
+        |entry| entry.level == "error" && entry.message == "Overlay control lock was poisoned"
+    ));
+}
+
+const SERVED_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'";
+
+#[tokio::test]
+async fn served_pages_carry_a_content_security_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("index.html"),
+        "<!doctype html><title>t</title>",
+    )
+    .unwrap();
+    let service = local_service(dir.path());
+    for path in ["/", "/overlay", "/api/v1/health"] {
+        let response = api::router(service.clone())
+            .oneshot(request(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_ne!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(
+            response.headers()["Content-Security-Policy"],
+            SERVED_CSP,
+            "{path}"
+        );
+    }
+}
+
+async fn json_body(response: axum::response::Response) -> serde_json::Value {
+    serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+}
+
+#[tokio::test]
+async fn preferences_writes_are_conditional_on_their_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let read = app
+        .clone()
+        .oneshot(
+            request("/api/v1/preferences")
+                .header("X-OpenDelay-Token", "test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read.status(), StatusCode::OK);
+    let etag = read.headers()["ETag"].to_str().unwrap().to_owned();
+    let mut preferences = json_body(read).await;
+    let revision = service.snapshot().unwrap()["preferences_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(etag, format!("\"{revision}\""));
+
+    let post = |body: serde_json::Value, if_match: Option<&str>| {
+        let mut builder = request("/api/v1/preferences")
+            .method("POST")
+            .header("X-OpenDelay-Token", "test-token")
+            .header("Content-Type", "application/json");
+        if let Some(value) = if_match {
+            builder = builder.header("If-Match", value);
+        }
+        app.clone()
+            .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+    };
+    // First client saves with the revision it read: accepted, new revision returned.
+    preferences["language"] = "en".into();
+    let saved = post(preferences.clone(), Some(&etag)).await.unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved_etag = saved.headers()["ETag"].to_str().unwrap().to_owned();
+    let saved = json_body(saved).await;
+    assert_ne!(saved["revision"], revision.as_str());
+    assert_eq!(
+        saved_etag,
+        format!("\"{}\"", saved["revision"].as_str().unwrap())
+    );
+    // Second client still holds the old revision: refused, nothing overwritten.
+    preferences["language"] = "fr".into();
+    preferences["buffer_ms"] = 30000.into();
+    let stale = post(preferences.clone(), Some(&etag)).await.unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let stale = json_body(stale).await;
+    assert_eq!(stale["reason"], "preferences_conflict");
+    assert_eq!(stale["revision"], saved["revision"]);
+    let mut body_revision = preferences.clone();
+    body_revision["revision"] = revision.as_str().into();
+    let stale = post(body_revision, None).await.unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let current = service.lock_controller().config().preferences.clone();
+    assert_eq!(current.language, "en");
+    assert_ne!(current.buffer_ms, 30000);
+    // Clients without a revision (Stream Deck, older docks) keep working.
+    let legacy = post(preferences, None).await.unwrap();
+    assert_eq!(legacy.status(), StatusCode::OK);
+    assert_eq!(
+        service.lock_controller().config().preferences.buffer_ms,
+        30000
+    );
+}
+
+#[tokio::test]
+async fn route_list_and_status_share_a_configuration_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let list = |app: axum::Router| async move {
+        json_body(
+            app.oneshot(
+                request("/api/v1/routes")
+                    .header("X-OpenDelay-Token", "test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await
+    };
+    let before = list(app.clone()).await;
+    let revision = service.snapshot().unwrap()["routes_revision"].clone();
+    assert!(revision.is_string());
+    assert_eq!(before["revision"], revision);
+    let mut route = before["routes"][0].clone();
+    // Only the address changes: name, platform and flags stay identical (F3).
+    route["upstream_url"] = "rtmps://changed.example/app".into();
+    let saved = app
+        .clone()
+        .oneshot(
+            request("/api/v1/routes")
+                .method("POST")
+                .header("X-OpenDelay-Token", "test-token")
+                .header("Content-Type", "application/json")
+                .body(Body::from(route.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved = json_body(saved).await;
+    let after = service.snapshot().unwrap()["routes_revision"].clone();
+    assert_ne!(after, revision);
+    assert_eq!(saved["revision"], after);
+    assert_eq!(list(app).await["revision"], after);
+}
+
+async fn instance_views(service: &Service) -> [String; 3] {
+    let host = format!("127.0.0.1:{}", service.api_port);
+    let origin = format!("http://{host}");
+    let get = |path: &str, session: bool| {
+        let mut req = Request::builder().uri(path).header("Host", &host);
+        if session {
+            req = req.header("Origin", &origin);
+        }
+        api::router(service.clone()).oneshot(req.body(Body::empty()).unwrap())
+    };
+    let health = json_body(get("/api/v1/health", false).await.unwrap()).await;
+    let session = json_body(get("/api/v1/session", true).await.unwrap()).await;
+    let status = service.snapshot().unwrap();
+    [health, session, status].map(|value| {
+        value["instance_id"]
+            .as_str()
+            .expect("instance_id is exposed")
+            .to_owned()
+    })
+}
+
+#[tokio::test]
+async fn engine_restart_on_the_same_port_exposes_a_new_instance_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::initial();
+    config.preferences.disk_bytes = 1024 * 1024;
+    let launch = |config: Config| {
+        start(
+            config,
+            dir.path().join("config.json"),
+            dir.path().into(),
+            PathBuf::from("nonexistent-ui"),
+        )
+    };
+    let first = launch(config.clone()).await.unwrap();
+    let [health, session, status] = instance_views(&first.service).await;
+    assert!(health.len() >= 16, "{health}");
+    assert_eq!(health, session, "stable within one Service");
+    assert_eq!(health, status, "status/SSE carry the same identity");
+    assert_eq!(instance_views(&first.service).await[0], health);
+    assert!(!health.contains(first.service.token.as_str()));
+    let port = first.api_addr.port();
+    first.stop().await;
+    config.preferences.api_port = port;
+    let second = launch(config).await.unwrap();
+    assert_eq!(second.api_addr.port(), port, "fixed port reused");
+    let [restarted, ..] = instance_views(&second.service).await;
+    assert_ne!(restarted, health, "a new Service is a new instance");
+    second.stop().await;
+}
+
+fn lan_service(dir: &std::path::Path) -> Service {
+    Service {
+        lan: Arc::new(open_delay_service::LanState::new(true)),
+        twitch: Default::default(),
+        metrics: Default::default(),
+        ..local_service(dir)
+    }
+}
+fn authenticated(path: &str) -> axum::http::request::Builder {
+    request(path).header("X-OpenDelay-Token", "test-token")
+}
+async fn body_text(response: axum::response::Response) -> String {
+    String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap()
+}
+fn lan_secret_of(service: &Service) -> String {
+    service
+        .lock_controller()
+        .config()
+        .preferences
+        .lan_secret
+        .clone()
+}
+
+/// SEC2/T11: the LAN secret is only returned by the dedicated LAN endpoint.
+#[tokio::test]
+async fn lan_secret_never_leaves_through_status_sse_overlay_or_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = lan_service(dir.path());
+    let secret = lan_secret_of(&service);
+    assert_eq!(secret.len(), 32);
+    service.record("info", "a diagnostic entry");
+    let app = api::router(service.clone());
+    let mut published = service.events.subscribe();
+    for path in [
+        "/api/v1/status",
+        "/api/v1/overlay-status",
+        "/api/v1/diagnostics",
+        "/api/v1/preferences",
+        "/api/v1/routes",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(authenticated(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let text = body_text(response).await;
+        assert!(!text.contains(&secret), "{path} exposes the LAN secret");
+        assert!(!text.contains("lan_secret"), "{path}: {text}");
+    }
+    // A control command answers with the status too.
+    let command = app
+        .clone()
+        .oneshot(
+            authenticated("/api/v1/commands")
+                .method("POST")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"id":"t11-go-live","action":"go_live"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let text = body_text(command).await;
+    assert!(text.contains("preferences"), "{text}");
+    assert!(
+        !text.contains(&secret) && !text.contains("lan_secret"),
+        "/api/v1/commands exposes the LAN secret"
+    );
+    let _ = published.try_recv();
+    // First SSE frame (the initial status).
+    let sse = app
+        .clone()
+        .oneshot(authenticated("/api/v1/events").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), StatusCode::OK);
+    let mut body = sse.into_body();
+    let frame = first_frame(&mut body).await;
+    assert!(frame.contains("preferences"), "{frame}");
+    assert!(!frame.contains(&secret) && !frame.contains("lan_secret"));
+    // A preferences write: the response hides the secret, and a secret sent by a
+    // client is ignored (only `POST /api/v1/lan/regenerate` changes it).
+    let mut preferences =
+        serde_json::to_value(&service.lock_controller().config().preferences).unwrap();
+    preferences["language"] = "en".into();
+    preferences["lan_secret"] = "0123456789abcdef0123456789abcdef".into();
+    let saved = app
+        .clone()
+        .oneshot(
+            authenticated("/api/v1/preferences")
+                .method("POST")
+                .header("Content-Type", "application/json")
+                .body(Body::from(preferences.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved = body_text(saved).await;
+    assert!(
+        !saved.contains(&secret) && !saved.contains("lan_secret"),
+        "{saved}"
+    );
+    let current = service.lock_controller().config().preferences.clone();
+    assert_eq!(current.language, "en");
+    assert_eq!(current.lan_secret, secret, "a client cannot set the secret");
+    // Broadcast SSE status after the edit.
+    let event = published.try_recv().expect("the edit publishes a status");
+    assert!(!event.contains(&secret) && !event.contains("lan_secret"));
+    for entry in service.diagnostics.lock().unwrap().iter() {
+        assert!(!entry.message.contains(&secret), "{}", entry.message);
+    }
+}
+
+async fn first_frame(body: &mut Body) -> String {
+    let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .expect("SSE frame timed out")
+        .unwrap()
+        .unwrap();
+    String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap()
+}
+
+/// C-6: the LAN endpoint is authenticated and builds URLs only while the
+/// ingest listener accepts the LAN.
+#[tokio::test]
+async fn lan_endpoint_lists_lan_urls_only_while_lan_ingest_is_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = api::router(local_service(dir.path()));
+    let refused = local
+        .clone()
+        .oneshot(request("/api/v1/lan").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let off = json_body(
+        local
+            .oneshot(authenticated("/api/v1/lan").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(off["enabled"], false);
+    assert_eq!(off["restart_required"], false);
+    assert_eq!(off["addresses"], serde_json::json!([]));
+    assert_eq!(off["routes"], serde_json::json!([]));
+
+    let dir = tempfile::tempdir().unwrap();
+    let service = lan_service(dir.path());
+    let secret = lan_secret_of(&service);
+    let on = json_body(
+        api::router(service.clone())
+            .oneshot(authenticated("/api/v1/lan").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(on["enabled"], true);
+    assert_eq!(on["configured"], false);
+    assert_eq!(on["restart_required"], true, "preference saved as off");
+    assert_eq!(on["rtmp_port"], 49156);
+    let addresses = on["addresses"].as_array().unwrap();
+    for address in addresses {
+        let ip: std::net::Ipv4Addr = address["ip"].as_str().unwrap().parse().unwrap();
+        assert!(ip.is_private(), "{ip}");
+    }
+    let routes = on["routes"].as_array().unwrap();
+    let config = service.lock_controller().config().clone();
+    assert_eq!(routes.len(), config.routes.len());
+    for (route, configured) in routes.iter().zip(&config.routes) {
+        assert_eq!(route["id"], configured.id.as_str());
+        assert_eq!(route["name"], configured.name.as_str());
+        assert_eq!(route["platform"], configured.platform.as_str());
+        let urls = route["urls"].as_array().unwrap();
+        assert_eq!(urls.len(), addresses.len());
+        for (url, address) in urls.iter().zip(addresses) {
+            assert_eq!(
+                url,
+                &serde_json::json!(format!(
+                    "rtmp://{}:49156/{}~{secret}",
+                    address["ip"].as_str().unwrap(),
+                    configured.local_app
+                ))
+            );
+        }
+        assert_eq!(route["url"], urls.first().cloned().unwrap_or_default());
+    }
+}
+
+/// C-6/SEC2: regeneration is authenticated, saved, and leaves the preferences
+/// revision of open settings forms untouched.
+#[tokio::test]
+async fn lan_secret_regeneration_is_authenticated_saved_and_revision_neutral() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = lan_service(dir.path());
+    let app = api::router(service.clone());
+    let old = lan_secret_of(&service);
+    let revision = service.snapshot().unwrap()["preferences_revision"].clone();
+    let refused = app
+        .clone()
+        .oneshot(
+            request("/api/v1/lan/regenerate")
+                .method("POST")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(lan_secret_of(&service), old);
+    let response = app
+        .clone()
+        .oneshot(
+            authenticated("/api/v1/lan/regenerate")
+                .method("POST")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = json_body(response).await;
+    assert_eq!(view["enabled"], true);
+    let new = lan_secret_of(&service);
+    assert_ne!(new, old);
+    assert!(open_delay_core::is_valid_lan_secret(&new));
+    for route in view["routes"].as_array().unwrap() {
+        for url in route["urls"].as_array().unwrap() {
+            assert!(url.as_str().unwrap().ends_with(&format!("~{new}")));
+        }
+    }
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("config.json")).unwrap()).unwrap();
+    assert_eq!(
+        saved["preferences"]["lan_secret"],
+        new.as_str(),
+        "persisted"
+    );
+    assert_eq!(
+        service.snapshot().unwrap()["preferences_revision"],
+        revision,
+        "a settings form opened before stays current"
+    );
+    for entry in service.diagnostics.lock().unwrap().iter() {
+        assert!(!entry.message.contains(&new) && !entry.message.contains(&old));
+    }
+}
+
+/// T11: a LAN peer retrying without the secret cannot flood the journal.
+#[test]
+fn lan_refusals_are_logged_once_per_address_and_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = lan_service(dir.path());
+    let a: std::net::IpAddr = "192.168.1.20".parse().unwrap();
+    let b: std::net::IpAddr = "192.168.1.21".parse().unwrap();
+    let start = std::time::Instant::now();
+    for second in 0..50 {
+        service.note_lan_refusal(a, start + Duration::from_secs(second));
+    }
+    service.note_lan_refusal(b, start + Duration::from_secs(10));
+    let refusals = |service: &Service| -> Vec<String> {
+        service
+            .diagnostics
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.message.clone())
+            .filter(|message| message.contains("refused"))
+            .collect()
+    };
+    let logged = refusals(&service);
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    assert!(logged[0].contains("192.168.1.20"));
+    assert!(logged[1].contains("192.168.1.21"));
+    service.note_lan_refusal(a, start + open_delay_service::LAN_REFUSAL_WINDOW);
+    let logged = refusals(&service);
+    assert_eq!(logged.len(), 3, "{logged:?}");
+    assert!(
+        logged[2].contains("192.168.1.20") && logged[2].contains("49 more refusals"),
+        "{}",
+        logged[2]
+    );
+}
+
+/// C-6: only private IPv4 addresses of physical-looking adapters are offered.
+#[test]
+fn lan_candidates_skip_loopback_public_ipv6_and_virtual_adapters() {
+    use open_delay_service::is_lan_candidate;
+    let ip = |text: &str| text.parse::<std::net::IpAddr>().unwrap();
+    assert!(is_lan_candidate(ip("192.168.1.10"), "Ethernet"));
+    assert!(is_lan_candidate(ip("10.0.0.2"), "Wi-Fi"));
+    assert!(is_lan_candidate(ip("172.16.4.2"), "eth0"));
+    assert!(is_lan_candidate(ip("192.168.1.10"), "en0"));
+    for (address, name) in [
+        ("127.0.0.1", "Loopback Pseudo-Interface 1"),
+        ("127.0.0.1", "Ethernet"),
+        ("169.254.10.3", "Ethernet"),
+        ("100.64.1.1", "Tailscale"),
+        ("8.8.8.8", "Ethernet"),
+        ("fd00::1", "Ethernet"),
+        ("fe80::1", "Ethernet"),
+        ("172.20.0.1", "vEthernet (WSL (Hyper-V firewall))"),
+        ("172.17.0.1", "vEthernet (Default Switch)"),
+        ("192.168.56.1", "VirtualBox Host-Only Network"),
+        ("192.168.80.1", "VMware Network Adapter VMnet8"),
+        ("172.17.0.1", "docker0"),
+        ("192.168.122.1", "virbr0"),
+        ("192.168.56.1", "vboxnet0"),
+    ] {
+        assert!(!is_lan_candidate(ip(address), name), "{address} on {name}");
+    }
+}
+
+// ---- C-7: Twitch ingest servers, only on explicit request ----
+
+const TWITCH_SAMPLE: &str = r#"{"ingests":[{"_id":1,"availability":1.0,"default":false,"name":"Europe (Paris)","url_template":"rtmp://euw30.contribute.live-video.net/app/{stream_key}","url_template_secure":"rtmps://euw30.contribute.live-video.net/app/{stream_key}","priority":1},{"_id":0,"availability":1.0,"default":false,"name":"Default","url_template":"rtmp://ingest.global-contribute.live-video.net/app/{stream_key}","url_template_secure":"rtmps://ingest.global-contribute.live-video.net/app/{stream_key}","priority":0}]}"#;
+
+/// Fake Twitch directory on loopback: counts connections and answers each
+/// with `respond(request)` (`None` = accept and never answer).
+async fn fake_twitch(
+    respond: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<Mutex<Vec<String>>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let respond = Arc::new(respond);
+    let (counter, seen) = (hits.clone(), requests.clone());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (respond, seen) = (respond.clone(), seen.clone());
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let request = String::from_utf8_lossy(&buffer).into_owned();
+                seen.lock().unwrap().push(request.clone());
+                match respond(&request) {
+                    Some(bytes) => {
+                        let _ = socket.write_all(&bytes).await;
+                        let _ = socket.shutdown().await;
+                    }
+                    None => tokio::time::sleep(Duration::from_secs(30)).await,
+                }
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{port}/ingests"), hits, requests)
+}
+
+type Responder = Box<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+
+fn chunked_ok(body: &str) -> Vec<u8> {
+    let mut out = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+    );
+    for part in body.as_bytes().chunks(100) {
+        out.push_str(&format!(
+            "{:x}\r\n{}\r\n",
+            part.len(),
+            String::from_utf8_lossy(part)
+        ));
+    }
+    out.push_str("0\r\n\r\n");
+    out.into_bytes()
+}
+
+fn with_twitch(dir: &std::path::Path, url: &str, timeout: Duration) -> Service {
+    let mut service = local_service(dir);
+    service.twitch = Arc::new(
+        open_delay_service::twitch::IngestDirectory::for_local_test(url, timeout).unwrap(),
+    );
+    service
+}
+
+async fn call(router: &axum::Router, method: &str, path: &str) -> (StatusCode, serde_json::Value) {
+    let response = router
+        .clone()
+        .oneshot(
+            request(path)
+                .method(method)
+                .header("X-OpenDelay-Token", "test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn twitch_ingests_are_fetched_only_on_explicit_request() {
+    let (url, hits, requests) = fake_twitch(|_| Some(chunked_ok(TWITCH_SAMPLE))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let service = with_twitch(dir.path(), &url, Duration::from_secs(2));
+    let router = api::router(service.clone());
+    // Status, metrics, diagnostics, routes, preferences and SSE never reach Twitch.
+    for path in [
+        "/api/v1/health",
+        "/api/v1/status",
+        "/api/v1/metrics",
+        "/api/v1/diagnostics",
+        "/api/v1/routes",
+        "/api/v1/preferences",
+        "/api/v1/events",
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                request(path)
+                    .header("X-OpenDelay-Token", "test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(service.twitch.requests(), 0);
+    // Reading is not enough either: only POST, and only authenticated.
+    assert_eq!(
+        call(&router, "GET", "/api/v1/twitch/ingests").await.0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    let anonymous = router
+        .clone()
+        .oneshot(
+            request("/api/v1/twitch/ingests")
+                .method("POST")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let (code, value) = call(&router, "POST", "/api/v1/twitch/ingests").await;
+    assert_eq!(code, StatusCode::OK, "{value}");
+    assert_eq!(value["cached"], false);
+    assert_eq!(value["source"], "https://ingest.twitch.tv/ingests");
+    let ingests = value["ingests"].as_array().unwrap();
+    assert_eq!(ingests.len(), 2);
+    assert_eq!(ingests[0]["name"], "Default");
+    assert_eq!(ingests[0]["priority"], 0);
+    assert_eq!(ingests[0]["default"], false);
+    assert_eq!(
+        ingests[0]["rtmps_url"],
+        "rtmps://ingest.global-contribute.live-video.net/app"
+    );
+    assert_eq!(
+        ingests[1]["url_template"],
+        "rtmps://euw30.contribute.live-video.net/app/{stream_key}"
+    );
+    // The returned server is accepted as-is by the route validation (SEC7, `/app`).
+    let mut route = service.lock_controller().config().routes[0].clone();
+    route.upstream_url = ingests[1]["rtmps_url"].as_str().unwrap().into();
+    assert!(Config::validate_route(&route).is_ok());
+    // Nothing about the user goes out: a bare GET with a generic User-Agent.
+    let sent = requests.lock().unwrap()[0].clone();
+    assert!(sent.starts_with("GET /ingests HTTP/1.1\r\n"), "{sent}");
+    assert!(sent.contains("User-Agent: Open-Delay\r\n"));
+    assert!(
+        !sent.contains("test-token") && !sent.contains("Cookie") && !sent.contains("Authorization")
+    );
+    // A second click within minutes is served from memory.
+    let (code, value) = call(&router, "POST", "/api/v1/twitch/ingests").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(value["cached"], true);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn twitch_ingest_failures_are_explicit_and_not_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let huge = format!(
+        "{{\"ingests\":[{{\"name\":\"{}\"}}]}}",
+        "x".repeat(open_delay_service::twitch::MAX_RESPONSE_BYTES)
+    );
+    let cases: Vec<(Responder, StatusCode, &str)> = vec![
+        (
+            Box::new(move |_| Some(chunked_ok(&huge))),
+            StatusCode::BAD_GATEWAY,
+            "twitch_response_too_large",
+        ),
+        (
+            Box::new(|_| None),
+            StatusCode::GATEWAY_TIMEOUT,
+            "twitch_timeout",
+        ),
+        (
+            Box::new(|_| Some(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n".to_vec())),
+            StatusCode::BAD_GATEWAY,
+            "twitch_http_error",
+        ),
+        (
+            Box::new(|_| Some(chunked_ok("<html>not json</html>"))),
+            StatusCode::BAD_GATEWAY,
+            "twitch_invalid_response",
+        ),
+        (
+            Box::new(|_| {
+                Some(b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n{\"ingests\":[".to_vec())
+            }),
+            StatusCode::BAD_GATEWAY,
+            "twitch_invalid_response",
+        ),
+    ];
+    for (respond, code, reason) in cases {
+        let (url, hits, _) = fake_twitch(respond).await;
+        let router = api::router(with_twitch(dir.path(), &url, Duration::from_millis(400)));
+        let started = std::time::Instant::now();
+        let (status, value) = call(&router, "POST", "/api/v1/twitch/ingests").await;
+        assert_eq!(status, code, "{reason}: {value}");
+        assert_eq!(value["reason"], reason);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{reason}: bounded in time"
+        );
+        // A failure is never cached: the next click asks again.
+        call(&router, "POST", "/api/v1/twitch/ingests").await;
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "{reason}"
+        );
+    }
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/ingests",
+        closed.local_addr().unwrap().port()
+    );
+    drop(closed);
+    // Windows retries a refused loopback connect for about 2 s.
+    let router = api::router(with_twitch(dir.path(), &url, Duration::from_secs(6)));
+    let (status, value) = call(&router, "POST", "/api/v1/twitch/ingests").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(value["reason"], "twitch_unreachable");
+}
+
+#[tokio::test]
+async fn started_engine_makes_no_twitch_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::initial();
+    config.preferences.api_port = 0;
+    config.preferences.rtmp_port = 0;
+    config.preferences.disk_bytes = 1024 * 1024;
+    let running = start(
+        config,
+        dir.path().join("config.json"),
+        dir.path().into(),
+        PathBuf::from("nonexistent-ui"),
+    )
+    .await
+    .unwrap();
+    let router = api::router(running.service.clone());
+    for path in ["/api/v1/status", "/api/v1/metrics", "/api/v1/diagnostics"] {
+        let host = format!("127.0.0.1:{}", running.api_addr.port());
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("Host", host)
+                    .header("X-OpenDelay-Token", running.service.token.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        running.service.twitch.requests(),
+        0,
+        "no request at startup or on status"
+    );
+    running.stop().await;
+}
+
+// ---- C-8: process and history metrics ----
+
+#[tokio::test]
+async fn metrics_report_real_process_and_history_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = api::router(local_service(dir.path()));
+    let anonymous = router
+        .clone()
+        .oneshot(request("/api/v1/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    let (code, first) = call(&router, "GET", "/api/v1/metrics").await;
+    assert_eq!(code, StatusCode::OK);
+    let history = &first["history"];
+    assert_eq!(history["capacity_bytes"], 1024 * 1024);
+    assert!(history["used_bytes"].as_u64().unwrap() <= 1024 * 1024);
+    assert_eq!(history["write_queue_bytes"], 0);
+    assert!(history["write_queue_limit_bytes"].as_u64().unwrap() > 0);
+    if cfg!(windows) {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let (_, second) = call(&router, "GET", "/api/v1/metrics").await;
+        let process = &second["process"];
+        assert!(
+            process["working_set_bytes"].as_u64().unwrap() > 1024 * 1024,
+            "{second}"
+        );
+        assert!(process["logical_cores"].as_u64().unwrap() >= 1);
+        let cpu = process["cpu_percent"]
+            .as_f64()
+            .expect("CPU share over 600 ms");
+        assert!((0.0..=100.0).contains(&cpu), "{cpu}");
+        assert!(process["cpu_window_ms"].as_u64().unwrap() >= 250);
+    } else {
+        assert!(first["process"].is_null(), "no measurement is made up");
+    }
+}
+
+/// T15: one authenticated request with an optional `Content-Type`; returns the
+/// status, the response `Content-Type` and the body (JSON, `Null` when it is not).
+async fn send(
+    router: &axum::Router,
+    method: &str,
+    path: &str,
+    content_type: Option<&str>,
+    body: &str,
+) -> (StatusCode, String, serde_json::Value) {
+    let mut builder = authenticated(path).method(method);
+    if let Some(value) = content_type {
+        builder = builder.header("Content-Type", value);
+    }
+    let response = router
+        .clone()
+        .oneshot(builder.body(Body::from(body.to_owned())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let kind = response
+        .headers()
+        .get("Content-Type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        kind,
+        serde_json::from_slice(&bytes).unwrap_or_default(),
+    )
+}
+const JSON: Option<&str> = Some("application/json");
+
+/// D1: `POST /api/v1/shutdown` never cuts a running stream unless the caller
+/// explicitly forces it.
+#[tokio::test]
+async fn d1_shutdown_refuses_an_active_stream_unless_forced() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    service.lock_controller().connect("twitch").unwrap();
+    let app = api::router(service.clone());
+    for (content_type, body) in [(None, ""), (JSON, "{}"), (JSON, r#"{"force":false}"#)] {
+        let (status, _, value) = send(&app, "POST", "/api/v1/shutdown", content_type, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}: {value}");
+        assert_eq!(value["success"], false);
+        assert_eq!(value["reason"], "stream_active");
+        assert!(value["message"].as_str().is_some_and(|m| !m.is_empty()));
+        assert!(
+            !service.shutdown.is_cancelled(),
+            "{body} stopped the engine"
+        );
+    }
+    let (status, _, value) =
+        send(&app, "POST", "/api/v1/shutdown", JSON, r#"{"force":true}"#).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["success"], true);
+    assert!(service.shutdown.is_cancelled());
+
+    // Without a stream, the unconditional form keeps working.
+    let idle_dir = tempfile::tempdir().unwrap();
+    let idle = local_service(idle_dir.path());
+    let (status, _, value) = send(
+        &api::router(idle.clone()),
+        "POST",
+        "/api/v1/shutdown",
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(idle.shutdown.is_cancelled());
+}
+
+/// D3: a refused value is a 422 with an explicit reason; 409 stays for state
+/// conflicts (connected route, stream active, stale revision).
+#[tokio::test]
+async fn d3_validation_refusals_are_422_and_conflicts_stay_409() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let config = service.lock_controller().config().clone();
+    let mut route = config
+        .routes
+        .iter()
+        .find(|r| r.id == "custom")
+        .unwrap()
+        .clone();
+    route.name = String::new();
+    let body = serde_json::to_string(&route).unwrap();
+    let (status, _, value) = send(&app, "POST", "/api/v1/routes", JSON, &body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert_eq!(value["success"], false);
+    assert_eq!(value["reason"], "invalid_route");
+    assert_eq!(value["message"], "Invalid route name");
+
+    let (status, _, value) = send(&app, "DELETE", "/api/v1/routes/twitch", None, "").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert_eq!(value["reason"], "invalid_route");
+    let (status, _, value) = send(&app, "DELETE", "/api/v1/routes/nope", None, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    assert_eq!(value["reason"], "unknown_route");
+
+    let mut preferences = serde_json::to_value(&config.preferences).unwrap();
+    preferences["language"] = "xx".into();
+    let body = preferences.to_string();
+    let (status, _, value) = send(&app, "POST", "/api/v1/preferences", JSON, &body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert_eq!(value["reason"], "invalid_preferences");
+
+    service.lock_controller().connect("twitch").unwrap();
+    let mut route = config
+        .routes
+        .iter()
+        .find(|r| r.id == "twitch")
+        .unwrap()
+        .clone();
+    route.name = "Renamed".into();
+    let body = serde_json::to_string(&route).unwrap();
+    let (status, _, value) = send(&app, "POST", "/api/v1/routes", JSON, &body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["reason"], "route_connected");
+    let mut preferences = serde_json::to_value(&config.preferences).unwrap();
+    preferences["mode"] = "overlay".into();
+    let body = preferences.to_string();
+    let (status, _, value) = send(&app, "POST", "/api/v1/preferences", JSON, &body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["reason"], "stream_active");
+    assert_eq!(
+        service.lock_controller().config(),
+        &config,
+        "nothing changed"
+    );
+}
+
+/// D4: every JSON endpoint answers a malformed body with the engine's JSON
+/// refusal, never Axum's plain-text rejection.
+#[tokio::test]
+async fn d4_malformed_bodies_get_a_json_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let bad = StatusCode::BAD_REQUEST;
+    let media = StatusCode::UNSUPPORTED_MEDIA_TYPE;
+    let cases = [
+        // Unknown action, missing field, invalid JSON, missing or wrong Content-Type.
+        (
+            "/api/v1/commands",
+            JSON,
+            r#"{"id":"a","action":"explode"}"#,
+            bad,
+            "invalid_command",
+        ),
+        (
+            "/api/v1/commands",
+            JSON,
+            r#"{"id":"b","action":"set_delay"}"#,
+            bad,
+            "invalid_command",
+        ),
+        (
+            "/api/v1/commands",
+            JSON,
+            r#"{"id":"c","action":"go_live""#,
+            bad,
+            "invalid_command",
+        ),
+        (
+            "/api/v1/commands",
+            None,
+            r#"{"id":"d","action":"go_live"}"#,
+            media,
+            "invalid_command",
+        ),
+        (
+            "/api/v1/commands",
+            Some("text/plain"),
+            r#"{"id":"e","action":"go_live"}"#,
+            media,
+            "invalid_command",
+        ),
+        ("/api/v1/routes", JSON, r#"{"id":"x"}"#, bad, "invalid_body"),
+        ("/api/v1/routes", None, "{}", media, "invalid_body"),
+        ("/api/v1/preferences", JSON, "not json", bad, "invalid_body"),
+        (
+            "/api/v1/preferences",
+            JSON,
+            r#"{"buffer_ms":"long"}"#,
+            bad,
+            "invalid_body",
+        ),
+        ("/api/v1/overlay-control", JSON, "[]", bad, "invalid_body"),
+        (
+            "/api/v1/overlay-test",
+            JSON,
+            r#"{"state":"nope"}"#,
+            bad,
+            "invalid_body",
+        ),
+        (
+            "/api/v1/shutdown",
+            JSON,
+            r#"{"force":"yes"}"#,
+            bad,
+            "invalid_body",
+        ),
+    ];
+    for (path, content_type, body, expected, reason) in cases {
+        let (status, kind, value) = send(&app, "POST", path, content_type, body).await;
+        assert_eq!(status, expected, "{path} {body}: {value}");
+        assert!(
+            kind.starts_with("application/json"),
+            "{path} {body}: {kind}"
+        );
+        assert_eq!(value["success"], false, "{path} {body}");
+        assert_eq!(value["reason"], reason, "{path} {body}");
+        assert!(value["message"].as_str().is_some_and(|m| !m.is_empty()));
+        assert!(
+            value["detail"].as_str().is_some_and(|d| !d.is_empty()),
+            "{value}"
+        );
+    }
+    assert!(!service.shutdown.is_cancelled());
+}
+
+/// D5: the `status` of a command response is the same document as `GET /status`.
+#[tokio::test]
+async fn d5_command_status_is_the_full_status_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let body = r#"{"id":"d5","action":"toggle_overlay"}"#;
+    let (status, _, value) = send(&app, "POST", "/api/v1/commands", JSON, body).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["success"], true);
+    assert_eq!(value["status"], service.snapshot().unwrap());
+    for key in [
+        "version",
+        "instance_id",
+        "routes_revision",
+        "preferences_revision",
+        "endpoints",
+    ] {
+        assert!(value["status"].get(key).is_some(), "status lacks {key}");
+    }
+    assert!(!value.to_string().contains("lan_secret"));
+}
+
+/// RR1: config writers waiting for the write gate hold no blocking-pool
+/// thread, so a blocked disk never starves history reads (`spawn_blocking`).
+#[test]
+fn rr1_blocked_config_writes_do_not_starve_the_blocking_pool() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let service = local_service(dir.path());
+        // Hook: holding the gate simulates a blocked disk write.
+        let gate = open_delay_service::config_write_gate().lock().await;
+        let mut writers = Vec::new();
+        for index in 0..6 {
+            let worker = service.clone();
+            writers.push(tokio::spawn(async move {
+                if index % 2 == 0 {
+                    let mode = if index % 4 == 0 {
+                        open_delay_core::Mode::Overlay
+                    } else {
+                        open_delay_core::Mode::Instant
+                    };
+                    let _ = worker
+                        .execute_and_persist(set_mode(&format!("rr1-{index}"), mode))
+                        .await;
+                } else {
+                    let _ = worker.edit_config(|_| Ok(())).await;
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // `History::read` runs its disk read on the same blocking pool.
+        let read =
+            tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| 42)).await;
+        drop(gate);
+        assert!(
+            matches!(read, Ok(Ok(42))),
+            "a blocking read starved behind config writers waiting for the gate"
+        );
+        for writer in writers {
+            tokio::time::timeout(Duration::from_secs(5), writer)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    });
+}
+
+/// RR3: the stop decision (no stream active, then cancel) is taken under the
+/// controller lock that publisher admission holds, so a publisher admitted
+/// while the decision waits is seen and the engine is not stopped under it.
+#[test]
+fn rr3_stop_decision_waits_for_an_admission_in_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let mut admission = service.controller.lock().unwrap();
+    let stopper = {
+        let service = service.clone();
+        std::thread::spawn(move || service.stop_unless_streaming(false))
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !service.shutdown.is_cancelled(),
+        "the stop decision must wait for the admission holding the controller lock"
+    );
+    admission.connect("twitch").unwrap();
+    drop(admission);
+    assert!(
+        !stopper.join().unwrap(),
+        "an active stream refuses the stop"
+    );
+    assert!(!service.shutdown.is_cancelled());
+    assert!(service.stop_unless_streaming(true));
+    assert!(service.shutdown.is_cancelled());
+}
+
+/// RR8: a typo in a POST preferences/routes body is refused (400
+/// `invalid_body`) instead of being silently dropped; loading `config.json`
+/// stays tolerant (r6_unknown_fields_are_tolerated_and_not_persisted).
+#[tokio::test]
+async fn rr8_unknown_fields_in_route_and_preference_writes_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let config = service.lock_controller().config().clone();
+    let route = config.routes.iter().find(|r| r.id == "custom").unwrap();
+    let mut body = serde_json::to_value(route).unwrap();
+    body["enabeld"] = true.into();
+    let (status, _, value) = send(&app, "POST", "/api/v1/routes", JSON, &body.to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["reason"], "invalid_body");
+    assert!(
+        value["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("enabeld")),
+        "{value}"
+    );
+    let mut preferences = api_preferences(&config.preferences);
+    preferences["bufer_ms"] = 5000.into();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/preferences",
+        JSON,
+        &preferences.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["reason"], "invalid_body");
+    assert!(
+        value["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("bufer_ms")),
+        "{value}"
+    );
+    let mut nested = api_preferences(&config.preferences);
+    nested["hotkeys"]["go_lve"] = "Ctrl+L".into();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/preferences",
+        JSON,
+        &nested.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert!(
+        value["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("hotkeys.go_lve")),
+        "{value}"
+    );
+    assert_eq!(
+        service.lock_controller().config(),
+        &config,
+        "nothing changed"
+    );
+    // Documented extras stay accepted: `revision`, and an ignored `lan_secret`.
+    let mut accepted = api_preferences(&config.preferences);
+    accepted["revision"] = open_delay_service::preferences_revision(&config.preferences).into();
+    accepted["lan_secret"] = "".into();
+    accepted["buffer_ms"] = 5000.into();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/preferences",
+        JSON,
+        &accepted.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let mut renamed = serde_json::to_value(route).unwrap();
+    renamed["name"] = "Renamed".into();
+    let (status, _, value) = send(&app, "POST", "/api/v1/routes", JSON, &renamed.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+}
+fn api_preferences(preferences: &open_delay_core::Preferences) -> serde_json::Value {
+    open_delay_service::public_preferences(preferences)
+}
+
+fn test_start_config() -> Config {
+    let mut config = Config::initial();
+    config.preferences.api_port = 0;
+    config.preferences.rtmp_port = 0;
+    config.preferences.disk_bytes = 1024 * 1024;
+    config
+}
+fn messages(
+    diagnostics: &Mutex<std::collections::VecDeque<open_delay_service::DiagnosticEntry>>,
+) -> Vec<String> {
+    diagnostics
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|entry| format!("{}: {}", entry.level, entry.message))
+        .collect()
+}
+
+/// SF3: a ring that cannot be removed at stop is reported, and the next start
+/// warns about the orphan it cannot remove, with its size.
+#[cfg(windows)]
+#[tokio::test]
+async fn sf3_unremovable_history_ring_is_reported_at_stop_and_next_start() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    let dir = tempfile::tempdir().unwrap();
+    let running = start(
+        test_start_config(),
+        dir.path().join("config.json"),
+        dir.path().into(),
+        dir.path().into(),
+    )
+    .await
+    .unwrap();
+    let ring = history_rings(dir.path()).pop().expect("a live ring");
+    // Held open without delete sharing: the engine cannot remove it.
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(dir.path().join(&ring))
+        .unwrap();
+    let diagnostics = running.service.diagnostics.clone();
+    tokio::time::timeout(Duration::from_secs(15), running.stop())
+        .await
+        .unwrap();
+    let logged = messages(&diagnostics);
+    assert!(
+        logged
+            .iter()
+            .any(|m| m.starts_with("warning")
+                && m.contains("History ring file could not be removed")),
+        "{logged:?}"
+    );
+    assert_eq!(history_rings(dir.path()), vec![ring.clone()]);
+
+    let again = start(
+        test_start_config(),
+        dir.path().join("config.json"),
+        dir.path().into(),
+        dir.path().into(),
+    )
+    .await
+    .expect("an orphan that cannot be removed never blocks the start");
+    let logged = messages(&again.service.diagnostics);
+    assert!(
+        logged.iter().any(|m| m.starts_with("warning")
+            && m.contains("1 abandoned history ring")
+            && m.contains("1.0 MiB")),
+        "{logged:?}"
+    );
+    drop(holder);
+    tokio::time::timeout(Duration::from_secs(15), again.stop())
+        .await
+        .unwrap();
+}
+
+/// SF3: a history still shared when the engine stops is reported, not silent.
+#[tokio::test]
+async fn sf3_history_still_in_use_at_stop_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = start(
+        test_start_config(),
+        dir.path().join("config.json"),
+        dir.path().into(),
+        dir.path().into(),
+    )
+    .await
+    .unwrap();
+    let extra = running.service.history.clone();
+    let diagnostics = running.service.diagnostics.clone();
+    tokio::time::timeout(Duration::from_secs(15), running.stop())
+        .await
+        .unwrap();
+    let logged = messages(&diagnostics);
+    assert!(
+        logged
+            .iter()
+            .any(|m| m.starts_with("warning") && m.contains("History still in use")),
+        "{logged:?}"
+    );
+    drop(extra);
 }

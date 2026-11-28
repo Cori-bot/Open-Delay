@@ -43,6 +43,7 @@ try {
     else if(url.pathname.endsWith('/status')) data={...status,endpoints:{api_base:origin,rtmp_port:49155}};
     else if(url.pathname.endsWith('/preferences')) data=preferences;
     else if(url.pathname.endsWith('/routes')) data={routes:[output]};
+    else if(url.pathname.endsWith('/metrics')) return route.fulfill({status:503,body:'unavailable'});
     else throw new Error(`Unexpected API ${url.pathname}`);
     await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(data)});
   });
@@ -56,7 +57,7 @@ try {
   await page.getByText('Shortcut already registered',{exact:true}).waitFor();
   await page.evaluate(()=>window.emitNative('desktop-status',{errors:[]}));
   await page.evaluate(()=>window.emitNative('command-result',{success:false,reason:'buffer_not_ready',status:window.nativeStatusFixture,results:[]}));
-  await page.getByText('buffer_not_ready',{exact:true}).waitFor();
+  await page.getByText('Command refused: not enough history',{exact:true}).waitFor();
   runtime.is_connected=false;status.is_connected=false;
   await page.goto(`${origin}/?page=settings`);
   await install.waitFor();await install.click();
