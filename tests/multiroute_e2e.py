@@ -14,6 +14,7 @@ import time
 import urllib.request
 
 from e2e_cleanup import Cleanup, remove_history_rings, request_shutdown, stop_process
+from media_analysis import dts_order
 
 
 parser = argparse.ArgumentParser()
@@ -126,20 +127,16 @@ def analyze_capture(path, reference, other_reference):
     other_hashes = {packet['data_hash'] for packet in packet_data(other_reference, True)}
     mismatches = sum(packet['data_hash'] not in own_hashes for packet in video)
     foreign = sum(packet['data_hash'] in other_hashes for packet in video)
-    regressions, previous = 0, {}
-    for packet in packets:
-        stream, dts = packet['stream_index'], float(packet['dts_time'])
-        if stream in previous and dts < previous[stream]:
-            regressions += 1
-        previous[stream] = dts
+    # AGY Mineur 11: FLV/RTMP require strictly increasing DTS per track (duplicates too).
+    order = dts_order(packets)
     decode = subprocess.run([ffmpeg, '-v', 'error', '-i', str(path), '-f', 'null', '-'],
         capture_output=True, creationflags=flags)
     path.with_suffix('.decode.log').write_bytes(decode.stderr)
     result = {'capture': path.name, 'packets': len(packets), 'video_packets': len(video),
         'video_payload_mismatches': mismatches, 'other_route_video_payloads': foreign,
-        'dts_regressions': regressions, 'decode_exit': decode.returncode,
+        'dts_regressions': order['regressions'], 'dts_non_increasing': order['non_increasing'], 'decode_exit': decode.returncode,
         'decode_error_bytes': len(decode.stderr)}
-    assert video and mismatches == 0 and foreign == 0 and regressions == 0, result
+    assert video and mismatches == 0 and foreign == 0 and order['non_increasing'] == 0, result
     assert decode.returncode == 0 and not decode.stderr, result
     return result
 

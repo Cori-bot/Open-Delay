@@ -28,7 +28,7 @@ Open-Delay relaie sans transcodage : H.264/AAC classiques, et en Enhanced RTMP l
 | Message `Unsupported Enhanced RTMP video codec '<code>' (supported: …)` ou `Unsupported Enhanced RTMP audio codec '<code>' (supported: …)` | Codec Enhanced RTMP absent de la liste ci-dessus | Choisissez un codec de la liste |
 | Message `Only AAC or Enhanced RTMP (mp4a, Opus, fLaC, ac-3, ec-3, .mp3) audio is supported by this build` | Audio FLV classique autre qu'AAC | Revenez à l'encodeur audio AAC |
 | `Enhanced RTMP MPEG2-TS sequence start is not supported by this build`, `Unknown Enhanced RTMP … multitrack type …`, `Unsupported AVC packet type`, `Unsupported media message type` | Variante RTMP non prise en charge | Revenez à un réglage standard (H.264/AAC) et signalez l'encodeur utilisé |
-| `Malformed RTMP aggregate message` ou `Media packet exceeds the bounded packet budget` | Message agrégé invalide ou de plus de 8 Mio | Vérifiez l'encodeur ; baissez le débit |
+| `Malformed RTMP aggregate message`, `Media packet exceeds the bounded packet budget` ou `RTMP aggregate message carries more than 1024 sub-messages` | Message agrégé invalide, de plus de 8 Mio ou de plus de 1024 sous-messages | Vérifiez l'encodeur ; baissez le débit |
 | `Too many media tracks: at most 16 audio and 16 video tracks per route` ou `Codec context budget exceeded: …` | Plus de 16 pistes d'un même type, ou plus de 8 Mio de configurations codec retenues | Réduisez le nombre de pistes |
 | Message `Multiple message streams per route are unsupported` | Plusieurs flux envoyés vers la même route | Une sortie OBS par route |
 
@@ -46,6 +46,7 @@ Un badge **Réglages OBS** (*OBS settings*) sur la carte d'une destination signa
 | Résolution, i/s ou débit au-delà de la limite | Dépassement de la limite publiée par la plateforme | Baissez la résolution, les i/s ou le débit |
 | Pic de débit mesuré | Débit mesuré sur 5 s supérieur à 1,5 × le débit annoncé | Contrôle du débit **CBR** |
 | Audio échantillonné à N Hz | Fréquence hors 44,1/48 kHz | **Paramètres → Audio → Fréquence d'échantillonnage = 48 kHz** |
+| Métadonnées de l'encodeur illisibles : diagnostics de débit indisponibles (Info) | Message `onMetaData` de l'encodeur indécodable : débit annoncé, résolution et i/s inconnus. Le flux est relayé normalement et le débit mesuré reste vérifié | Aucune action nécessaire avec OBS (il envoie des métadonnées valides) ; avec un autre encodeur, vérifiez qu'il envoie `onMetaData` |
 
 Les limites par plateforme sont une table datée du 26/11/2026 dans le moteur ; le plafond Twitch de 7 500 kb/s reste à confirmer. Une plateforme peut avoir changé ses règles depuis.
 
@@ -109,7 +110,7 @@ Si OBS se déconnecte puis se reconnecte alors qu'un délai est actif, Open-Dela
 | Écran **Le moteur est injoignable.** (*The engine is unavailable.*) | Le moteur n'est pas démarré ou ses ports sont pris | **Réessayer** (*Retry*) ; sinon **Relancer avec des ports libres** (*Retry with free ports*) : deux ports libres sont attribués sans toucher aux autres applications |
 | OBS n'arrive plus à se connecter après un redémarrage | Le port RTMP a changé (collision avec une autre application) | Recopiez l'adresse locale affichée par Open-Delay dans OBS (et l'adresse du dock, et l'URL d'overlay) |
 | Vous avez fixé un port qui est déjà utilisé | **Port d'entrée RTMP** ou **Port API / dock / overlay** occupé | Choisissez un autre port, ou **0** pour l'attribution automatique, puis mettez à jour les URLs dans OBS. Open-Delay ne remplace jamais silencieusement un service existant |
-| Le plugin Stream Deck affiche `OFF` alors que le moteur tourne | Moteur lancé avec un `--data-dir` personnalisé | Le plugin ne lit que `%LOCALAPPDATA%/Open-Delay/runtime.json` |
+| Le plugin Stream Deck affiche `ERR` alors que le moteur tourne | Moteur lancé avec un `--data-dir` personnalisé | Le plugin ne lit que `%LOCALAPPDATA%/Open-Delay/runtime.json` |
 
 Open-Delay n'utilise pas de port fixe : les adresses affichées correspondent toujours aux ports réellement ouverts.
 

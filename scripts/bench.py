@@ -18,6 +18,7 @@ which is a standalone script and therefore not importable.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import datetime
 import json
@@ -38,6 +39,7 @@ from e2e_cleanup import Cleanup, request_shutdown, stop_process  # noqa: E402
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 FIXTURE_SECONDS = 20
 GOP_FRAMES = 60
+MAX_DELAY_S = 600  # crates/core/src/config.rs MAX_DELAY_MS; buffer_ms has the same ceiling
 
 
 def percentile(values: list[float], fraction: float) -> float | None:
@@ -103,13 +105,31 @@ def machine() -> dict:
     return info
 
 
-def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+def free_ports(count: int) -> list[int]:
+    """Distinct loopback ports: every probe stays bound until all are chosen (AGY I24)."""
+    with contextlib.ExitStack() as stack:
+        probes = [stack.enter_context(socket.socket()) for _ in range(count)]
+        for probe in probes:
+            probe.bind(("127.0.0.1", 0))
+        return [probe.getsockname()[1] for probe in probes]
 
 
-def main() -> int:
+def preferences(delay_s: int, disk_bytes: int) -> dict:
+    """config.json preferences; a buffer above MAX_DELAY_MS would quarantine the whole file."""
+    return {"disk_bytes": disk_bytes, "cache_bytes": 64 * 1024 * 1024,
+            "buffer_ms": min(MAX_DELAY_S * 1000, max(60_000, (delay_s + 30) * 1000))}
+
+
+def verdict(publisher_exit_codes: list[int | None], steady: list[dict]) -> str | None:
+    """Failure reason, or None: a failed publisher or no delayed steady window is not a benchmark."""
+    if any(code != 0 for code in publisher_exit_codes):
+        return f"publisher failed: exit codes {publisher_exit_codes}"
+    if not steady:
+        return "no steady delayed sample with every route connected"
+    return None
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--ffmpeg", type=Path, default=Path(os.environ.get("OPEN_DELAY_FFMPEG", "ffmpeg")))
     parser.add_argument("--service", type=Path, help="default: target/release, else target/debug open-delay-service")
@@ -118,9 +138,18 @@ def main() -> int:
     parser.add_argument("--delay", type=int, default=30, help="delay in seconds (default 30)")
     parser.add_argument("--bitrate", default="6M", help="video bitrate (default 6M, CBR)")
     parser.add_argument("--interval", type=float, default=1.0)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if not 1 <= args.delay <= MAX_DELAY_S:
+        parser.error(f"--delay must be between 1 and {MAX_DELAY_S} s (engine limit)")
     if args.routes < 1 or args.duration < args.delay + 15:
         parser.error("need at least one route and duration >= delay + 15 s")
+    args.parser = parser
+    return args
+
+
+def main() -> int:
+    args = parse_args()
+    parser = args.parser
 
     exe = ".exe" if os.name == "nt" else ""
     service_path = args.service
@@ -188,9 +217,7 @@ def main() -> int:
 
         state = work / "state"
         state.mkdir()
-        (state / "config.json").write_text(json.dumps({"preferences": {
-            "disk_bytes": disk_bytes, "cache_bytes": 64 * 1024 * 1024,
-            "buffer_ms": max(60_000, (args.delay + 30) * 1000)}}), encoding="utf-8")
+        (state / "config.json").write_text(json.dumps({"preferences": preferences(args.delay, disk_bytes)}), encoding="utf-8")
         service = spawn("service", [str(service_path), "--data-dir", str(state), "--api-port", "0", "--rtmp-port", "0"])
         clock = ProcessClock(service.pid)
         runtime_path = state / "runtime.json"
@@ -202,12 +229,12 @@ def main() -> int:
         runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
         ctx["base"] = runtime["api_base"]
         ctx["token"] = api("/session")["token"]
-        preferences = api("/preferences")
-        preferences.update(mode="instant")
-        api("/preferences", preferences)
+        current = api("/preferences")
+        current.update(mode="instant")
+        api("/preferences", current)
         route_ids = []
-        for index in range(args.routes):
-            port, route_id = free_port(), f"bench{index}"
+        for index, port in enumerate(free_ports(args.routes)):
+            route_id = f"bench{index}"
             api("/routes", {"id": route_id, "name": f"Bench {index}", "platform": "custom", "local_app": route_id,
                             "upstream_url": f"rtmp://127.0.0.1:{port}/live", "enabled": True, "include_in_group": True})
             spawn(f"sink{index}", [ffmpeg, "-hide_banner", "-loglevel", "warning", "-listen", "1",
@@ -275,6 +302,8 @@ def main() -> int:
             "routes_final": routes_final,
             "publisher_exit_codes": [p.returncode for p in publishers],
         })
+        failure = verdict(result["publisher_exit_codes"], steady)
+        assert failure is None, failure
         exit_code = 0
     finally:
         # TR3/TR4: each step runs even if a previous one failed; a refused shutdown fails the run.

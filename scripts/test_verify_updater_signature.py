@@ -237,6 +237,20 @@ class ReleaseSignatureTests(unittest.TestCase):
                     self.assertEqual(v.main(args), 1)
                 self.assertIn("FAILED", err.getvalue())
 
+    def test_platform_entry_must_be_an_object(self):
+        # AGY Mineur 11: a non-object entry is a refused manifest, not an AttributeError.
+        manifest = latest_for(self.sig)
+        manifest["platforms"]["windows-x86_64"] = [self.sig]
+        self.latest.write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertRejected("windows-x86_64 entry")
+
+    def test_empty_version_is_refused_without_expected_version(self):
+        # AGY Mineur 11: `version:` must name a version even when --version is not given.
+        self.resign(f"timestamp:1\tfile:{INSTALLER}\tversion:")
+        with self.assertRaises(v.SignatureError) as caught:
+            v.verify_release(self.config, self.installer, self.signature, None, None, None)
+        self.assertIn("version", str(caught.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,8 @@ must remain outside Git and source archives. Keep a separate secure backup:
 losing it prevents existing installations from trusting future updates.
 
 Store the signing secrets in the protected **`release` environment** (SR4),
-not as repository secrets. The release job declares `environment: release`.
+not as repository secrets. Only the `sign-and-release` job declares
+`environment: release`; the `build` job never sees them.
 
 1. **Settings → Environments → New environment** `release`.
 2. **Required reviewers**: at least one maintainer (enable *Prevent
@@ -34,15 +35,38 @@ offline backup. It is never written to the repository, the runner workspace
 or a source archive, and no script reads it: `cargo tauri bundle` receives it
 through the environment of that single step.
 
-**Exposure (SR4).** The workflow builds in two steps. `cargo tauri build
---no-bundle` runs all third-party code (the UI `npm run build` and
-`scripts/notices.py` of `beforeBuildCommand`, Cargo build scripts and proc
-macros) **without** any signing secret and before the certificate is imported.
-`cargo tauri bundle --bundles nsis` then only packages that binary: Tauri
-Authenticode-signs it while bundling, then writes the minisign `.sig`. Only
-this step and the presence check at the start see the updater key. Limit: the
-bundling step itself still runs the Tauri CLI and NSIS with the key in its
-environment, since Tauri signs during bundling.
+**Exposure (SR4, AGY I21).** The workflow has two jobs on two runners.
+
+1. `build` (`contents: read`, no environment, no secret) runs every
+   third-party build: `npm ci`, the UI build, the tests, `scripts/notices.py`,
+   Cargo build scripts and proc macros, `cargo tauri build --no-bundle`. It
+   uploads a one-day run artifact: the **unsigned**
+   `open-delay-desktop.exe`, `ui/dist/`, `dist/compliance/`, the Stream Deck
+   package and `build-manifest.json` (commit, version, git blob id of
+   `desktop/tauri.conf.json`, SHA-256 of the binary).
+2. `sign-and-release` (`needs: build`, `environment: release`,
+   `contents: write`) starts on a fresh runner from a fresh checkout of the
+   tag. It runs no `npm`, no Cargo build of this project and no
+   `beforeBuildCommand`, and restores no cache. Before any secret is exposed it
+   installs Tauri CLI 2.12.3 (`cargo install --locked`, isolated root, version
+   checked), then checks the artifact: same commit, same version, binary hash,
+   and a `tauri.conf.json` whose git blob id equals the committed one
+   (`git rev-parse HEAD:desktop/tauri.conf.json`) in this checkout and in the
+   build job. `tauri bundle` runs `build.beforeBundleCommand`, so the job
+   refuses a config that defines one. Only the expected, git-ignored outputs
+   are copied into place, and `git status` must show no tracked change. The
+   key presence check is a boolean (`secrets.TAURI_SIGNING_PRIVATE_KEY != ''`):
+   the key itself only reaches `cargo tauri bundle --bundles nsis`, which
+   Authenticode-signs while bundling, then writes the minisign `.sig`.
+
+Remaining limits: the signing job still executes third-party code with the
+key in its environment: the Tauri CLI (compiled from crates.io with its
+locked dependencies, the same pinned version as the build job), the NSIS
+toolchain and `nsis_tauri_utils` that Tauri downloads, and `signtool`. And
+the signatures vouch for the binary the `build` job produced: a dependency
+compromised there cannot read the keys, but it could still alter the
+application it compiles. Reviewing dependency updates remains the defence
+against that.
 
 Updater signatures protect the downloaded update package. They are separate from
 Windows Authenticode certificates (see below).
@@ -101,13 +125,17 @@ settings through a `--config` override: `bundle.windows.certificateThumbprint`,
 runs `signtool /fd sha256 /tr <url> /td sha256`. `tauri.conf.json` stays
 without signing settings, so local builds are unchanged.
 
-Order: during `cargo tauri build`, Tauri Authenticode-signs the application
+Order: during `cargo tauri bundle`, Tauri Authenticode-signs the application
 executable, the uninstaller and the NSIS installer **before** it writes the
 updater `.sig`. The minisign signature therefore covers the final signed
 installer, and the F5 step verifies it afterwards. Then
 `signtool verify /pa /tw` and `Get-AuthenticodeSignature` check both the app
 and the installer, including the expected thumbprint and the presence of a
-timestamp. The imported certificate is removed at the end of the job.
+timestamp. Every certificate imported from the PFX (the code-signing
+certificate and any CA it carries) is recorded right after the import, before
+any check (AGY I22). An `always()` step then removes each one from the user
+stores, with its private key, and deletes the override file, even when a check
+of the import step failed. A removal that fails fails the job.
 
 Getting a certificate is a maintainer action. Since June 2023, publicly trusted
 code-signing keys must be stored on hardware (HSM or token), so an exportable
@@ -131,8 +159,9 @@ PFX is mostly available from cloud-HSM offers. Options:
 2. Commit the verified source. Run the checks before tagging.
 3. Push a stable tag matching those versions, for example `v0.2.0`.
 
-`Windows signed release` verifies versions, runs UI/Rust/plugin checks, builds the
-NSIS installer using pinned Tauri CLI 2.12.3, and signs updater artifacts. It
+`Windows signed release` verifies versions, runs UI/Rust/plugin checks and builds
+the unsigned binary in its `build` job. Its `sign-and-release` job bundles the
+NSIS installer with pinned Tauri CLI 2.12.3 and signs updater artifacts. It
 applies Authenticode first when it is configured. It then packages the
 installer, detached signature, source ZIP, Stream Deck plugin, `latest.json`,
 `release.json` and `SHA256SUMS.txt`. Finally it verifies the updater signature
@@ -146,10 +175,10 @@ The manual workflow entry accepts an existing matching tag for retries.
 
 The checks and release jobs pin third-party actions by verified commit. Review
 dependency and action updates before changing those references. Updater
-signing secrets are only exposed to the bundling step and a presence check.
-Authenticode secrets are only exposed to the certificate import step, placed
-right before bundling; the imported certificate is removed by an `always()`
-step. Both live in the `release` environment: never exposed to pull-request
+signing secrets are only exposed to the bundling step (the presence check
+receives a boolean). Authenticode secrets are only exposed to the certificate
+import step, placed right before bundling; the imported certificates are
+removed by an `always()` step. Both live in the `release` environment: never exposed to pull-request
 jobs, and every run waits for a reviewer.
 
 ## Build locally

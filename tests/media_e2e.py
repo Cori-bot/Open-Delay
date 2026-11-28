@@ -15,6 +15,7 @@ import time
 import urllib.request
 
 from e2e_cleanup import Cleanup, remove_history_rings, request_shutdown, stop_process
+from media_analysis import dts_order, delayed_after_command, forward_jumps, match_payloads
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--ffmpeg', required=True, type=Path)
@@ -39,6 +40,7 @@ ffmpeg = str(args.ffmpeg.resolve())
 ffprobe = str(args.ffmpeg.resolve().with_name('ffprobe.exe' if os.name == 'nt' else 'ffprobe'))
 processes, logs = [], []
 base, token = '', None
+sent_at = {}  # command name -> seconds since publisher start, taken right before the POST
 http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
 
@@ -68,42 +70,30 @@ def stream_types(path):
     return {item['index']:item['codec_type'] for item in json.loads(completed.stdout)['streams']}
 
 def analyze(reference, capture):
-    source = collections.defaultdict(list)
     source_types=stream_types(reference)
     capture_types=stream_types(capture)
-    for packet in packets(reference):
-        source[(source_types[packet['stream_index']], packet['data_hash'])].append(float(packet['dts_time']))
-    mappings = collections.defaultdict(list)
-    unmatched = 0
-    regressions = 0
-    non_increasing = 0
+    # AGY I25: streams are matched by stream_index (renditions of one type differ).
+    assert source_types == capture_types, ('stream layout differs', source_types, capture_types)
+    captured = packets(capture)
+    matched = match_payloads(packets(reference), captured)
+    by_stream, unmatched, ambiguous = matched['mappings'], matched['unmatched'], matched['ambiguous']
+    # FLV/RTMP muxers (FFmpeg, platforms) require strictly increasing DTS per track.
+    order = dts_order(captured)
+    regressions, non_increasing = order['regressions'], order['non_increasing']
     # Per output track (stream index): multitrack renditions share DTS/PTS.
-    last = {}
     video_pts = collections.Counter()
     reordered = 0
-    ambiguous = 0
     per_stream = collections.Counter()
-    for packet in packets(capture):
+    for packet in captured:
         index = packet['stream_index']
         per_stream[index] += 1
-        stream, dts = capture_types[index], float(packet['dts_time'])
-        if index in last and dts < last[index]:
-            regressions += 1
-        # FLV/RTMP muxers (FFmpeg, platforms) require strictly increasing DTS per track.
-        if index in last and dts <= last[index]:
-            non_increasing += 1
-        last[index] = dts
-        if stream == 'video' and packet.get('pts_time') is not None:
+        if capture_types[index] == 'video' and packet.get('pts_time') is not None:
             pts = round(float(packet['pts_time']), 3)
             video_pts[(index, pts)] += 1
-            reordered += pts != round(dts, 3)
-        matches = source.get((stream, packet['data_hash']), [])
-        if not matches:
-            unmatched += 1
-        elif len(matches) == 1:
-            mappings[stream].append({'output': dts, 'source': matches[0]})
-        else:
-            ambiguous += 1
+            reordered += pts != round(float(packet['dts_time']), 3)
+    # Cuts are measured on the first video and audio tracks (reference video track 0).
+    primary = {kind: min(i for i, t in capture_types.items() if t == kind) for kind in ('video', 'audio')}
+    mappings = {'video': by_stream[primary['video']], 'audio': by_stream[primary['audio']]}
     jumps = []
     for previous, current in zip(mappings['video'], mappings['video'][1:]):
         delta = current['source'] - previous['source']
@@ -122,19 +112,21 @@ def analyze(reference, capture):
         if video and not near_cut and abs(video[vi]['output'] - a['output']) <= .05:
             v = video[vi]
             offsets.append(abs((a['output'] - a['source']) - (v['output'] - v['source'])))
-    decoded = subprocess.run([ffmpeg, '-v', 'error', '-i', str(capture), '-f', 'null', '-'], capture_output=True, creationflags=flags)
+    # AGY I25: -map 0 decodes every track, not only the default v:0/a:0.
+    decoded = subprocess.run([ffmpeg, '-v', 'error', '-i', str(capture), '-map', '0', '-f', 'null', '-'], capture_output=True, creationflags=flags)
     (run / 'decode.log').write_bytes(decoded.stderr)
     duplicate_pts = sorted(key for key, count in video_pts.items() if count > 1)
     result = {'unmatched_payloads': unmatched, 'dts_regressions': regressions,
         'dts_non_increasing': non_increasing, 'duplicate_video_pts': duplicate_pts[:20],
         'reordered_video_packets': reordered,
-        'ambiguous_payloads': ambiguous, 'unique_video': len(video), 'unique_audio': len(audio),
+        'ambiguous_payloads': ambiguous, 'resolved_repeated_payloads': matched['resolved_repeated'],
+        'unique_video': len(video), 'unique_audio': len(audio),
         'video_jumps': jumps, 'max_av_mapping_offset_s': max(offsets, default=None),
         'audio_jumps':audio_jumps,'max_av_cut_offset_s':max(cut_offsets,default=None),
         'decode_exit': decoded.returncode, 'decode_error_bytes': len(decoded.stderr),
         'packets_per_stream': {str(k): v for k, v in sorted(per_stream.items())}}
     (run / 'analysis.json').write_text(json.dumps(result, indent=2))
-    (run / 'mappings.json').write_text(json.dumps(mappings))
+    (run / 'mappings.json').write_text(json.dumps({str(k): v for k, v in sorted(by_stream.items())}))
     for kind in ('v', 'a'):
         codecs=subprocess.run([ffprobe,'-v','error','-select_streams',kind,'-show_entries','stream=codec_name','-of','json',str(capture)],capture_output=True,check=True,creationflags=flags)
         result['capture_'+('video' if kind=='v' else 'audio')+'_codec']=[item['codec_name'] for item in json.loads(codecs.stdout)['streams']]
@@ -149,7 +141,7 @@ def analyze(reference, capture):
     # cuts is covered byte-exactly by engine_faults.rs (C-2).
     assert all(per_stream[i] > 0 for i in capture_types), result
     assert video and audio, 'No uniquely matched A/V packets'
-    assert unmatched == 0 and regressions == 0 and decoded.returncode == 0 and not decoded.stderr, result
+    assert unmatched == 0 and ambiguous == 0 and regressions == 0 and decoded.returncode == 0 and not decoded.stderr, result
     assert non_increasing == 0 and not duplicate_pts, result
     assert not args.bframes or reordered, 'Fixture has no B-frames (PTS == DTS everywhere)'
     assert any(j['source_delta'] < -2 for j in jumps), 'No replay observed'
@@ -159,14 +151,22 @@ def analyze(reference, capture):
     if args.k6:
         # K6 dump: the first forward jump cuts >= 2 s (rounded up to the GOP)
         # and no captured payload, audio or video, comes from inside the cut.
-        forward = [(a, b) for a, b in zip(video, video[1:]) if b['source'] - a['source'] > .3]
-        assert len(forward) >= 2, ('expected the dump and the panic jumps', forward)
-        before, after = forward[0]
-        result['k6_cut_s'] = round(after['source'] - before['source'], 3)
-        assert after['source'] - before['source'] >= 2, result['k6_cut_s']
-        inside = [m for kind in ('audio', 'video') for m in mappings[kind]
-            if before['source'] + .05 < m['source'] < after['source'] - .05]
-        assert not inside, ('cut content captured', inside[:5])
+        forward = forward_jumps(video)
+        assert len(forward) == 2, ('expected exactly the dump and the panic jumps', forward)
+        everything = [m for stream in by_stream.values() for m in stream]
+        for name, (before, after) in zip(('dump', 'panic'), forward):
+            result[f'k6_{name}_cut_s'] = round(after['source'] - before['source'], 3)
+            inside = [m for m in everything if before['source'] + .05 < m['source'] < after['source'] - .05]
+            assert not inside, (f'{name}: cut content captured', inside[:5])
+        assert result['k6_dump_cut_s'] >= 2, result['k6_dump_cut_s']
+        # AGY I25: panic returns to live (the ~2.5 s of delay left after the dump is skipped)...
+        assert result['k6_panic_cut_s'] >= 2, result['k6_panic_cut_s']
+        assert not any(b['source'] < a['source'] for a, b in zip(video, video[1:]) if a['output'] >= forward[1][1]['output']), 'Output left live after panic'
+        # ...and emits no delayed packet after the command, unlike go_live which
+        # keeps the delayed segment running until the live keyframe.
+        late = delayed_after_command(forward[0], sent_at['dump2'], forward[1], sent_at['panic'])
+        result['k6_delayed_output_after_panic_s'] = round(late, 3)
+        assert late <= .15, ('delayed packets emitted after panic', late)
         (run / 'analysis.json').write_text(json.dumps(result, indent=2))
     return result
 
@@ -246,6 +246,7 @@ try:
         (run / 'events.json').write_text(json.dumps(events,indent=2))
         for at, name, command in schedule:
             if elapsed >= at and name not in done:
+                sent_at[name] = time.monotonic() - start
                 response = api('/commands', dict(id=name,**command))
                 events.append({'elapsed':round(elapsed,3),'command':name,'response':response})
                 print(json.dumps({'command':name,'success':response['success'],'reason':response.get('reason')}),flush=True)

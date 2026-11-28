@@ -6,6 +6,8 @@
 **Auteurs :** Équipe d'Ingénierie & d'Audit Open-Delay  
 **Statut :** Document de Référence et de Spécification Stratégique  
 **Révision :** 25 novembre 2026 — faits concurrentiels revérifiés sur le web public (voir [§ 3.6 Sources](#36-sources-et-vérifications-au-25-novembre-2026)) ; affirmations non prouvées requalifiées (audit C-11).\
+> **Avertissement (28/11/2026)** : les § 3 (tableau) et 4.1 décrivent la v0.2.2 d'origine. Depuis les correctifs C-1/C-2, Enhanced RTMP (HEVC, AV1, VP9, Opus…) et le multipiste sont relayés : voir [API.md](API.md#codecs-acceptés-diagnosticscapabilities).
+
 **Format :** Markdown Exhaustif Français (Normes Broadcast & Architecture Logicielle)
 
 ---

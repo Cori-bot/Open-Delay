@@ -9,9 +9,12 @@ ROOT_FILES = [
     "Cargo.toml", "Cargo.lock", ".gitignore", "README.md", "LICENSE",
     "CONTRIBUTING.md", "DESIGN.md", "VALIDATION.md", "PRODUCT.md",
     "docs/API.md", "docs/BRAND-ASSETS.md", "docs/21ST-ATTRIBUTION.md", "docs/RELEASING.md",
+    # AGY I23: public documents linked from README.md and the guides.
+    "docs/BENCHMARK.md", "docs/MARKET_BENCHMARK_ANALYSIS.md", "docs/AUDIT-2026-11.md",
+    "docs/AUDIT-FONCTIONNEL-2026-11-25.md", "docs/UX-USABILITY.md", "docs/UX-VISUAL-AUDIT.md",
     ".impeccable/design.json", ".impeccable/surfaces/dashboard.md",
 ]
-FOLDERS = ["crates", "desktop", "ui", "integrations/streamdeck", "tests", "scripts", ".github", "dist/compliance"]
+FOLDERS = ["docs/guides", "docs/reviews", "crates", "desktop", "ui", "integrations/streamdeck", "tests", "scripts", ".github", "dist/compliance"]
 EXCLUDED = {"node_modules", "target", "dist", "gen", "__pycache__", ".git", ".local", ".agents", ".codex", ".tmp", "research", "research-artifacts"}
 SECRET_SUFFIXES = {".key", ".pem", ".pfx", ".p12"}
 

@@ -166,6 +166,8 @@ def verify_manifest(latest: dict, version: str, repository: str, installer_name:
     if not isinstance(platforms, dict) or set(platforms) != {"windows-x86_64"}:
         raise SignatureError("latest.json must describe exactly the windows-x86_64 platform")
     entry = platforms["windows-x86_64"]
+    if not isinstance(entry, dict):
+        raise SignatureError("latest.json windows-x86_64 entry must be an object")
     expected_url = f"https://github.com/{repository}/releases/download/v{version}/{quote(installer_name)}"
     if entry.get("url") != expected_url:
         raise SignatureError(f"latest.json url {entry.get('url')!r} is not {expected_url!r}")
@@ -186,7 +188,7 @@ def verify_release(config: Path, installer: Path, signature: Path, latest: Path 
         raise SignatureError("Trusted comment does not name the signed file")
     if fields["file"] != installer.name:
         raise SignatureError(f"Signature was made for {fields['file']!r}, not {installer.name!r}")
-    if "version" not in fields:
+    if not fields.get("version"):
         raise SignatureError("Trusted comment does not name the signed version")
     if version and fields["version"] != version:
         raise SignatureError(f"Signature was made for version {fields['version']!r}, not {version!r}")

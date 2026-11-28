@@ -6,7 +6,7 @@ Prérequis : Stream Deck 7.1 ou supérieur, Windows 10 ou supérieur. Le runtime
 
 ## 1. Installer le plugin
 
-1. Récupérez le paquet `dev.opendelay.streamDeckPlugin` fourni avec la version (ou générez-le : voir [integrations/streamdeck](../../integrations/streamdeck/README.md)).
+1. Récupérez le paquet `Open-Delay_<VERSION>.streamDeckPlugin` publié avec la version (`npm run pack` le génère sous le nom `dev.opendelay.streamDeckPlugin` : voir [integrations/streamdeck](../../integrations/streamdeck/README.md)).
 2. Ouvrez ce fichier : Stream Deck propose l'installation. Acceptez.
 3. Les actions apparaissent dans la catégorie **Open-Delay**.
 
@@ -50,6 +50,7 @@ La page **Stream Deck** de l'application présente ces actions sur un aperçu in
 | `ERR` | Moteur injoignable, réponse illisible, connexion avec le logiciel Stream Deck perdue, ou touche impossible à afficher (cause dans le journal du plugin) |
 | `...` | Session en cours d'ouverture, ou nouveau moteur détecté et état pas encore relu |
 | `N/A` | Dump ou Panic non pris en charge par ce moteur |
+| `?` | Commande partie, mais la réponse vient d'un autre moteur (redémarré entre-temps) : son effet est inconnu. Elle n'est jamais renvoyée automatiquement ; vérifiez l'état avant de réappuyer |
 | `OFF` | Moteur joignable, mais aucune route visée n'est connectée |
 | `REC` | Reconnexion en cours vers la plateforme |
 | `DEG` | Délai dégradé (voir [Dépannage](depannage.md#délai-dégradé)) |
