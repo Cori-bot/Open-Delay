@@ -8,6 +8,7 @@ const COMMANDS: &[&str] = &[
     "update_status",
     "check_update",
     "install_update",
+    "open_streamdeck_plugin_download",
 ];
 
 fn main() {

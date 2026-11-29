@@ -65,10 +65,14 @@ try {
   assert.notEqual(accentIcon.icon,accentIcon.label,'The icon is accent-coloured by default');
   await page.getByRole('checkbox',{name:'Match icon to text'}).check();
   await page.locator('.scaled-overlay .overlay-symbol.match').waitFor();
-  const matchedIcon=await iconColors();
+  // The colour follows a style recalculation: poll instead of reading it once.
+  let matchedIcon=await iconColors();
+  for(let tries=0;tries<40 && matchedIcon.icon!==matchedIcon.label;tries++){ await page.waitForTimeout(25); matchedIcon=await iconColors(); }
   assert.equal(matchedIcon.icon,matchedIcon.label,'Match icon to text gives the icon the label colour');
   await page.getByRole('checkbox',{name:'Match icon to text'}).uncheck();
   await page.getByRole('button',{name:'Apply to source',exact:true}).click();
+  // Live tests live in the OBS source tab, next to the source URL.
+  await page.getByRole('tab',{name:'OBS source',exact:true}).click();
   await page.getByRole('button',{name:'Test delay',exact:true}).waitFor({state:'visible'});
   assert.equal(control.config.text,'SOURCE TEST');
   const source=await context.newPage(); source.on('pageerror',e=>errors.push(e.message));
@@ -114,6 +118,7 @@ try {
   await page.waitForTimeout(100);
   assert.equal(await page.getByRole('button',{name:'Stop test',exact:true}).isEnabled(),true);
   await page.getByRole('button',{name:'Stop test',exact:true}).click();
+  await page.getByRole('tab',{name:'Content',exact:true}).click();
   await page.getByRole('textbox',{name:'Custom text'}).fill('RETRY SAVE');
   failNextSave=true;
   await page.getByRole('button',{name:'Apply to source',exact:true}).click();
@@ -148,7 +153,7 @@ try {
   await page.goto(`${origin}/?page=dashboard`);
   await page.locator('.welcome-intro').waitFor();
   await page.getByRole('button',{name:'Keep exploring',exact:true}).click();
-  assert.match(await page.locator('.welcome-story h2').innerText(),/right distance/);
+  assert.match(await page.locator('.welcome-story h2').innerText(),/Cut a mistake/);
   await page.getByRole('button',{name:'Skip introduction',exact:true}).click();
   await page.locator('.onboarding').waitFor();
   assert.equal(await page.evaluate(()=>localStorage.getItem('open-delay.intro-v1')),'seen');
@@ -162,8 +167,12 @@ try {
     await page.getByRole('button',{name:'Replay introduction',exact:true}).click();
     await page.locator('.welcome-intro').waitFor();
     assert.ok(await page.locator('.dialog').evaluate(el=>el.scrollWidth<=el.clientWidth+1),`Intro fits ${width}/${reducedMotion}`);
-    await page.getByRole('button',{name:'Keep exploring',exact:true}).click();
-    await page.getByRole('button',{name:'Keep exploring',exact:true}).click();
+    // Four screens, each one keeps the dialog inside the viewport; the last one opens the setup assistant.
+    for (let screen=0; screen<3; screen++) {
+      await page.getByRole('button',{name:'Keep exploring',exact:true}).click();
+      assert.ok(await page.locator('.dialog').evaluate(el=>el.scrollWidth<=el.clientWidth+1),`Intro screen ${screen+2} fits ${width}/${reducedMotion}`);
+      if (screen===1 && width===1100) await page.locator('.welcome-frame .overlay-badge').waitFor();
+    }
     await page.getByRole('button',{name:'Set up my stream',exact:true}).click();
     await page.locator('.onboarding').waitFor();
   }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { api } from '../api';
 import { describeError } from '../engineLogic';
 import type { LanInfo } from '../types';
@@ -65,7 +66,7 @@ export function useLan(wanted: boolean, key: string) {
 }
 
 /** IP choice, firewall reminder and secret regeneration; per-route URLs are on the cards. */
-export function LanPanel({ t, lan, selected, select }: { t: Translate; lan: ReturnType<typeof useLan>; selected: number; select: (index: number) => void }) {
+export function LanPanel({ t, lan, selected, select, control, notice, off }: { t: Translate; lan: ReturnType<typeof useLan>; selected: number; select: (index: number) => void; control?: ReactNode; notice?: ReactNode; off?: ReactNode }) {
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -86,7 +87,8 @@ export function LanPanel({ t, lan, selected, select }: { t: Translate; lan: Retu
     } finally { setBusy(false); }
   };
   let body;
-  if (lan.failed && !info) body = <p className="lan-status" role="status">{t('Adresses réseau local indisponibles.', 'Local network addresses unavailable.')} <button type="button" className="text-button" onClick={() => void lan.reload()}>{t('Réessayer', 'Retry')}</button></p>;
+  if (off) body = off;
+  else if (lan.failed && !info) body = <p className="lan-status" role="status">{t('Adresses réseau local indisponibles.', 'Local network addresses unavailable.')} <button type="button" className="text-button" onClick={() => void lan.reload()}>{t('Réessayer', 'Retry')}</button></p>;
   else if (!info) body = <p className="lan-status" role="status">{t('Lecture des adresses réseau local…', 'Reading local network addresses…')}</p>;
   else if (!info.enabled) body = <p className="lan-status" role="status">{t('Redémarrez le moteur pour ouvrir l’entrée RTMP au réseau local. Les adresses LAN apparaîtront ici.', 'Restart the engine to open RTMP input to the local network. LAN addresses will appear here.')}</p>;
   else if (!info.addresses.length) body = <p className="lan-status warning" role="status">{t('Aucune adresse réseau local trouvée. Reliez cet ordinateur à votre réseau (Ethernet ou Wi-Fi), puis actualisez.', 'No local network address found. Connect this computer to your network (Ethernet or Wi-Fi), then refresh.')} <button type="button" className="text-button" onClick={() => void lan.reload()}>{t('Actualiser', 'Refresh')}</button></p>;
@@ -97,7 +99,8 @@ export function LanPanel({ t, lan, selected, select }: { t: Translate; lan: Retu
     <p className="lan-status">{t('Dans l’OBS de l’autre PC, utilisez l’adresse LAN de la destination comme serveur. La clé de stream reste inchangée.', 'In OBS on the other PC, use the destination’s LAN address as the server. The stream key stays the same.')}</p>
   </>;
   return <section className="panel lan-panel" aria-labelledby="lan-title">
-    <div className="lan-head"><Icon name="lan"/><h2 id="lan-title">{t('OBS sur un autre PC (réseau local)', 'OBS on another PC (local network)')}</h2></div>
+    <div className="lan-head"><Icon name="lan"/><h2 id="lan-title">{t('OBS sur un autre PC (réseau local)', 'OBS on another PC (local network)')}</h2>{control}</div>
+    {notice}
     {body}
     {info?.enabled && <p className="lan-status lan-firewall"><Icon name="warn" size={16}/><span>{t('Si Windows le demande, autorisez Open-Delay sur les réseaux privés uniquement. Le réseau doit être de type « Privé » dans Windows.', 'If Windows asks, allow Open-Delay on private networks only. The network must be set to “Private” in Windows.')}</span></p>}
     {info?.enabled && <p className="lan-status lan-firewall lan-cleartext"><Icon name="warn" size={16}/><span>{t('Le flux LAN et son secret circulent en clair : à utiliser uniquement sur un réseau privé de confiance.', 'The LAN stream and its secret travel unencrypted: use them only on a trusted private network.')}</span></p>}

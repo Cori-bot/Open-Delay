@@ -1,15 +1,65 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
-import { ArrowRight, ArrowLeft, Monitor, Radio, SlidersHorizontal } from 'lucide-react';
+import { ArrowRight, ArrowLeft, Keyboard, LayoutGrid, Monitor, PanelRight, Radio, Scissors, Zap } from 'lucide-react';
 import { Modal } from './Modal';
 import { BrandMark } from './Brand';
+import { OverlayVisual } from '../OverlayRenderer';
+import { defaultOverlay } from '../overlay';
 import { motionTokens, shouldAnimate } from '../motion';
 import './WelcomeIntro.css';
 
 type Translate = (fr: string, en: string) => string;
-const waveform = [.22, .4, .68, .38, .85, .56, .34, .72, 1, .64, .46, .8, .58, .3, .68, .94, .5, .36, .72, .46, .9, .6, .38, .7, .48, .28, .64, .88, .5, .32, .7, .4];
+type Visual = { animate: boolean; t: Translate; lang: 'fr' | 'en' };
+
+/** Entrance shared by the parts of each visual: a short rise, staggered by `order`. */
+function Enter({ animate, order = 0, className, children }: { animate: boolean; order?: number; className?: string; children: ReactNode }) {
+  return <motion.div className={className} initial={animate ? { opacity: 0, y: motionTokens.distance.sm } : false} animate={{ opacity: 1, y: 0 }} transition={{ duration: motionTokens.duration.normal, ease: motionTokens.easing.smooth, delay: animate ? order * motionTokens.duration.instant : 0 }}>{children}</motion.div>;
+}
+
+/** 1. OBS → Open-Delay (30 s) → platform; a dot travels along each link twice, then stops (under 5 s). */
+function FlowVisual({ animate, t }: Visual) {
+  const link = (order: number) => <div className="welcome-link">{animate && <motion.i initial={{ left: '0%', opacity: 0 }} animate={{ left: ['0%', '100%'], opacity: [0, 1, 1, 0] }} transition={{ duration: 1.6, ease: 'linear', repeat: 1, delay: order * .8, times: [0, .15, .85, 1] }}/>}</div>;
+  return <div className="welcome-flow">
+    <Enter animate={animate} className="welcome-node"><Monitor size={18}/><span>OBS</span></Enter>
+    {link(0)}
+    <Enter animate={animate} order={1} className="welcome-node welcome-node-main"><BrandMark size={22}/><span>Open-Delay</span><strong>30 s</strong></Enter>
+    {link(1)}
+    <Enter animate={animate} order={2} className="welcome-node"><Radio size={18}/><span>{t('Plateforme', 'Platform')}</span></Enter>
+  </div>;
+}
+
+/** 2. Timeline of the delayed output: Cut removes a stretch before it airs. */
+function CutVisual({ animate, t }: Visual) {
+  const blocks = Array.from({ length: 12 }, (_, index) => index);
+  return <div className="welcome-cut">
+    <Enter animate={animate} className="welcome-timeline">
+      <div className="welcome-timeline-labels"><span>{t('Différé', 'Delayed')}</span><span>{t('Direct', 'Live')}</span></div>
+      <div className="welcome-blocks">{blocks.map(index => {
+        const cut = index >= 6 && index <= 8;
+        return <motion.i key={index} className={cut ? 'cut' : ''} initial={false} animate={cut && animate ? { opacity: [1, 1, .25], y: [0, 0, -6] } : undefined} transition={{ duration: 1.4, delay: .5, times: [0, .4, 1] }}/>;
+      })}</div>
+    </Enter>
+    <Enter animate={animate} order={2} className="welcome-cut-actions"><span><Scissors size={14}/>{t('Couper 5 s', 'Cut 5 s')}</span><span><Zap size={14}/>{t('Panique', 'Panic')}</span></Enter>
+  </div>;
+}
+
+/** 3. The OBS browser source: badge and transition popup, drawn by the real renderer. Shows the
+ *  central 1440 × 810 of the 1920 × 1080 screen so both stay readable. */
+function OverlayFrame({ animate, lang }: Visual) {
+  return <Enter animate={animate} className="welcome-frame">
+    <div className="welcome-frame-scene"/>
+    <div className="welcome-frame-overlay"><OverlayVisual config={{ ...defaultOverlay, lang, motion: false, position: 'top-center', badgeSize: 'l', popupSize: 'xl' }} state="delayed" delay={30000} popup/></div>
+  </Enter>;
+}
+
+/** 4. Three ways to control the delay without leaving OBS. */
+function ControlVisual({ animate, t }: Visual) {
+  const tiles = [{ Icon: PanelRight, label: t('Dock OBS', 'OBS dock') }, { Icon: Keyboard, label: t('Raccourcis', 'Shortcuts') }, { Icon: LayoutGrid, label: 'Stream Deck' }];
+  return <div className="welcome-tiles">{tiles.map(({ Icon, label }, index) => <Enter key={label} animate={animate} order={index} className="welcome-tile"><Icon size={22}/><strong>{label}</strong><span>{t('Délai · Couper · Panique', 'Delay · Cut · Panic')}</span></Enter>)}</div>;
+}
 
 export function WelcomeIntro({ t, onComplete, onSetup }: { t: Translate; onComplete: () => void; onSetup?: () => void }) {
   const [step, setStep] = useState(0);
@@ -20,43 +70,33 @@ export function WelcomeIntro({ t, onComplete, onSetup }: { t: Translate; onCompl
   useEffect(() => {
     if (previousStep.current !== step) { heading.current?.focus(); previousStep.current = step; }
   }, [step]);
+  const lang = t('fr', 'en') as 'fr' | 'en';
   const slides = [
-    { overline: t('01 / VOTRE SIGNAL', '01 / YOUR SIGNAL'), title: t('Votre stream.\nUn temps d’avance.', 'Your stream.\nTime on your side.'), detail: t('Gardez OBS, vos scènes et vos habitudes. Open-Delay se place entre votre logiciel et votre destination.', 'Keep OBS, your scenes and your workflow. Open-Delay sits between your software and your output.'), tag: t('Vos clés restent dans OBS', 'Your keys stay in OBS') },
-    { overline: t('02 / VOTRE TEMPO', '02 / YOUR PACE'), title: t('Le bon recul.\nAu bon moment.', 'The right distance.\nAt the right moment.'), detail: t('Préparez votre historique, choisissez un délai et suivez ce qui est réellement envoyé à votre public.', 'Prepare your history, choose a delay and see what is actually being sent to your audience.'), tag: t('Délai effectif toujours visible', 'Effective delay always visible') },
-    { overline: t('03 / VOTRE RÉGIE', '03 / YOUR STUDIO'), title: t('Tout sous les yeux.\nTout à portée de main.', 'Everything in view.\nEverything within reach.'), detail: t('Pilotez votre délai depuis la régie, un dock OBS ou Stream Deck. Personnalisez l’overlay pour informer votre public.', 'Control your delay from the studio, an OBS dock or Stream Deck. Customize the overlay to keep your audience informed.'), tag: t('Local. Gratuit. Sans compte.', 'Local. Free. No account.') },
+    { title: t('Retardez votre stream, gardez vos réglages OBS', 'Delay your stream, keep your OBS setup'), detail: t('Open-Delay se place entre OBS et votre plateforme. Pas besoin de ressaisir votre clé : elle reste dans OBS et transite par Open-Delay, sur votre PC, jusqu’à la plateforme. Le délai effectif reste visible.', 'Open-Delay sits between OBS and your platform. No need to re-enter your key: it stays in OBS and passes through Open-Delay, on your PC, to the platform. The effective delay stays visible.'), Visual: FlowVisual },
+    { title: t('Coupez une erreur ou revenez au direct', 'Cut a mistake or jump to live'), detail: t('Couper retire les prochaines secondes différées avant leur diffusion. Panique arrête aussitôt le différé et reprend le direct dès que le flux le permet, en quelques secondes au plus.', 'Cut removes the next delayed seconds before they air. Panic stops the delayed stream at once and returns to live as soon as the stream allows, within a few seconds.'), Visual: CutVisual },
+    { title: t('Informez vos spectateurs automatiquement', 'Keep viewers informed automatically'), detail: t('Une source Navigateur dans OBS affiche le délai actif et, en mode Overlay, les transitions.', 'A Browser source in OBS shows the active delay and, in Overlay mode, the transitions.'), Visual: OverlayFrame },
+    { title: t('Pilotez sans quitter OBS', 'Control it without leaving OBS'), detail: t('Délai, Couper et Panique depuis le dock OBS, vos raccourcis ou le plugin Stream Deck.', 'Delay, Cut and Panic from the OBS dock, your shortcuts or the Stream Deck plugin.'), Visual: ControlVisual },
   ];
+  const last = slides.length - 1;
   const slide = slides[step];
-  const transition = { duration: animate ? motionTokens.duration.slow : motionTokens.duration.fast, ease: motionTokens.easing.smooth };
+  const transition = { duration: animate ? motionTokens.duration.normal : motionTokens.duration.fast, ease: motionTokens.easing.smooth };
 
   return <Modal closeLabel={t('Fermer', 'Close')} title={t('Bienvenue dans Open-Delay', 'Welcome to Open-Delay')} close={onComplete} footer={<>
         <div className="welcome-navigation">
-          <ol aria-label={t('Présentation en trois étapes', 'Three-step introduction')}>{slides.map((item, index) => <li key={item.overline}><button type="button" aria-label={item.overline} aria-current={index === step ? 'step' : undefined} onClick={() => setStep(index)}><span/></button></li>)}</ol>
-          <div className="welcome-actions">{step > 0 && <button className="button quiet" type="button" aria-label={t('Précédent', 'Back')} onClick={() => setStep(value => value - 1)}><ArrowLeft size={17}/></button>}<button type="button" className="button primary" onClick={() => step === 2 ? (onSetup ?? onComplete)() : setStep(value => value + 1)}>{step === 2 ? t('Configurer mon stream', 'Set up my stream') : t('Découvrir la suite', 'Keep exploring')}<ArrowRight size={17}/></button></div>
+          <ol aria-label={t('Présentation en quatre écrans', 'Four-screen introduction')}>{slides.map((item, index) => <li key={item.title}><button type="button" aria-label={`${index + 1} / ${slides.length} · ${item.title}`} aria-current={index === step ? 'step' : undefined} onClick={() => setStep(index)}><span/></button></li>)}</ol>
+          <div className="welcome-actions">{step > 0 && <button className="button quiet" type="button" aria-label={t('Précédent', 'Back')} onClick={() => setStep(value => value - 1)}><ArrowLeft size={17}/></button>}<button type="button" className="button primary" onClick={() => step === last ? (onSetup ?? onComplete)() : setStep(value => value + 1)}>{step === last ? t('Configurer mon stream', 'Set up my stream') : t('Découvrir la suite', 'Keep exploring')}<ArrowRight size={17}/></button></div>
         </div>
         <button type="button" className="welcome-skip" onClick={onComplete}>{t('Passer la présentation', 'Skip introduction')}</button>
     </>}>
     <div className="welcome-intro">
       <div className="welcome-art" aria-hidden="true">
-        <div className="welcome-art-grid"/>
-        <div className="welcome-art-caption"><span>OPEN-DELAY</span><span>{t('PRÉSENTATION', 'INTRODUCTION')}</span></div>
-        <motion.div className="welcome-emblem" initial={animate ? { scale: motionTokens.scale.entrance, opacity: 0 } : { opacity: 0 }} animate={animate ? { y: step === 1 ? -motionTokens.distance.sm : 0, scale: step === 2 ? motionTokens.scale.subtle : 1, opacity: 1 } : { opacity: 1 }} transition={transition}><BrandMark size={70}/></motion.div>
-        <div className="welcome-signal-flow">
-          <div className="welcome-signal-end"><Monitor size={17}/><span>OBS</span></div>
-          <div className="welcome-waveform">{waveform.map((height, index) => <motion.i key={index} initial={animate ? { scaleY: motionTokens.scale.waveStart, opacity: 0 } : { opacity: 0 }} animate={animate ? { scaleY: step === 1 && index > 18 ? height * .3 : height, opacity: step === 1 && index > 18 ? .25 : .55 + height * .45 } : { opacity: .7 }} style={{ height: animate ? undefined : `${height * 100}%` }} transition={{ ...transition, delay: animate ? index * motionTokens.duration.instant / 3 : 0 }}/>)}</div>
-          <div className="welcome-signal-end"><Radio size={17}/><span>{t('PUBLIC', 'AUDIENCE')}</span></div>
-        </div>
-        <motion.div className="welcome-demo-readout" initial={animate ? { y: motionTokens.distance.md, opacity: 0 } : { opacity: 0 }} animate={animate ? { y: step === 0 ? motionTokens.distance.sm : 0, opacity: step === 0 ? .55 : 1 } : { opacity: 1 }} transition={transition}>
-          {step === 2 ? <><SlidersHorizontal size={18}/><span>{t('RÉGIE · OBS · STREAM DECK', 'STUDIO · OBS · STREAM DECK')}</span></> : <><span>{step === 1 ? t('EXEMPLE DE DÉLAI', 'EXAMPLE DELAY') : t('VOTRE CHAÎNE DE DIFFUSION', 'YOUR BROADCAST FLOW')}</span><strong>{step === 1 ? '30 s' : 'OBS → Open-Delay → Live'}</strong></>}
-        </motion.div>
+        <motion.div key={step} className="welcome-visual" initial={animate ? { opacity: 0 } : false} animate={{ opacity: 1 }} transition={transition}><slide.Visual animate={animate} t={t} lang={lang}/></motion.div>
       </div>
       <div className="welcome-story">
-        <p className="welcome-overline">{slide.overline}</p>
-        <motion.div key={step} initial={animate ? { opacity: 0, y: motionTokens.distance.md } : { opacity: 0 }} animate={animate ? { opacity: 1, y: 0 } : { opacity: 1 }} transition={transition}>
+        <motion.div key={step} initial={animate ? { opacity: 0, y: motionTokens.distance.sm } : false} animate={{ opacity: 1, y: 0 }} transition={transition}>
           <h2 ref={heading} tabIndex={-1}>{slide.title}</h2>
           <p className="welcome-description">{slide.detail}</p>
-          <p className="welcome-tag"><span/>{slide.tag}</p>
         </motion.div>
-
       </div>
     </div>
   </Modal>;

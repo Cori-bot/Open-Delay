@@ -40,6 +40,7 @@ try {
   const source=await context.newPage(); source.on('pageerror',error=>errors.push(error.message));
   await source.goto(`${origin}/overlay?managed=true`);
   await editor.getByText('Source recently active',{exact:true}).waitFor();
+  await editor.getByRole('tab',{name:'OBS source'}).click();
   await editor.getByRole('button',{name:'Test delay',exact:true}).click();
   await source.locator('.overlay-popup').waitFor();
   assert.match(await source.locator('.overlay-popup').innerText(),/REAL SOURCE/);

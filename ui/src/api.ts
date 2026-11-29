@@ -137,3 +137,16 @@ export function editPreferences(edit: (current: Preferences) => Preferences) {
   preferencesQueue = save.catch(() => undefined);
   return save;
 }
+
+/** Official download page of the Stream Deck plugin, used outside the desktop app. */
+export const streamDeckReleasesUrl = 'https://github.com/Cori-bot/Open-Delay/releases/latest';
+
+/**
+ * Downloads the Stream Deck plugin from the official GitHub release. The desktop
+ * app opens the plugin built for its own version (the URL is fixed natively);
+ * a browser opens the latest release page.
+ */
+export async function openStreamDeckPluginDownload() {
+  if (isDesktop()) { await invoke('open_streamdeck_plugin_download'); return; }
+  window.open(streamDeckReleasesUrl, '_blank', 'noopener,noreferrer');
+}

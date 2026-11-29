@@ -90,6 +90,21 @@ impl ServiceInfo {
     }
 }
 
+/// Opens the Stream Deck plugin built for this exact app version, from the
+/// official GitHub release, in the default browser. The URL is fixed here so
+/// the window can never ask to open an arbitrary address.
+#[tauri::command]
+fn open_streamdeck_plugin_download(app: tauri::AppHandle) -> Result<(), NativeProblem> {
+    use tauri_plugin_opener::OpenerExt;
+    let version = env!("CARGO_PKG_VERSION");
+    let url = format!(
+        "https://github.com/Cori-bot/Open-Delay/releases/download/v{version}/Open-Delay_{version}.streamDeckPlugin"
+    );
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|error| NativeProblem::new("open_failed", error.to_string()))
+}
+
 #[tauri::command]
 fn service_info(state: State<'_, DesktopState>) -> Result<ServiceInfo, NativeProblem> {
     state
@@ -586,12 +601,14 @@ fn main() {
         ))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             service_info,
             desktop_status,
             retry_service,
             apply_desktop_preferences,
+            open_streamdeck_plugin_download,
             updates::update_status,
             updates::check_update,
             updates::install_update
@@ -725,6 +742,7 @@ mod tests {
             "update_status",
             "check_update",
             "install_update",
+            "open_streamdeck_plugin_download",
         ] {
             let permission = format!("allow-{}", command.replace('_', "-"));
             assert!(
