@@ -330,10 +330,18 @@ try {
         try {
           await page.reload({waitUntil:'domcontentloaded'}); await page.locator('.cut-button').waitFor();
           await page.locator('.cut-button', {hasText: fr ? 'Couper 10 s' : 'Cut 10 s'}).waitFor({timeout:4000});
+          // Browser shortcuts (dock, browser) only arm Cut and Panic: a second press confirms.
           const keyed = commands.length;
+          await page.keyboard.press('F9');
+          await page.waitForTimeout(450);
+          assert.equal(commands.length, keyed, 'one panic shortcut press only arms');
+          assert.match(await page.locator('.panic-button').innerText(), fr ? /Confirmer/ : /Confirm/);
           await page.keyboard.press('F9');
           for (let i = 0; i < 40 && commands.length === keyed; i++) await page.waitForTimeout(50);
           assert.equal(commands.at(-1), 'panic', 'panic shortcut');
+          await page.keyboard.press('Control+Shift+X');
+          await page.waitForTimeout(450);
+          assert.equal(commands.length, keyed + 1, 'one cut shortcut press only arms');
           await page.keyboard.press('Control+Shift+X');
           for (let i = 0; i < 40 && commands.length === keyed + 1; i++) await page.waitForTimeout(50);
           assert.deepEqual([bodies.at(-1).action, bodies.at(-1).seconds], ['dump', 10], 'dump shortcut');

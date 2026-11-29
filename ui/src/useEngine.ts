@@ -7,7 +7,14 @@ import { createCommandScheduler } from './commandScheduler';
 import { acceptsStatus, commandProblem, describeError, hotkeyBinding, hotkeyCommand, joinProblems, mergeProblem, nativeProblems, nextBackoff, routesNeedRefresh, shouldHandleHotkey } from './engineLogic';
 import type { Problem } from './engineLogic';
 import type { Command, Preferences, RouteConfig, Status } from './types';
-export function useEngine() {
+/**
+ * `interceptHotkey`: browser shortcuts (dock / browser; the desktop registers them natively)
+ * go through it first; returning true means it handled the command (e.g. Cut and Panic are
+ * only armed, and need a second press).
+ */
+export function useEngine({ interceptHotkey }: { interceptHotkey?: (command: Omit<Command, 'id'>) => boolean } = {}) {
+  const intercept = useRef(interceptHotkey);
+  useEffect(() => { intercept.current = interceptHotkey; });
   const [status, setStatus] = useState<Status | null>(null);
   const [preferences, setPreferences] = useState<Preferences | null>(null);
   const [routes, setRoutes] = useState<RouteConfig[]>([]);
@@ -213,7 +220,7 @@ export function useEngine() {
     const keydown = (event: KeyboardEvent) => {
       if (!shouldHandleHotkey(event)) return;
       const command = hotkeyCommand(hotkeyBinding(event), preferences);
-      if (command) { event.preventDefault(); void run(command); }
+      if (command) { event.preventDefault(); if (!intercept.current?.(command)) void run(command); }
     };
     document.addEventListener('keydown', keydown);
     return () => document.removeEventListener('keydown', keydown);

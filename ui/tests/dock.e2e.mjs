@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 // the commands reach the engine with the same two-click safety as the dashboard.
 // DOCK_SHOTS=<dir> saves a screenshot per size; DOCK_PATH=<path> captures another URL only.
 const server = await createServer({ server: { host: '127.0.0.1', port: 0, strictPort: false }, logLevel: 'error' });
-const preferences = { language: 'fr', mode: 'instant', buffer_ms: 60000, disk_bytes: 2147483648, cache_bytes: 67108864, api_port: 49154, rtmp_port: 49155, lan_ingest: false, startup: false, quit_on_close: false, onboarding_complete: true, hotkeys: { start_delay: null, go_live: null, toggle_overlay: null, custom_delay: null, custom_delay_ms: 60000, dump: null, panic: null, dump_seconds: 5 } };
+const preferences = { language: 'fr', mode: 'instant', buffer_ms: 60000, disk_bytes: 2147483648, cache_bytes: 67108864, api_port: 49154, rtmp_port: 49155, lan_ingest: false, startup: false, quit_on_close: false, onboarding_complete: true, hotkeys: { start_delay: null, go_live: null, toggle_overlay: null, custom_delay: null, custom_delay_ms: 60000, dump: 'Ctrl+Shift+X', panic: 'F9', dump_seconds: 5 } };
 const routes = [
   { id: 'twitch', name: 'Twitch', platform: 'twitch', local_app: 'twitch', upstream_url: 'rtmps://ingest.global-contribute.live-video.net/app', enabled: true, include_in_group: true },
   { id: 'youtube', name: 'YouTube', platform: 'youtube', local_app: 'youtube', upstream_url: 'rtmp://a.rtmp.youtube.com/live2', enabled: true, include_in_group: true },
@@ -43,7 +43,8 @@ try {
       await request.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(data) });
     });
     const label = `${lang} ${size.width}×${size.height} ${scenario}`;
-    await page.goto(`${origin}${path}`, { waitUntil: 'domcontentloaded' });
+    // `/dock/` (trailing slash) is the same view.
+    await page.goto(`${origin}${size.width === 320 && !shotsOnly ? '/dock/' : path}`, { waitUntil: 'domcontentloaded' });
     await page.evaluate(() => document.fonts.ready);
     if (shotsOnly) {
       await page.waitForTimeout(600);
@@ -60,7 +61,7 @@ try {
     // Every live action is on screen, inside the window.
     const t = (fr, en) => lang === 'fr' ? fr : en;
     const visible = [
-      page.getByRole('button', { name: t('Direct', 'Live'), exact: true }),
+      page.getByRole('button', { name: t('Revenir au direct', 'Go live'), exact: true }),
       page.getByRole('button', { name: new RegExp(t('^Couper', '^Cut')) }),
       page.getByRole('button', { name: t('Panique', 'Panic'), exact: true }),
       ...[15, 30, 60].map(value => page.getByRole('button', { name: new RegExp(`^${value}\\s?s`) })),
@@ -77,7 +78,7 @@ try {
       await page.getByRole('button', { name: /^15\s?s/ }).click();
       for (let i = 0; i < 40 && !commands.some(item => item.action === 'set_delay' && item.delay_ms === 15000); i++) await page.waitForTimeout(25);
       assert.ok(commands.some(item => item.action === 'set_delay' && item.delay_ms === 15000), `${label}: 15 s preset sends set_delay`);
-      await page.getByRole('button', { name: t('Direct', 'Live'), exact: true }).click();
+      await page.getByRole('button', { name: t('Revenir au direct', 'Go live'), exact: true }).click();
       for (let i = 0; i < 40 && !commands.some(item => item.action === 'go_live'); i++) await page.waitForTimeout(25);
       assert.ok(commands.some(item => item.action === 'go_live'), `${label}: Direct sends go_live`);
       // Cut and Panic: a single click only arms; a second deliberate click confirms.
@@ -96,6 +97,35 @@ try {
       await page.getByRole('button', { name: new RegExp(t('^Confirmer', '^Confirm')) }).click();
       for (let i = 0; i < 40 && commands.length === mark; i++) await page.waitForTimeout(25);
       assert.equal(commands.at(-1).action, 'panic', `${label}: confirmed panic`);
+      await page.waitForTimeout(450);
+      // Shortcuts never cut or panic in one press: the first one arms, a second one confirms.
+      await page.evaluate(() => document.activeElement instanceof HTMLElement && document.activeElement.blur());
+      const keyed = commands.length;
+      await page.keyboard.press('F9');
+      await page.waitForTimeout(450);
+      assert.equal(commands.length, keyed, `${label}: one panic shortcut press only arms`);
+      await page.keyboard.press('F9');
+      for (let i = 0; i < 40 && commands.length === keyed; i++) await page.waitForTimeout(25);
+      assert.equal(commands.at(-1).action, 'panic', `${label}: second panic shortcut confirms`);
+      await page.waitForTimeout(450);
+      await page.keyboard.press('Control+Shift+X');
+      await page.waitForTimeout(450);
+      assert.equal(commands.length, keyed + 1, `${label}: one cut shortcut press only arms`);
+      await page.keyboard.press('Escape');
+      // Mode change returns every connected output to live: two clicks; the current mode sends nothing.
+      if (size.height >= 280) {
+        const before = commands.length;
+        await page.getByRole('button', { name: 'Instant', exact: true }).click();
+        await page.waitForTimeout(450);
+        assert.equal(commands.length, before, `${label}: the current mode sends nothing`);
+        await page.getByRole('button', { name: 'Overlay', exact: true }).click();
+        await page.waitForTimeout(450);
+        assert.equal(commands.length, before, `${label}: one click never changes the mode while live`);
+        assert.match(await page.locator('.dock-mode button.armed').innerText(), /Overlay \?/);
+        await page.getByRole('button', { name: t('Confirmer : passer en Overlay', 'Confirm: switch to Overlay'), exact: true }).click();
+        for (let i = 0; i < 40 && commands.length === before; i++) await page.waitForTimeout(25);
+        assert.deepEqual({ ...commands.at(-1), id: undefined }, { id: undefined, action: 'set_mode', mode: 'overlay' }, `${label}: confirmed mode change`);
+      }
     } else {
       // No output connected: nothing can be sent.
       for (const control of visible) assert.ok(await control.isDisabled() || await control.getAttribute('aria-disabled') === 'true', `${label}: ${await control.textContent()} disabled while offline`);
@@ -104,6 +134,18 @@ try {
     assert.deepEqual(errors, [], `${label}: page errors`);
     report.push(`${label}: ok`);
     await page.close();
+  }
+  if (!shotsOnly) {
+    // Inside OBS (window.obsstudio), the pre-0.3.0 dock address shows the dock; `full=1` and other pages keep the app.
+    for (const [url, view] of [['/?page=dashboard', '.dock'], ['/', '.dock'], ['/?page=dashboard&full=1', '.app-shell'], ['/?page=settings', '.app-shell']]) {
+      const page = await browser.newPage({ viewport: { width: 320, height: 480 } });
+      await page.addInitScript(() => { window.obsstudio = { pluginVersion: 'test' }; localStorage.setItem('open-delay.intro-v1', 'seen'); });
+      await page.route('**/api/v1/**', request => request.fulfill({ status: 503, body: 'unavailable' }));
+      await page.goto(`${origin}${url}`, { waitUntil: 'domcontentloaded' });
+      await page.locator(view).waitFor({ timeout: 4000 });
+      report.push(`OBS ${url}: ${view}`);
+      await page.close();
+    }
   }
 } finally {
   await browser?.close().catch(() => {});

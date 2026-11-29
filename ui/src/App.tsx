@@ -1,6 +1,6 @@
 import { Fragment, lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { MotionConfig } from 'motion/react';
-import type { CSSProperties, FormEvent, ReactNode } from 'react';
+import type { CSSProperties, FormEvent, ReactNode, Ref } from 'react';
 import { api, applyDesktopPreferences, editPreferences, isDesktop, openStreamDeckPluginDownload, retryService, streamDeckReleasesUrl } from './api';
 import { useEngine } from './useEngine';
 import { EngineResources, TwitchIngestPicker } from './components/Resources';
@@ -18,6 +18,8 @@ import { bufferOptions, describeError, isChosenDelay, rebasePreferences, routeSt
 import { delayCommand, liveStateLabel, summarizeLive } from './liveControl';
 import { AppIcon as Icon } from './components/AppIcon';
 import { CutControls } from './components/CutControls';
+import type { CutHandle } from './components/CutControls';
+import { ModeSwitch } from './components/ModeSwitch';
 import { Tip } from './components/Tip';
 import { SecondsField } from './components/SecondsField';
 import { Wordmark as Logo, BrandMark } from './components/Brand';
@@ -72,7 +74,14 @@ function StatePill({ route, t }: { route?: RouteStatus; t: Translate }) {
   return <span className={`state-pill ${['degraded', 'recovering', 'error'].includes(state) ? 'warning' : state === 'waiting' ? '' : 'connected'}`}><i/>{labels[state]}</span>;
 }
 export function App() {
-  const engine = useEngine();
+  // Browser shortcuts (OBS dock with the full app, browser): Cut and Panic are armed on the dashboard, never sent in one press.
+  const cutHandle = useRef<CutHandle>(null);
+  const engine = useEngine({ interceptHotkey: command => {
+    if (command.action !== 'dump' && command.action !== 'panic') return false;
+    if (cutHandle.current) cutHandle.current.request(command.action);
+    else notify(t('Couper et Panique se confirment depuis le tableau de bord.', 'Cut and Panic are confirmed from the dashboard.'));
+    return true;
+  } });
   const updates = useUpdates();
   const [page, setPage] = useState<Page>(initialPage);
   // Last sub-tab of each page, kept while moving between pages (and in the URL for the OBS dock).
@@ -145,7 +154,7 @@ export function App() {
         {!engine.status && isDesktop() && <Panel title={t('Connexion au moteur', 'Engine connection')}><p>{t('Attribuer automatiquement deux ports libres sans toucher aux autres applications.', 'Automatically allocate two free ports without touching other applications.')}</p><button className="button secondary" onClick={() => void retryService(0, 0).then(engine.reconnect).catch(cause => engine.setError(describeError(cause)))}>{t('Relancer avec des ports libres', 'Retry with free ports')}</button></Panel>}
         {routeStates.filter(route => route.error).map(route => <div className="error-banner" role="alert" key={route.id}><Icon name="warn"/><div><strong>{engine.routes.find(item => item.id === route.id)?.name ?? route.id}</strong><p>{route.error}</p></div></div>)}
         <div key={page} className="page-view">
-          {page === 'dashboard' && <Dashboard engine={engine} t={t} navigate={navigate} startSetup={() => setSetupOpen(true)}/>}
+          {page === 'dashboard' && <Dashboard engine={engine} t={t} navigate={navigate} startSetup={() => setSetupOpen(true)} cutHandle={cutHandle}/>}
           {page === 'routes' && <Routes engine={engine} t={t}/>}
           {page === 'overlay' && <OverlayEditor tab={tabs.overlay} setTab={selectTab} onDirtyChange={setHasUnsavedChanges} t={t} lang={lang} routes={engine.routes} status={engine.transportError ? null : engine.status} port={apiPort}/>}
           {page === 'streamdeck' && <StreamDeck t={t} port={apiPort}/>}
@@ -161,7 +170,7 @@ export function App() {
     {showOnboarding && <Onboarding engine={engine} t={t} close={() => { setSetupOpen(false); setDismissedOnboarding(true); }}/>}
   </div></MotionConfig>;
 }
-function Dashboard({ engine, t, navigate, startSetup }: { engine: Engine; t: Translate; navigate: Navigate; startSetup: () => void }) {
+function Dashboard({ engine, t, navigate, startSetup, cutHandle }: { engine: Engine; t: Translate; navigate: Navigate; startSetup: () => void; cutHandle: Ref<CutHandle> }) {
   const { status, busy, run } = engine;
   const [seconds, setSeconds] = useState(30);
   const live = summarizeLive(status, engine.routes);
@@ -179,10 +188,10 @@ function Dashboard({ engine, t, navigate, startSetup }: { engine: Engine; t: Tra
       <div className="stage-heading"><div className="stage-title"><h2 id="stage-title">{t('Signal de sortie', 'Output signal')}</h2><span role="status" className={`signal-indicator ${issue ? 'warning' : disconnected ? '' : 'online'}`}><span className="status-dot"/>{signalState}</span><p className="command-scope">{t(`Groupe · ${connected.length}/${grouped.length} connectée(s)`, `Group · ${connected.length}/${grouped.length} connected`)}</p></div><Tip align="end" text={<><b>{t('Revenir au direct', 'Go live')}</b>{t('Retour au direct en douceur : le différé continue jusqu’à la prochaine image clé du direct, puis la sortie bascule. Les secondes encore en attente sont sautées. Annule aussi une préparation en cours.', 'Smooth return to live: the delayed output continues until the next live keyframe, then switches. Seconds still waiting are skipped. Also cancels a pending preparation.')}<small>{t('Pour ne plus rien diffuser du différé, même une seconde, utilisez Panique.', 'To stop sending delayed content at once, use Panic.')}</small></>}>{tip => <button className="button secondary go-live-button" aria-describedby={tip} disabled={disconnected} onClick={() => void run({ action: 'go_live' })}>{t('Revenir au direct', 'Go live')}</button>}</Tip></div>
       <div className="stage-readout">
         <div className="stage-delay"><p id="delay-label" className="delay-label">{mixed ? t('DÉLAI MINIMUM DES SORTIES', 'MINIMUM OUTPUT DELAY') : t('DÉLAI EFFECTIF', 'EFFECTIVE DELAY')}</p><div className={`delay-number ${actual > 0 && !issue && !preparing ? 'active' : ''} ${disconnected ? 'empty' : ''}`}><span>{disconnected ? '—' : Math.floor(actual / 1000)}</span>{!disconnected && <small>s</small>}</div><div className="delay-context">{issue ? t('Vérifiez l’état de vos sorties ci-dessous.', 'Check your output states below.') : disconnected ? <><span className="status-dot"/>{t('En attente d’une sortie connectée', 'Waiting for a connected output')}</> : mixed ? t('Les sorties ont des délais différents', 'Outputs have different delays') : actual > 0 ? <><span className="status-dot"/>{t('Votre sortie est retardée', 'Your output is delayed')}</> : preparing ? t('Le direct continue pendant la préparation', 'Live continues while preparing') : t('Vous êtes en direct', 'You are live')}</div></div>
-        <div className="stage-side"><div className="mode-switch segmented" role="group" aria-label={t('Mode de délai', 'Delay mode')}>{(['instant', 'overlay'] as const).map(value => <Tip key={value} align={value === 'instant' ? 'start' : 'end'} text={value === 'instant' ? <><b>Instant</b>{t('Le délai s’active d’un coup, depuis l’historique déjà enregistré. S’il manque de l’historique, il est d’abord préparé.', 'The delay switches on at once, from the history already recorded. If history is missing, it is prepared first.')}</> : <><b>Overlay</b>{t('Le direct continue pendant que le délai se construit ; l’overlay prévient votre public.', 'Live continues while the delay builds up; the overlay keeps your audience informed.')}</>}>{tip => <button aria-describedby={tip} disabled={busy || !status} aria-pressed={mode === value} onClick={() => void run({ action: 'set_mode', mode: value })}>{mode === value && <SegmentIndicator group="delay-mode"/>}<Icon name={value === 'instant' ? 'clock' : 'overlay'} size={16}/> {value === 'instant' ? 'Instant' : 'Overlay'}</button>}</Tip>)}</div><div className="buffer-display" aria-label={t(`Historique disponible : ${Math.floor(ready / 1000)} secondes. Délai effectif : ${Math.floor(actual / 1000)} secondes.`, `Available history: ${Math.floor(ready / 1000)} seconds. Effective delay: ${Math.floor(actual / 1000)} seconds.`)}><div className="buffer-labels"><span>{t('HISTORIQUE DISPONIBLE', 'AVAILABLE HISTORY')} · {Math.floor(ready / 1000)}s</span><span>{t('MAINTENANT', 'NOW')}</span></div><div className="buffer-track"><span className="buffer-fill" style={{width: ready > 0 ? '100%' : '0%'}}/>{!disconnected && !mixed && ready > 0 && <span className="buffer-marker" style={{left: `${Math.max(0, Math.min(100, (ready - actual) / ready * 100))}%`}}/>}</div><div className="buffer-caption"><span>{t('Consigne', 'Target')} · {Math.round(target / 1000)}s</span><span>{mixed ? t('Sorties avec délais différents', 'Outputs have different delays') : t('Position du signal envoyé', 'Outgoing signal position')}</span></div></div></div>
+        <div className="stage-side"><ModeSwitch group="delay-mode" tips status={status} busy={busy} run={run} t={t}/><div className="buffer-display" aria-label={t(`Historique disponible : ${Math.floor(ready / 1000)} secondes. Délai effectif : ${Math.floor(actual / 1000)} secondes.`, `Available history: ${Math.floor(ready / 1000)} seconds. Effective delay: ${Math.floor(actual / 1000)} seconds.`)}><div className="buffer-labels"><span>{t('HISTORIQUE DISPONIBLE', 'AVAILABLE HISTORY')} · {Math.floor(ready / 1000)}s</span><span>{t('MAINTENANT', 'NOW')}</span></div><div className="buffer-track"><span className="buffer-fill" style={{width: ready > 0 ? '100%' : '0%'}}/>{!disconnected && !mixed && ready > 0 && <span className="buffer-marker" style={{left: `${Math.max(0, Math.min(100, (ready - actual) / ready * 100))}%`}}/>}</div><div className="buffer-caption"><span>{t('Consigne', 'Target')} · {Math.round(target / 1000)}s</span><span>{mixed ? t('Sorties avec délais différents', 'Outputs have different delays') : t('Position du signal envoyé', 'Outgoing signal position')}</span></div></div></div>
       </div>
       <div className="delay-controls"><div className="presets">{[0, 15, 30, 60].map((value, index) => <button key={value} disabled={disconnected || (busy && value !== 0)} aria-pressed={isChosenDelay({ value, actual, mixed, preparing, disconnected, issue: !!issue })} className={isChosenDelay({ value, actual, mixed, preparing, disconnected, issue: !!issue }) ? 'chosen' : ''} onClick={() => apply(value)}><strong>{value}<small>s</small></strong><span>{[t('DIRECT', 'LIVE'), t('COURT', 'SHORT'), t('MOYEN', 'MEDIUM'), t('LONG', 'LONG')][index]}</span></button>)}</div><form className="custom-delay" onSubmit={event => { event.preventDefault(); apply(seconds); }}><label className="sr-only" htmlFor="custom-delay">{t('Délai personnalisé en secondes', 'Custom delay in seconds')}</label><div className="stepper"><button type="button" aria-label={t('Réduire le délai', 'Decrease delay')} disabled={seconds === 0} onClick={() => setSeconds(value => Math.max(0, value - 1))}>−</button><div><SecondsField id="custom-delay" min={0} max={600} required value={seconds} change={setSeconds}/><span>sec</span></div><button type="button" aria-label={t('Augmenter le délai', 'Increase delay')} disabled={seconds === 600} onClick={() => setSeconds(value => Math.min(600, value + 1))}>+</button></div><button className="button primary" disabled={(busy && seconds !== 0) || disconnected}>{busy && seconds !== 0 ? t('En cours…', 'Working…') : seconds === 0 ? t('Revenir au direct', 'Go live') : !disconnected && delayCommand(seconds, live).action === 'prepare_delay' ? t('Préparer puis activer', 'Prepare & enable') : t('Appliquer le délai', 'Apply delay')}<Icon name="arrow" size={16}/></button></form></div>
-      {/* Remounted when the saved cut length changes. */}<CutControls key={engine.preferences?.hotkeys.dump_seconds ?? 5} connected={connected} run={run} initialSeconds={engine.preferences?.hotkeys.dump_seconds ?? 5} mode={mode} t={t}/>
+      {/* Remounted when the saved cut length changes. */}<CutControls handle={cutHandle} key={engine.preferences?.hotkeys.dump_seconds ?? 5} connected={connected} run={run} initialSeconds={engine.preferences?.hotkeys.dump_seconds ?? 5} mode={mode} t={t}/>
       {preparing && target > 0 && <div className="preparation"><div><span>{t('Préparation du délai', 'Preparing delay')}</span><b>{Math.max(0, Math.ceil((target - ready) / 1000))}s</b></div><progress aria-label={t('Progression de la préparation', 'Preparation progress')} max={Math.max(1, target)} value={Math.min(ready, target)}/><button onClick={() => void run({ action: 'go_live' })} className="text-button">{t('Annuler et rester en direct', 'Cancel and stay live')}</button></div>}
     </section>
     {firstRun ? resources : <section className="outputs" aria-labelledby="outputs-title">

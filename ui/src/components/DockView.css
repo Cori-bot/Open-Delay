@@ -14,7 +14,9 @@ html:has(.dock-shell) { overflow-x: hidden; }
 .dock-state.warning .status-dot { background: var(--warning); }
 .dock-open.icon-button { width: 30px; height: 30px; margin: -3px -3px -3px 0; }
 
-.dock-error { padding: 5px 8px; border: 1px solid #814e4b; border-radius: 7px; background: #2c1c1c; color: #ffe3df; font-size: 11.5px; line-height: 1.35; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.dock-error { display: flex; align-items: center; gap: 4px; padding: 2px 2px 2px 8px; border: 1px solid #814e4b; border-radius: 7px; background: #2c1c1c; color: #ffe3df; font-size: 11.5px; line-height: 1.35; }
+.dock-error p { flex: 1; min-width: 0; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.dock-error .icon-button { width: 26px; height: 26px; color: #ffe3df; }
 
 .dock > .dock-readout { flex: 1 1 0; }
 .dock-readout { display: grid; align-content: center; justify-items: center; min-height: 0; overflow: hidden; text-align: center; }
@@ -41,7 +43,11 @@ html:has(.dock-shell) { overflow-x: hidden; }
 .dock-actions .cut-controls, .dock-actions .cut-row { display: contents; }
 .dock-actions .button { min-width: 0; min-height: 40px; padding: 6px; gap: 6px; font-size: 12.5px; line-height: 1.15; white-space: nowrap; }
 .dock-actions .button svg { flex: none; }
-.dock-live.chosen { border-color: #496351; background: #24342a; color: #d1ead7; }
+.dock-actions .dock-live { border-color: #5a5a5e; background: #323235; font-weight: 700; }
+.dock-actions .dock-live:hover:not(:disabled) { background: #3b3b3e; }
+.dock-live-long { display: none; }
+.dock-actions .cut-label { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.dock-actions .dock-live.chosen { border-color: #496351; background: #24342a; color: #d1ead7; }
 
 .dock-foot { display: flex; justify-content: center; min-width: 0; }
 .dock-mode.mode-switch { justify-self: stretch; width: 100%; padding: 3px; }
@@ -58,8 +64,16 @@ html:has(.dock-shell) { overflow-x: hidden; }
 @container dock (max-height: 279px) {
   .dock-foot { display: none; }
 }
+@container dock (max-height: 239px) {
+  .dock-error p { -webkit-line-clamp: 1; }
+}
 @container dock (max-height: 229px) {
   .dock-caption { display: none; }
+}
+/* Wide docks: the full label for going live. */
+@container dock (min-width: 460px) {
+  .dock-live-long { display: inline; }
+  .dock-live-short { display: none; }
 }
 /* Narrow docks: icons only above the action labels, so the labels never squeeze. */
 @container dock (max-width: 380px) {

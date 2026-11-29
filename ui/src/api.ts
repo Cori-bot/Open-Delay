@@ -1,5 +1,6 @@
 import type { Command, Preferences, RouteConfig, Status } from './types';
 import { invoke } from '@tauri-apps/api/core';
+import { timeoutSignal } from './abort';
 import { parseStatus, parseRoutes, parseRouteList, parsePreferences, parseCommandResult, parseSavedPreferences, parseDiagnostics, parseLan } from './validation';
 import { parseOverlayControl } from './overlayControl';
 import { parseMetrics, parseTwitchIngests } from './resources';
@@ -33,7 +34,7 @@ export async function applyDesktopPreferences(): Promise<Problem[]> {
   return nativeProblems(await invoke<unknown>('apply_desktop_preferences'));
 }
 async function token(): Promise<string> {
-  session ??= getApiBase().then(apiBase => reach(`${apiBase}${base}/session`, { cache: 'no-store', signal: AbortSignal.timeout(10000) })).then(async response => {
+  session ??= getApiBase().then(apiBase => reach(`${apiBase}${base}/session`, { cache: 'no-store', signal: timeoutSignal(10000) })).then(async response => {
     if (!response.ok) throw new ApiError('Session indisponible / session unavailable', response.status);
     const value: unknown = await response.json();
     if (!value || typeof value !== 'object' || !('token' in value) || typeof value.token !== 'string') throw new ApiError('Invalid session response', 502);
@@ -53,7 +54,7 @@ async function request<T>(path: string, parse: (value: unknown) => T, body?: unk
 }
 /** One API call; `ifMatch` makes a write conditional and `etag` is the revision the engine returned. */
 async function exchange<T>(path: string, parse: (value: unknown) => T, body?: unknown, signal?: AbortSignal, method?: string, ifMatch?: string | null): Promise<{ value: T; etag: string | null }> {
-  const response = await reach(`${await getApiBase()}${base}${path}`, { method: method ?? (body === undefined ? 'GET' : 'POST'), cache: 'no-store', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000), headers: { 'Content-Type': 'application/json', 'X-OpenDelay-Token': await token(), ...(ifMatch ? { 'If-Match': ifMatch } : {}) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  const response = await reach(`${await getApiBase()}${base}${path}`, { method: method ?? (body === undefined ? 'GET' : 'POST'), cache: 'no-store', signal: timeoutSignal(10000, signal), headers: { 'Content-Type': 'application/json', 'X-OpenDelay-Token': await token(), ...(ifMatch ? { 'If-Match': ifMatch } : {}) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   if (response.status === 401) session = undefined;
   let value: unknown;
   try {

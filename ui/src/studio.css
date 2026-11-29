@@ -31,7 +31,7 @@ button, input, select, textarea { font: inherit; }
 button { cursor: pointer; }
 /* Hover colours ease; every pressable control dips slightly when pressed. */
 button, a, summary { transition: color var(--dur-fast) ease, background-color var(--dur-fast) ease, border-color var(--dur-fast) ease, opacity var(--dur-fast) ease, transform var(--dur-fast) var(--ease-out-expo); }
-:is(.button, .icon-button, .text-button, .presets button, .stepper button, .cut-length button, .mode-switch button, .language-switch button, .subtabs [role=tab], .choice-grid button, .platform-chip, .theme-picker button, .overlay-preview-segment button, .overlay-preview-modes button, .deck-view-toggle, .twitch-ingest, .route-warnings-badge):active:not(:disabled):not([aria-disabled=true]) { transform: scale(.97); }
+:is(.button, .icon-button, .text-button, .presets button, .dock-presets button, .stepper button, .cut-length button, .mode-switch button, .language-switch button, .subtabs [role=tab], .choice-grid button, .platform-chip, .theme-picker button, .overlay-preview-segment button, .overlay-preview-modes button, .deck-view-toggle, .twitch-ingest, .route-warnings-badge):active:not(:disabled):not([aria-disabled=true]) { transform: scale(.97); }
 :is(.nav-item, .destination-card, .deck-preview-key):active:not(:disabled) { transform: scale(.985); }
 /* Page change: short fade and 6 px rise; sub-tab change: fade only. */
 .page-view { animation: page-in var(--dur-base) var(--ease-out-expo); }
@@ -158,6 +158,8 @@ code, pre { font-family: ui-monospace, Consolas, monospace; }
 .mode-switch button[aria-pressed=true] { color: #fff; }
 .mode-switch .segment-indicator { background: #414144; box-shadow: none; }
 .mode-switch button:disabled { opacity: .5; }
+/* Armed mode change: second click confirms (every connected output returns to live). */
+.mode-switch button.armed { color: #f1d5a2; box-shadow: inset 0 0 0 1px var(--warning); }
 .delay-label { color: #bdbdc0; font-size: 11px; font-weight: 650; letter-spacing: .055em; }
 .delay-number { margin: 6px 0 0; color: #fff; font-size: clamp(56px, 5.4vw, 72px); font-weight: 600; line-height: .98; letter-spacing: -.06em; font-variant-numeric: tabular-nums; }
 .delay-number.empty span { color: #77777d; font-size: .5em; font-weight: 400; }

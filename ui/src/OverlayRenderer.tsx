@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { timeoutSignal } from './abort';
 import type { CSSProperties } from 'react';
 import { overlayAccent, overlayColorVars, parseOverlay, overlayPresentation } from './overlay';
 import type { OverlayConfig } from './overlay';
@@ -50,7 +51,7 @@ export function OverlayPage() {
     const controller = new AbortController();
     async function tick() {
       try {
-        const response = await fetch(`/api/v1/overlay-status${managed ? `?viewer=${viewer}` : ''}`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(1500)]), cache: 'no-store' });
+        const response = await fetch(`/api/v1/overlay-status${managed ? `?viewer=${viewer}` : ''}`, { signal: timeoutSignal(1500, controller.signal), cache: 'no-store' });
         if (!response.ok) throw new Error(`Overlay status unavailable (HTTP ${response.status})`);
         const payload: unknown = await response.json();
         const next = parseOverlayStatus(payload);

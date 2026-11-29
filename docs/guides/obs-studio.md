@@ -86,7 +86,7 @@ Plusieurs destinations : chaque route exige sa propre sortie OBS (par exemple av
 2. Dans OBS : **Docks → Docks Internet personnalisés...** (*Docks → Custom Browser Docks*).
 3. **Nom du dock** (*Dock Name*) : `Open-Delay` ; URL : l'adresse copiée. Validez avec **Appliquer** (*Apply*).
 
-Le dock est une vue compacte, utilisable dès 260 × 200 px : état et délai effectif en grand, préréglages 15 / 30 / 60 s, **Direct**, **Couper** et **Panique** (deux clics pour confirmer, comme dans la régie), et le mode Instant / Overlay quand la hauteur le permet. L'icône en haut à droite ouvre l'interface complète dans une nouvelle fenêtre.
+Le dock est une vue compacte, utilisable dès 260 × 200 px : état et délai effectif en grand, préréglages 15 / 30 / 60 s, **Direct**, **Couper** et **Panique** (deux clics pour confirmer, comme dans la régie), et le mode Instant / Overlay quand la hauteur le permet. Pendant le stream, changer de mode demande aussi deux clics : toutes les sorties connectées, même hors groupe, repassent en direct. Les raccourcis Couper et Panique arment le bouton ; un second appui confirme. L'icône en haut à droite ouvre l'interface complète dans une nouvelle fenêtre.
 
 Un dock créé avant la 0.3.0 pointe vers `/?page=dashboard` : remplacez son URL par l'adresse `/dock`.
 

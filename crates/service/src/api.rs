@@ -310,7 +310,9 @@ fn cors(response: &mut Response, origin: Option<&str>) {
 
 pub fn router(service: Service) -> Router {
     let ui = service.ui_dir.as_ref();
-    let assets = ServeDir::new(ui).not_found_service(ServeFile::new(ui.join("index.html")));
+    let index = ServeFile::new(ui.join("index.html"));
+    // Unknown paths still get index.html with a 404; the views OBS loads answer 200.
+    let assets = ServeDir::new(ui).not_found_service(index.clone());
     let guard_state = Guard {
         service: service.clone(),
         rate: Arc::new(Mutex::new((Instant::now(), 0))),
@@ -348,6 +350,9 @@ pub fn router(service: Service) -> Router {
         .route("/api/v1/twitch/ingests", post(twitch_ingests))
         .route("/api/v1/metrics", get(metrics))
         .route("/api/v1/shutdown", post(shutdown))
+        .route_service("/dock", index.clone())
+        .route_service("/dock/", index.clone())
+        .route_service("/overlay", index)
         .fallback_service(assets)
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(guard_state, guard))
