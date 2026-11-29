@@ -33,7 +33,7 @@ export function StreamDeckPreview({ t }: { t: Translate }) {
         </div>
       </div>
     </div>
-    <p className="deck-preview-hint">{t('Sélectionnez une touche pour comprendre son rôle.', 'Select a key to learn what it does.')}</p>
+    <p className="deck-preview-hint">{t('Sélectionnez une touche pour voir son rôle. Aperçu : aucune commande envoyée.', 'Select a key to see what it does. Preview: no commands sent.')}</p>
     <div id={detailId} className="deck-action-detail" role="status" aria-live="polite" aria-atomic="true"><span>{action.name}</span><h2>{action.title}</h2><p>{action.detail}</p></div>
   </section>;
 }

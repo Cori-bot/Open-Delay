@@ -34,9 +34,13 @@ try {
     await page.getByRole('option', { name: 'Deuxième choix' }).click();
     assert.equal(await page.locator('output').innerText(), 'two');
     assert.equal(await page.getByRole('combobox', { name: 'Indisponible' }).isDisabled(), true);
+    // The list animates out: wait until it is gone, then drive the keyboard on settled highlights.
+    await page.locator('.select-popup').waitFor({ state: 'hidden' });
     await trigger.focus();
     await page.keyboard.press('Enter');
+    await page.locator('.select-item[data-highlighted]', { hasText: 'Deuxième choix' }).waitFor();
     await page.keyboard.press('ArrowDown');
+    await page.locator('.select-item[data-highlighted]', { hasText: 'Troisième choix' }).waitFor();
     await page.keyboard.press('Enter');
     assert.equal(await page.locator('output').innerText(), 'three');
     await page.getByRole('button', { name: 'Ouvrir dialogue' }).click();

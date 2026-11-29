@@ -137,9 +137,10 @@ try {
       }
       if (current === 'help') {
         // AGY-I26: the media and "live now" answers match what the engine ships.
+        await page.locator('.media-details summary').click();
         const help = await page.locator('main').innerText();
         assert.doesNotMatch(help, /pas encore pris en charge|not supported yet/, `${lang}/${width}: no outdated codec claim`);
-        assert.match(help, lang === 'fr' ? /Enhanced RTMP[\s\S]*multipiste/ : /Enhanced RTMP[\s\S]*multitrack/);
+        assert.match(help, lang === 'fr' ? /Enhanced RTMP[\s\S]*multipiste[\s\S]*vertical[\s\S]*Aitum/ : /Enhanced RTMP[\s\S]*multitrack[\s\S]*Vertical[\s\S]*Aitum/);
         await page.getByRole('tab', {name: 'Questions', exact: true}).click();
         await page.locator('details summary', {hasText: lang === 'fr' ? 'Je dois revenir au direct immédiatement' : 'I need to return to live now'}).click();
         assert.match(await page.locator('details[open]').innerText(), lang === 'fr' ? /Panique[\s\S]*Couper/ : /Panic[\s\S]*Cut/);

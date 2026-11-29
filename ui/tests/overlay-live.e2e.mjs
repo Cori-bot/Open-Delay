@@ -31,7 +31,7 @@ try {
   const editor=await context.newPage(); editor.on('pageerror',error=>errors.push(error.message));
   editor.on('request',request=>{if(new URL(request.url()).pathname==='/api/v1/commands') commands.push(request.postData());});
   await editor.goto(`${origin}/?page=overlay`);
-  await editor.getByRole('button',{name:'Content & behavior'}).click();
+  await editor.getByRole('tab',{name:'Content'}).click();
   await editor.getByRole('textbox',{name:'Custom text'}).fill('REAL SOURCE');
   await editor.getByRole('checkbox',{name:'Use my text in the badge'}).check();
   await editor.getByRole('button',{name:'Apply to source',exact:true}).click();

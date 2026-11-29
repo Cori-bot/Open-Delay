@@ -16,7 +16,7 @@ import { SegmentIndicator, SubTabs, TabPanel } from './SubTabs';
 import './OverlayEditor.css';
 
 type Translate = (fr: string, en: string) => string;
-type Props = { t: Translate; lang: Language; port: number; status: Status | null; routes: RouteConfig[]; onDirtyChange?: (dirty: boolean) => void };
+type Props = { t: Translate; lang: Language; port: number; status: Status | null; routes: RouteConfig[]; onDirtyChange?: (dirty: boolean) => void; tab?: string; setTab: (tab: string) => void };
 type Section = 'appearance' | 'content' | 'connection';
 type Framing = 'popup' | 'badge' | 'full';
 // Region of the 1920 × 1080 canvas shown by each framing (width; height follows 16:9).
@@ -27,9 +27,13 @@ const badgeFrame = (position: OverlayConfig['position'], badgeWidth: number) => 
   return { w, x: position.endsWith('left') ? 0 : position.endsWith('right') ? 1920 - w : (1920 - w) / 2, y: position.startsWith('top') ? 0 : 1080 - w * 9 / 16 };
 };
 
-export function OverlayEditor({ t, lang, port, status, routes, onDirtyChange }: Props) {
+const sectionIds: readonly Section[] = ['appearance', 'content', 'connection'];
+
+export function OverlayEditor({ t, lang, port, status, routes, onDirtyChange, tab, setTab }: Props) {
   const [hasEdits, setHasEdits] = useState(false);
-  const [section, setSection] = useState<Section>('appearance');
+  // The open tab lives in App (and the URL `?tab=`) like the other pages.
+  const section: Section = sectionIds.find(id => id === tab) ?? 'appearance';
+  const setSection = (value: Section) => setTab(value);
   const [config, setConfig] = useState<OverlayConfig>({ ...defaultOverlay, lang });
   const [control, setControl] = useState<OverlayControl | null>(null);
   const [loading, setLoading] = useState(true);

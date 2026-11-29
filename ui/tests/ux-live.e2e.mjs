@@ -79,7 +79,7 @@ try {
     await dialog.getByRole('button', { name: 'Passer la présentation', exact: true }).click();
     const setup = intro.getByRole('dialog', { name: 'Open-Delay', exact: true });
     await setup.waitFor();
-    await setup.getByRole('button', { name: 'Fermer / Close', exact: true }).click();
+    await setup.getByRole('button', { name: 'Fermer', exact: true }).click();
     await intro.locator('.command-scope').waitFor();
     assert.match(await intro.locator('.command-scope').innerText(), /Groupe · 0\/1 connectée\(s\)/);
     if (viewport.width === 1280) assert.match(await intro.locator('.version').innerText(), new RegExp(initial.version.replaceAll('.', '\\.')));

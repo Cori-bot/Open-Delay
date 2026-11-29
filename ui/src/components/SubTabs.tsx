@@ -13,7 +13,7 @@ export function SegmentIndicator({ group, radius = 6 }: { group: string; radius?
   return <motion.span layoutId={group} aria-hidden="true" className="segment-indicator" style={{ borderRadius: radius }} transition={{ type: 'tween', duration: motionTokens.duration.base, ease: motionTokens.easing.smooth }}/>;
 }
 
-type Tab<T extends string> = { id: T; label: string; icon?: ReactNode };
+type Tab<T extends string> = { id: T; label: string; icon?: ReactNode; badge?: ReactNode };
 const ids = (prefix: string, id: string) => ({ tab: `${prefix}-tab-${id}`, panel: `${prefix}-panel-${id}` });
 
 /**
@@ -34,13 +34,13 @@ export function SubTabs<T extends string>({ prefix, tabs, value, onChange, label
     {tabs.map((tab, index) => {
       const selected = tab.id === value;
       return <button key={tab.id} ref={element => { buttons.current[index] = element; }} type="button" role="tab" id={ids(prefix, tab.id).tab} aria-selected={selected} aria-controls={selected ? ids(prefix, tab.id).panel : undefined} tabIndex={selected ? 0 : -1} onClick={() => onChange(tab.id)} onKeyDown={event => move(event, index)}>
-        {selected && <SegmentIndicator group={`${prefix}-tabs`} radius={7}/>}{tab.icon}{tab.label}
+        {selected && <SegmentIndicator group={`${prefix}-tabs`} radius={7}/>}{tab.icon}{tab.label}{tab.badge}
       </button>;
     })}
   </div>;
 }
 
-/** Content of the selected sub-tab; it fades in each time the tab changes. */
+/** Content of the selected sub-tab; it fades in each time the tab changes. Focusable (WAI-ARIA tabs) so Tab from the tab list lands on it. */
 export function TabPanel({ prefix, value, className = '', children }: { prefix: string; value: string; className?: string; children: ReactNode }) {
-  return <div key={value} role="tabpanel" id={ids(prefix, value).panel} aria-labelledby={ids(prefix, value).tab} className={`tab-panel ${className}`}>{children}</div>;
+  return <div key={value} role="tabpanel" tabIndex={0} id={ids(prefix, value).panel} aria-labelledby={ids(prefix, value).tab} className={`tab-panel ${className}`}>{children}</div>;
 }

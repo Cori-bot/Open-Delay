@@ -13,14 +13,14 @@
 .copy-feedback{position:absolute;right:0;top:calc(100% + 4px);z-index:2;padding:5px 8px;border:1px solid var(--line);border-radius:6px;background:var(--raised);color:var(--text);font-size:12px}
 .two-columns,.form-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
 .settings-form,.overlay-controls{display:grid;gap:16px}.settings-form .panel,.overlay-controls .panel{margin:0}
-.settings-form label:not(.toggle-row):not(.hotkey-row),.overlay-controls label:not(.toggle-row),.dialog label:not(.toggle-row){display:grid;gap:8px;margin:16px 0;font-size:13px;font-weight:550;color:var(--text)}
+.settings-form label:not(.toggle-row):not(.hotkey-row),.overlay-controls label:not(.toggle-row),.overlay-settings-pane label:not(.toggle-row),.dialog label:not(.toggle-row){display:grid;gap:8px;margin:16px 0;font-size:13px;font-weight:550;color:var(--text)}
 .settings-form label small,.dialog label small{color:var(--muted);font-weight:400;line-height:1.5}
-.settings-form input,.overlay-controls input:not([type=checkbox]),.dialog input:not([type=checkbox]){width:100%;min-width:0}
-:where(.settings-form,.overlay-controls,.dialog) input:not([type=checkbox]):not([type=range]),:where(.settings-form,.overlay-controls,.dialog) textarea{min-height:44px;margin:0;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font:inherit;box-shadow:none}
-:where(.settings-form,.overlay-controls,.dialog) input:not([type=checkbox]):not([type=range]):hover:not(:disabled),:where(.settings-form,.overlay-controls,.dialog) textarea:hover:not(:disabled){border-color:#777}
-:where(.settings-form,.overlay-controls,.dialog) input::placeholder,:where(.settings-form,.overlay-controls,.dialog) textarea::placeholder{color:#a0a0a0;opacity:1}
-:where(.settings-form,.overlay-controls,.dialog) input:disabled{opacity:.55;cursor:not-allowed}
-:where(.settings-form,.overlay-controls,.dialog) input:focus-visible,:where(.settings-form,.overlay-controls,.dialog) textarea:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.settings-form input,.overlay-controls input:not([type=checkbox]),.overlay-settings-pane input:not([type=checkbox]),.dialog input:not([type=checkbox]){width:100%;min-width:0}
+:where(.settings-form,.overlay-controls,.overlay-settings-pane,.dialog) input:not([type=checkbox]):not([type=range]),:where(.settings-form,.overlay-controls,.overlay-settings-pane,.dialog) textarea{min-height:44px;margin:0;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font:inherit;box-shadow:none}
+:where(.settings-form,.overlay-controls,.overlay-settings-pane,.dialog) input:not([type=checkbox]):not([type=range]):hover:not(:disabled),:where(.settings-form,.overlay-controls,.overlay-settings-pane,.dialog) textarea:hover:not(:disabled){border-color:#777}
+:where(.settings-form,.overlay-controls,.overlay-settings-pane,.dialog) input::placeholder,:where(.settings-form,.overlay-controls,.overlay-settings-pane,.dialog) textarea::placeholder{color:#a0a0a0;opacity:1}
+:where(.settings-form,.overlay-controls,.overlay-settings-pane,.dialog) input:disabled{opacity:.55;cursor:not-allowed}
+:where(.settings-form,.overlay-controls,.overlay-settings-pane,.dialog) input:focus-visible,:where(.settings-form,.overlay-controls,.overlay-settings-pane,.dialog) textarea:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 input[type=range]{height:24px;margin:8px 0 0;accent-color:var(--accent);cursor:pointer}input[type=range]:disabled{cursor:not-allowed;opacity:.55}
 input[type=range]:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .toggle-row{position:relative;display:flex;align-items:center;justify-content:space-between;gap:20px;min-height:56px;padding:13px 0;cursor:pointer}
@@ -49,7 +49,10 @@ input[type=range]:focus-visible{outline:2px solid var(--accent);outline-offset:3
 .setup-grid{display:grid;grid-template-columns:minmax(0,.85fr) minmax(0,1.15fr);gap:16px;align-items:stretch}.setup-grid>.panel{margin:0}
 .setup-hero{display:flex;flex-direction:column;align-items:flex-start;gap:10px}.setup-hero h2{margin:4px 0 0}.setup-hero p{color:var(--muted)}.setup-hero-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:auto;padding-top:8px}.setup-art{display:grid;place-items:center;width:52px;height:52px;flex:none;border-radius:12px;background:var(--raised);color:var(--text)}
 .setup-dock{max-width:760px}.setup-dock .copy-field{margin:14px 0}
-.lan-layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}.lan-layout .panel{margin:0}.lan-routes{display:grid;gap:12px}.lan-routes h2{margin:0}
+.lan-layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}.lan-layout .panel{margin:0}.lan-routes{display:grid;gap:12px}.lan-routes h2{margin:0}.lan-route-list{display:grid;gap:12px;align-content:start}
+/* Many outputs: the LAN address list scrolls in its panel, the page does not. */
+@media(min-width:721px){.lan-route-list{max-height:max(160px,calc(100dvh - 330px));margin:-4px;padding:4px;overflow-y:auto;scrollbar-gutter:stable}}
+
 .diagnostic-list{margin:0}.diagnostic-list>div{display:flex;justify-content:space-between;gap:16px;padding:11px 0;border-bottom:1px solid var(--line)}.diagnostic-list dt{color:var(--muted)}.diagnostic-list dd{margin:0;text-align:right;overflow-wrap:anywhere}
 .log-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}.logs-panel .field-error,.logs-panel .log-view{margin-top:14px}
 .log-view{max-height:max(160px,calc(100dvh - 330px));margin-bottom:0;overflow:auto;padding:14px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere}
@@ -71,6 +74,8 @@ summary{color:var(--text);font-size:13px;cursor:pointer}summary:hover{color:#fff
 .dialog-backdrop{transition:opacity var(--dur-base) ease}
 .dialog-backdrop[data-starting-style],.dialog-backdrop[data-ending-style]{opacity:0}
 .dialog-backdrop[data-ending-style]{transition-duration:var(--dur-fast)}
+/* The closing dialog no longer takes clicks: a second click cannot hit a button that is going away. */
+.dialog[data-ending-style],.dialog-backdrop[data-ending-style]{pointer-events:none}
 @media(prefers-reduced-motion:reduce){.toggle-track::before,.dialog,.dialog-backdrop,.notification{animation:none!important;transition:none!important}}
 
 .setup-destination-field { display: grid; gap: 8px; margin-bottom: 16px; }
