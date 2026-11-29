@@ -742,6 +742,7 @@ mod tests {
             "update_status",
             "check_update",
             "install_update",
+            "open_streamdeck_plugin_download",
         ] {
             let permission = format!("allow-{}", command.replace('_', "-"));
             assert!(

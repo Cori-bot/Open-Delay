@@ -19,9 +19,9 @@ function Enter({ animate, order = 0, className, children }: { animate: boolean; 
   return <motion.div className={className} initial={animate ? { opacity: 0, y: motionTokens.distance.sm } : false} animate={{ opacity: 1, y: 0 }} transition={{ duration: motionTokens.duration.normal, ease: motionTokens.easing.smooth, delay: animate ? order * motionTokens.duration.instant : 0 }}>{children}</motion.div>;
 }
 
-/** 1. OBS → Open-Delay (30 s) → platform; a dot travels along each link. */
+/** 1. OBS → Open-Delay (30 s) → platform; a dot travels along each link twice, then stops (under 5 s). */
 function FlowVisual({ animate, t }: Visual) {
-  const link = (order: number) => <div className="welcome-link">{animate && <motion.i initial={{ left: '0%', opacity: 0 }} animate={{ left: ['0%', '100%'], opacity: [0, 1, 1, 0] }} transition={{ duration: 1.6, ease: 'linear', repeat: Infinity, delay: order * .8, times: [0, .15, .85, 1] }}/>}</div>;
+  const link = (order: number) => <div className="welcome-link">{animate && <motion.i initial={{ left: '0%', opacity: 0 }} animate={{ left: ['0%', '100%'], opacity: [0, 1, 1, 0] }} transition={{ duration: 1.6, ease: 'linear', repeat: 1, delay: order * .8, times: [0, .15, .85, 1] }}/>}</div>;
   return <div className="welcome-flow">
     <Enter animate={animate} className="welcome-node"><Monitor size={18}/><span>OBS</span></Enter>
     {link(0)}
@@ -46,11 +46,12 @@ function CutVisual({ animate, t }: Visual) {
   </div>;
 }
 
-/** 3. The OBS browser source: badge and transition popup, drawn by the real renderer. */
+/** 3. The OBS browser source: badge and transition popup, drawn by the real renderer. Shows the
+ *  central 1440 × 810 of the 1920 × 1080 screen so both stay readable. */
 function OverlayFrame({ animate, lang }: Visual) {
   return <Enter animate={animate} className="welcome-frame">
     <div className="welcome-frame-scene"/>
-    <div className="welcome-frame-overlay"><OverlayVisual config={{ ...defaultOverlay, lang, motion: false, badgeSize: 'l', popupSize: 'xl' }} state="delayed" delay={30000} popup/></div>
+    <div className="welcome-frame-overlay"><OverlayVisual config={{ ...defaultOverlay, lang, motion: false, position: 'top-center', badgeSize: 'l', popupSize: 'xl' }} state="delayed" delay={30000} popup/></div>
   </Enter>;
 }
 
@@ -71,9 +72,9 @@ export function WelcomeIntro({ t, onComplete, onSetup }: { t: Translate; onCompl
   }, [step]);
   const lang = t('fr', 'en') as 'fr' | 'en';
   const slides = [
-    { title: t('Retardez votre stream sans toucher à votre clé', 'Delay your stream without sharing your key'), detail: t('Open-Delay se place entre OBS et votre plateforme. Votre clé reste dans OBS, et le délai effectif reste toujours visible.', 'Open-Delay sits between OBS and your platform. Your key stays in OBS, and the effective delay is always visible.'), Visual: FlowVisual },
-    { title: t('Coupez une erreur ou revenez au direct', 'Cut a mistake or jump to live'), detail: t('Couper retire les prochaines secondes différées avant leur diffusion. Panique abandonne tout le différé et revient au direct.', 'Cut removes the next delayed seconds before they air. Panic drops the whole delay and returns to live.'), Visual: CutVisual },
-    { title: t('Informez vos viewers automatiquement', 'Keep viewers informed automatically'), detail: t('Une source Navigateur dans OBS affiche le délai actif et les transitions.', 'A Browser source in OBS shows the active delay and the transitions.'), Visual: OverlayFrame },
+    { title: t('Retardez votre stream, gardez vos réglages OBS', 'Delay your stream, keep your OBS setup'), detail: t('Open-Delay se place entre OBS et votre plateforme. Pas besoin de ressaisir votre clé : elle reste dans OBS et transite par Open-Delay, sur votre PC, jusqu’à la plateforme. Le délai effectif reste visible.', 'Open-Delay sits between OBS and your platform. No need to re-enter your key: it stays in OBS and passes through Open-Delay, on your PC, to the platform. The effective delay stays visible.'), Visual: FlowVisual },
+    { title: t('Coupez une erreur ou revenez au direct', 'Cut a mistake or jump to live'), detail: t('Couper retire les prochaines secondes différées avant leur diffusion. Panique arrête aussitôt le différé et reprend le direct dès que le flux le permet, en quelques secondes au plus.', 'Cut removes the next delayed seconds before they air. Panic stops the delayed stream at once and returns to live as soon as the stream allows, within a few seconds.'), Visual: CutVisual },
+    { title: t('Informez vos spectateurs automatiquement', 'Keep viewers informed automatically'), detail: t('Une source Navigateur dans OBS affiche le délai actif et, en mode Overlay, les transitions.', 'A Browser source in OBS shows the active delay and, in Overlay mode, the transitions.'), Visual: OverlayFrame },
     { title: t('Pilotez sans quitter OBS', 'Control it without leaving OBS'), detail: t('Délai, Couper et Panique depuis le dock OBS, vos raccourcis ou le plugin Stream Deck.', 'Delay, Cut and Panic from the OBS dock, your shortcuts or the Stream Deck plugin.'), Visual: ControlVisual },
   ];
   const last = slides.length - 1;

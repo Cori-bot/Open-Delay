@@ -19,3 +19,5 @@
 /* LAN input switch in the panel heading (Setup › OBS on another PC). */
 .lan-head .toggle-row{min-height:0;margin-left:auto;padding:0;gap:10px;flex:none}
 .lan-head .toggle-row strong{font-size:12px;font-weight:550;color:var(--muted)}
+.lan-panel .lan-restart{display:grid;gap:8px;justify-items:start}.lan-panel .lan-restart p{margin:0;color:var(--warning);font-size:13px;line-height:1.5}
+@media(max-height:700px) and (min-width:721px){.lan-panel{gap:8px}.lan-panel p.lan-status{font-size:12.5px;line-height:1.45}}

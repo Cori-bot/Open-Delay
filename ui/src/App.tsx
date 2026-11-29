@@ -1,7 +1,7 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { Fragment, lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { MotionConfig } from 'motion/react';
 import type { CSSProperties, FormEvent, ReactNode } from 'react';
-import { api, applyDesktopPreferences, editPreferences, isDesktop, openStreamDeckPluginDownload, retryService } from './api';
+import { api, applyDesktopPreferences, editPreferences, isDesktop, openStreamDeckPluginDownload, retryService, streamDeckReleasesUrl } from './api';
 import { useEngine } from './useEngine';
 import { EngineResources, TwitchIngestPicker } from './components/Resources';
 import { useUpdates } from './useUpdates';
@@ -62,7 +62,8 @@ function Copy({ value, t }: { value: string; t: Translate }) {
   if (value.includes(':0/')) return <p className="muted">{t('Connectez le moteur pour obtenir l’adresse attribuée.', 'Connect the engine to get the allocated address.')}</p>;
   const shown = secretAt < 0 || revealed ? value : `${value.slice(0, secretAt + 1)}${SECRET_MASK}`;
   const reveal = revealed ? t('Masquer le secret', 'Hide the secret') : t('Afficher le secret', 'Show the secret');
-  return <div className="copy-field"><code>{shown}</code>{secretAt >= 0 && <button type="button" className="icon-button" aria-label={reveal} title={reveal} onClick={() => setRevealedValue(revealed ? null : value)}><Icon name={revealed ? 'hide' : 'show'}/></button>}<button type="button" className="icon-button" aria-label={t('Copier', 'Copy')} title={t('Copier', 'Copy')} onClick={() => { void navigator.clipboard.writeText(value).then(() => { setFeedback({ value, state: 'copied' }); notify.success(t('Adresse copiée', 'Address copied')); clearTimeout(timer.current); timer.current = setTimeout(() => setFeedback(null), 2200); }).catch(() => { clearTimeout(timer.current); setFeedback({ value, state: 'failed' }); setRevealedValue(value); }); }}><Icon name={state === 'copied' ? 'check' : 'copy'}/></button>{state !== 'idle' && <span role="status" className="copy-feedback">{state === 'copied' ? t('Copié', 'Copied') : t('Sélectionnez le texte pour copier', 'Select the text to copy')}</span>}</div>;
+  // Long addresses wrap after a "/" rather than in the middle of a path.
+  return <div className="copy-field"><code>{shown.split('/').map((part, index, parts) => <Fragment key={index}>{part}{index < parts.length - 1 && <>/<wbr/></>}</Fragment>)}</code>{secretAt >= 0 && <button type="button" className="icon-button" aria-label={reveal} title={reveal} onClick={() => setRevealedValue(revealed ? null : value)}><Icon name={revealed ? 'hide' : 'show'}/></button>}<button type="button" className="icon-button" aria-label={t('Copier', 'Copy')} title={t('Copier', 'Copy')} onClick={() => { void navigator.clipboard.writeText(value).then(() => { setFeedback({ value, state: 'copied' }); notify.success(t('Adresse copiée', 'Address copied')); clearTimeout(timer.current); timer.current = setTimeout(() => setFeedback(null), 2200); }).catch(() => { clearTimeout(timer.current); setFeedback({ value, state: 'failed' }); setRevealedValue(value); }); }}><Icon name={state === 'copied' ? 'check' : 'copy'}/></button>{state !== 'idle' && <span role="status" className="copy-feedback">{state === 'copied' ? t('Copié', 'Copied') : t('Sélectionnez le texte pour copier', 'Select the text to copy')}</span>}</div>;
 }
 function StatePill({ route, t }: { route?: RouteStatus; t: Translate }) {
   const state = routeStateKey(route);
@@ -143,7 +144,7 @@ export function App() {
         {!engine.status && isDesktop() && <Panel title={t('Connexion au moteur', 'Engine connection')}><p>{t('Attribuer automatiquement deux ports libres sans toucher aux autres applications.', 'Automatically allocate two free ports without touching other applications.')}</p><button className="button secondary" onClick={() => void retryService(0, 0).then(engine.reconnect).catch(cause => engine.setError(describeError(cause)))}>{t('Relancer avec des ports libres', 'Retry with free ports')}</button></Panel>}
         {routeStates.filter(route => route.error).map(route => <div className="error-banner" role="alert" key={route.id}><Icon name="warn"/><div><strong>{engine.routes.find(item => item.id === route.id)?.name ?? route.id}</strong><p>{route.error}</p></div></div>)}
         <div key={page} className="page-view">
-          {page === 'dashboard' && <Dashboard engine={engine} t={t} navigate={navigate}/>}
+          {page === 'dashboard' && <Dashboard engine={engine} t={t} navigate={navigate} startSetup={() => setSetupOpen(true)}/>}
           {page === 'routes' && <Routes engine={engine} t={t}/>}
           {page === 'overlay' && <OverlayEditor tab={tabs.overlay} setTab={selectTab} onDirtyChange={setHasUnsavedChanges} t={t} lang={lang} routes={engine.routes} status={engine.transportError ? null : engine.status} port={apiPort}/>}
           {page === 'streamdeck' && <StreamDeck t={t} port={apiPort}/>}
@@ -159,7 +160,7 @@ export function App() {
     {showOnboarding && <Onboarding engine={engine} t={t} close={() => { setSetupOpen(false); setDismissedOnboarding(true); }}/>}
   </div></MotionConfig>;
 }
-function Dashboard({ engine, t, navigate }: { engine: Engine; t: Translate; navigate: Navigate }) {
+function Dashboard({ engine, t, navigate, startSetup }: { engine: Engine; t: Translate; navigate: Navigate; startSetup: () => void }) {
   const { status, busy, run } = engine;
   const [seconds, setSeconds] = useState(30);
   const grouped = groupRoutes(status, engine.routes);
@@ -180,7 +181,7 @@ function Dashboard({ engine, t, navigate }: { engine: Engine; t: Translate; navi
   const resources = <EngineResources t={t} lang={t('fr', 'en') as Language}/>;
   return <div className="dashboard-page">
     <div className="page-title"><h1>{t('Contrôle du direct', 'Live control')}</h1><button className="text-button" onClick={() => navigate('setup')}>{t('Configurer mon stream', 'Set up my stream')}<Icon name="arrow" size={16}/></button></div>
-    {firstRun && <QuickStart available={!!status} t={t} configure={() => navigate('setup', 'assistant')}/>}
+    {firstRun && <QuickStart available={!!status} t={t} configure={startSetup}/>}
     <section className="delay-stage" aria-labelledby="stage-title">
       <div className="stage-heading"><div className="stage-title"><h2 id="stage-title">{t('Signal de sortie', 'Output signal')}</h2><span role="status" className={`signal-indicator ${issue ? 'warning' : disconnected ? '' : 'online'}`}><span className="status-dot"/>{signalState}</span><p className="command-scope">{t(`Groupe · ${connected.length}/${grouped.length} connectée(s)`, `Group · ${connected.length}/${grouped.length} connected`)}</p></div><Tip align="end" text={<><b>{t('Revenir au direct', 'Go live')}</b>{t('Retour au direct en douceur : le différé continue jusqu’à la prochaine image clé du direct, puis la sortie bascule. Les secondes encore en attente sont sautées. Annule aussi une préparation en cours.', 'Smooth return to live: the delayed output continues until the next live keyframe, then switches. Seconds still waiting are skipped. Also cancels a pending preparation.')}<small>{t('Pour ne plus rien diffuser du différé, même une seconde, utilisez Panique.', 'To stop sending delayed content at once, use Panic.')}</small></>}>{tip => <button className="button secondary go-live-button" aria-describedby={tip} disabled={disconnected} onClick={() => void run({ action: 'go_live' })}>{t('Revenir au direct', 'Go live')}</button>}</Tip></div>
       <div className="stage-readout">
@@ -227,8 +228,11 @@ function Routes({ engine, t }: { engine: Engine; t: Translate }) {
 function Toggle({ checked, change, label, detail, disabled = false }: { checked: boolean; change: (value: boolean) => void; label: string; detail?: string; disabled?: boolean }) { return <label className="toggle-row"><span><strong>{label}</strong>{detail && <small>{detail}</small>}</span><input type="checkbox" checked={checked} disabled={disabled} onChange={event => change(event.target.checked)}/><span aria-hidden="true" className="toggle-track"/></label>; }
 function StreamDeckDownload({ t }: { t: Translate }) {
   const [failed, setFailed] = useState(false);
+  const label = <><Icon name="download"/>{t('Télécharger le plugin', 'Download the plugin')}</>;
+  // Outside the desktop app (OBS dock, browser) a real link: it opens even where scripted pop-ups are blocked.
+  if (!isDesktop()) return <div className="deck-download"><a className="button primary" href={streamDeckReleasesUrl} target="_blank" rel="noopener noreferrer">{label}</a></div>;
   return <div className="deck-download">
-    <button className="button primary" onClick={() => { setFailed(false); void openStreamDeckPluginDownload().catch(() => setFailed(true)); }}><Icon name="download"/>{t('Télécharger le plugin', 'Download the plugin')}</button>
+    <button className="button primary" onClick={() => { setFailed(false); void openStreamDeckPluginDownload().catch(() => setFailed(true)); }}>{label}</button>
     {failed && <p className="muted" role="alert">{t('Le navigateur ne s’est pas ouvert. Téléchargez le fichier .streamDeckPlugin depuis la page Releases d’Open-Delay sur GitHub.', 'The browser did not open. Download the .streamDeckPlugin file from the Open-Delay Releases page on GitHub.')}</p>}
   </div>;
 }
@@ -239,6 +243,7 @@ function Setup({ engine, t, tab, setTab, start, replayIntro }: { engine: Engine;
   const [selectedId, setSelectedId] = useState('');
   // Kept here so the chosen LAN interface survives a trip to another Setup tab.
   const [lanChoice, setLanChoice] = useState(0);
+  const [lanRestart, setLanRestart] = useState(false);
   const enabledRoutes = engine.routes.filter(value => value.enabled);
   const route = enabledRoutes.find(value => value.id === selectedId) ?? enabledRoutes.find(value => value.include_in_group) ?? enabledRoutes[0];
   const port = engine.status?.endpoints?.rtmp_port ?? 0; const apiPort = engine.status?.endpoints ? Number(new URL(engine.status.endpoints.api_base).port) : 0;
@@ -247,30 +252,45 @@ function Setup({ engine, t, tab, setTab, start, replayIntro }: { engine: Engine;
       {current === 'assistant' && <><div className="setup-grid"><Panel className="setup-hero"><span className="setup-art" aria-hidden="true"><BrandMark size={40}/></span><h2>{t('Assistant de configuration', 'Setup assistant')}</h2><p>{t('OBS Studio ou Streamlabs, une destination et votre premier délai.', 'OBS Studio or Streamlabs, a destination and your first delay.')}</p><div className="setup-hero-actions"><button className="button primary" onClick={start}>{t('Ouvrir l’assistant', 'Open setup assistant')}<Icon name="arrow" size={16}/></button><button className="button secondary" onClick={replayIntro}>{t('Revoir la présentation', 'Replay introduction')}</button></div></Panel><Panel title="OBS Studio / Streamlabs">{route && <label className="setup-destination-field">{t('Destination à relier', 'Output to connect')}<SelectField label={t('Destination à relier', 'Output to connect')} value={route.id} options={enabledRoutes.map(value => ({ value: value.id, label: value.name }))} onChange={setSelectedId}/></label>}<ol className="plain-steps"><li>{t('Ouvrez Paramètres → Stream → Serveur personnalisé.', 'Open Settings → Stream → Custom server.')}</li><li>{t('Remplacez uniquement le serveur par l’adresse locale ci-dessous.', 'Replace only the server with the local address below.')}</li><li>{t('Conservez la clé de votre plateforme dans OBS/Streamlabs.', 'Keep your platform stream key in OBS/Streamlabs.')}</li><li>{t('Démarrez le stream. Le statut de la route doit passer à DIRECT.', 'Start streaming. The route status should change to LIVE.')}</li></ol>{route ? <Copy value={`rtmp://127.0.0.1:${port}/${route.local_app}`} t={t}/> : <p className="muted">{t('Configurez une destination dans l’assistant pour obtenir votre adresse OBS.', 'Set up an output in the assistant to get your OBS address.')}</p>}</Panel></div>
         <div className="info-note"><Icon name="warn"/><p>{t('Un délai ne remplace pas un arrêt d’urgence. Testez votre sortie avant un stream public et vérifiez toujours le délai effectif.', 'A delay does not replace an emergency stop. Test your output before a public stream and always check the effective delay.')}</p></div></>}
       {current === 'dock' && <Panel className="setup-dock" title={t('Dock OBS', 'OBS dock')}><p>{t('Dans OBS : Docks → Docks de navigateur personnalisés. Nommez le dock Open-Delay et collez cette adresse.', 'In OBS: Docks → Custom Browser Docks. Name the dock Open-Delay and paste this address.')}</p><Copy value={`http://127.0.0.1:${apiPort}/?page=dashboard`} t={t}/><p className="muted">{t('Les raccourcis du navigateur fonctionnent seulement lorsque le dock a le focus.', 'Browser shortcuts work only while the dock has focus.')}</p></Panel>}
-      {current === 'lan' && <LanSetup engine={engine} t={t} choice={lanChoice} setChoice={setLanChoice}/>}
+      {current === 'lan' && <LanSetup engine={engine} t={t} choice={lanChoice} setChoice={setLanChoice} restartPending={lanRestart} setRestartPending={setLanRestart}/>}
     </TabPanel>
   </>;
 }
 /** C-6: OBS on another PC. LAN addresses only while LAN input is saved as on; nothing LAN is read otherwise. */
-function LanSetup({ engine, t, choice, setChoice }: { engine: Engine; t: Translate; choice: number; setChoice: (index: number) => void }) {
+function LanSetup({ engine, t, choice, setChoice, restartPending, setRestartPending }: { engine: Engine; t: Translate; choice: number; setChoice: (index: number) => void; restartPending: boolean; setRestartPending: (pending: boolean) => void }) {
   const lanWanted = !!engine.preferences?.lan_ingest;
   const lan = useLan(lanWanted, `${engine.status?.endpoints?.rtmp_port ?? 0}|${engine.status?.instance_id ?? ''}|${engine.routes.map(route => `${route.id}:${route.local_app}:${route.enabled}`).join(',')}`);
   // Saved at once, like the language switch: other windows and the Settings draft follow the engine.
   const [saving, setSaving] = useState(false);
   const streaming = !!engine.status?.is_connected;
+  const desktop = isDesktop();
+  const restart = async (apiPort: number, rtmpPort: number) => {
+    // The RTMP listener moves to every interface (or back) only when the engine restarts.
+    try { await retryService(apiPort, rtmpPort); setRestartPending(false); await engine.reconnect(); }
+    catch (cause) { setRestartPending(true); engine.setError(describeError(cause)); }
+  };
   const setLanIngest = async (value: boolean) => {
     setSaving(true);
     try {
       const result = await editPreferences(current => ({ ...current, lan_ingest: value }));
-      // The RTMP listener moves to every interface (or back): the desktop app restarts its engine.
-      if (result.restart_required && isDesktop()) { await retryService(result.preferences.api_port, result.preferences.rtmp_port); await engine.reconnect(); }
-      else await engine.refresh();
+      if (result.restart_required && desktop) await restart(result.preferences.api_port, result.preferences.rtmp_port);
+      else { setRestartPending(result.restart_required); await engine.refresh(); }
     } catch (cause) { engine.setError(describeError(cause)); } finally { setSaving(false); }
   };
-  const toggle = (compact: boolean) => <Toggle checked={lanWanted} disabled={saving || streaming} change={value => void setLanIngest(value)} label={compact ? t('Entrée LAN', 'LAN input') : t('Autoriser l’entrée RTMP depuis le réseau local', 'Allow RTMP input from the local network')} detail={compact ? undefined : streaming ? t('Arrêtez le stream pour modifier ce réglage.', 'Stop streaming to change this setting.') : t('Le moteur redémarre pour appliquer ce réglage.', 'The engine restarts to apply this setting.')}/>;
-  if (!lanWanted) return <Panel className="setup-dock lan-off" title={t('OBS sur un autre PC', 'OBS on another PC')}><p>{t('Pour un OBS installé sur un autre PC du même réseau local. Seule l’entrée média est ouverte au réseau, protégée par un secret ; le contrôle, le dock et l’overlay restent sur cet ordinateur.', 'For OBS running on another PC of the same local network. Only media input is opened to the network, protected by a secret; control, the dock and the overlay stay on this computer.')}</p>{toggle(false)}</Panel>;
-  const urls = engine.routes.filter(route => route.enabled).map(route => { const list = lan.info?.enabled ? lan.info.routes.find(item => item.id === route.id)?.urls : undefined; return { route, url: list?.length ? list[Math.min(choice, list.length - 1)] : undefined }; }).filter(item => item.url);
-  return <div className="lan-layout"><LanPanel t={t} lan={lan} selected={choice} select={setChoice} control={toggle(true)}/>{urls.length > 0 && <Panel className="lan-routes" title={t('Adresses LAN des destinations', 'Destination LAN addresses')}><p>{t('À coller comme serveur dans l’OBS de l’autre PC. Clé de stream inchangée.', 'Paste as the server in OBS on the other PC. Stream key unchanged.')}</p><div className="lan-route-list">{urls.map(({ route, url }) => <div className="route-lan" key={route.id}><span>{route.name}</span><Copy value={url ?? ''} t={t}/></div>)}</div></Panel>}</div>;
+  const restartLabel = desktop ? t('Redémarrer le moteur', 'Restart the engine') : '';
+  // One switch, always at the same place in the panel heading, so keyboard focus survives a toggle.
+  const control = <Toggle checked={lanWanted} disabled={saving || streaming || !engine.preferences} change={value => void setLanIngest(value)} label={t('Entrée LAN', 'LAN input')}/>;
+  const notice = streaming
+    ? <p className="lan-status warning" role="status">{t('Arrêtez le stream pour modifier ce réglage.', 'Stop streaming to change this setting.')}</p>
+    : restartPending
+      ? <div className="lan-status warning lan-restart" role="status"><p>{lanWanted
+          ? t('Réglage enregistré. Redémarrez le moteur pour ouvrir l’entrée au réseau local.', 'Setting saved. Restart the engine to open the input to the local network.')
+          : t('Entrée LAN désactivée, mais le port reste ouvert au réseau local jusqu’au redémarrage du moteur. Redémarrez-le hors stream.', 'LAN input turned off, but the port stays open to the local network until the engine restarts. Restart it while not streaming.')}</p>
+        {desktop && engine.preferences && <button type="button" className="button secondary" disabled={saving} onClick={() => { setSaving(true); void restart(engine.preferences!.api_port, engine.preferences!.rtmp_port).finally(() => setSaving(false)); }}>{restartLabel}</button>}</div>
+      : undefined;
+  const off = <p className="lan-status">{t('Pour un OBS installé sur un autre PC du même réseau local. Seule l’entrée média est ouverte au réseau, protégée par un secret ; le contrôle, le dock et l’overlay restent sur cet ordinateur.', 'For OBS running on another PC of the same local network. Only media input is opened to the network, protected by a secret; control, the dock and the overlay stay on this computer.')}{desktop ? ` ${t('Le moteur redémarre pour appliquer ce réglage.', 'The engine restarts to apply this setting.')}` : ` ${t('Redémarrez ensuite le moteur pour l’appliquer.', 'Then restart the engine to apply it.')}`}</p>;
+  const urls = lanWanted ? engine.routes.filter(route => route.enabled).map(route => { const list = lan.info?.enabled ? lan.info.routes.find(item => item.id === route.id)?.urls : undefined; return { route, url: list?.length ? list[Math.min(choice, list.length - 1)] : undefined }; }).filter(item => item.url) : [];
+  return <div className="lan-layout"><LanPanel t={t} lan={lan} selected={choice} select={setChoice} control={control} notice={notice} off={lanWanted ? undefined : off}/>{urls.length > 0 && <Panel className="lan-routes" title={t('Adresses LAN des destinations', 'Destination LAN addresses')}><p>{t('À coller comme serveur dans l’OBS de l’autre PC. Clé de stream inchangée.', 'Paste as the server in OBS on the other PC. Stream key unchanged.')}</p><div className="lan-route-list">{urls.map(({ route, url }) => <div className="route-lan" key={route.id}><span>{route.name}</span><Copy value={url ?? ''} t={t}/></div>)}</div></Panel>}</div>;
 }
 const settingsTabs = ['general', 'shortcuts', 'network', 'updates'] as const;
 const portKeys = ['rtmp_port', 'api_port'] as const;

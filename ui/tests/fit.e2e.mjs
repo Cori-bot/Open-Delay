@@ -15,7 +15,7 @@ const twoRoutes = [
 const manyRoutes = Array.from({ length: 32 }, (_, index) => ({ id: `out${index}`, name: `Sortie ${index + 1}`, platform: index % 2 ? 'youtube' : 'twitch', local_app: `out${index}`, upstream_url: 'rtmp://a.rtmp.youtube.com/live2', enabled: true, include_in_group: true }));
 const addresses = Array.from({ length: 6 }, (_, index) => ({ ip: `192.168.${index}.20`, interface: `Ethernet ${index + 1}` }));
 const lan = list => ({ enabled: true, configured: true, restart_required: false, rtmp_port: 49155, addresses, routes: list.map(route => ({ id: route.id, name: route.name, platform: route.platform, enabled: true, url: `rtmp://${addresses[0].ip}:49155/${route.local_app}~secret`, urls: addresses.map(address => `rtmp://${address.ip}:49155/${route.local_app}~secret`) })) });
-const scenarios = [{ name: 'base', routes: twoRoutes, pages: ['dashboard', 'routes', 'overlay', 'streamdeck', 'setup', 'help', 'settings'] }, { name: '32 sorties', routes: manyRoutes, lan: true, pages: ['dashboard', 'routes', 'setup'] }, { name: 'sans sortie', routes: [], pages: ['dashboard', 'routes', 'setup'] }];
+const scenarios = [{ name: 'base', routes: twoRoutes, pages: ['dashboard', 'routes', 'overlay', 'streamdeck', 'setup', 'help', 'settings'] }, { name: '32 sorties', routes: manyRoutes, lan: true, pages: ['dashboard', 'routes', 'setup'] }, { name: 'sans sortie', routes: [], pages: ['dashboard', 'routes', 'setup'] }, { name: 'OBS arrêté', routes: twoRoutes, offline: true, pages: ['dashboard'] }];
 const runtime = id => ({ id, is_connected: true, generation: 1, transport_state: 'connected', effective_mode: 'instant_delayed', desired_delay_ms: 30000, effective_delay_ms: 30000, buffer: { fill_ms: 60000, target_ms: 60000, ready: true, degraded: false, size_bytes: 5000000 }, bytes_received: 10000000, bytes_sent: 9000000, error: null, warnings: id === 'youtube' ? [{ code: 'keyframe_interval', severity: 'error', detail: 'Keyframe interval up to 6000 ms' }] : [] });
 const metrics = { process: { cpu_percent: 0.3, cpu_window_ms: 10000, logical_cores: 8, working_set_bytes: 14680064 }, history: { used_bytes: 1288490189, capacity_bytes: 2147483648, write_queue_bytes: 0, write_queue_limit_bytes: 67108864 } };
 const sizes = [{ width: 1100, height: 820 }, { width: 960, height: 640 }];
@@ -40,7 +40,7 @@ try {
       if (url.pathname.endsWith('/session')) data = { token: 'isolated-test' };
       else if (url.pathname.endsWith('/events')) return request.fulfill({ status: 503, body: 'unavailable' });
       else if (url.pathname.endsWith('/overlay-control')) data = { config: null, revision: 0, source_recent: false, test: null };
-      else if (url.pathname.endsWith('/status')) data = { sequence: 1, version: '0.3.0', mode: 'instant', effective_mode: 'instant_delayed', is_connected: true, desired_delay_ms: 30000, effective_delay_ms: 30000, transition_in_progress: false, overlay_hidden: false, routes: routes.map(item => runtime(item.id)), preferences: { ...prefs, language: lang }, endpoints: { api_base: origin, rtmp_port: 49155 } };
+      else if (url.pathname.endsWith('/status')) data = { sequence: 1, version: '0.3.0', mode: 'instant', effective_mode: 'instant_delayed', is_connected: !scenario.offline, desired_delay_ms: 30000, effective_delay_ms: 30000, transition_in_progress: false, overlay_hidden: false, routes: routes.map(item => scenario.offline ? { ...runtime(item.id), is_connected: false, transport_state: 'disconnected', effective_mode: 'live', effective_delay_ms: 0, warnings: [] } : runtime(item.id)), preferences: { ...prefs, language: lang }, endpoints: { api_base: origin, rtmp_port: 49155 } };
       else if (url.pathname.endsWith('/routes')) data = { routes };
       else if (url.pathname.endsWith('/metrics')) data = metrics;
       else if (url.pathname.endsWith('/preferences')) data = { ...prefs, language: lang };
@@ -72,6 +72,7 @@ try {
       await page.locator('main h1').waitFor();
       if (current === 'dashboard') await page.locator('.engine-resources').waitFor({ timeout: 4000 });
       if (current === 'streamdeck') await page.locator('.deck-download').waitFor();
+      if (current === 'dashboard' && scenario.offline) await page.locator('.outputs-hint').waitFor();
       if (current === 'overlay') await page.locator('.overlay-apply-bar button:not([disabled]), .overlay-apply-bar').first().waitFor();
       const tablists = page.locator('main [role=tablist]');
       const lists = await tablists.count();

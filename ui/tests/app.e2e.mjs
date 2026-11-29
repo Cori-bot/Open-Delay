@@ -513,13 +513,11 @@ try {
       await page.goto(`${origin}/?page=setup`);
       await page.getByText('Set up an output in the assistant to get your OBS address.', {exact:true}).waitFor();
       assert.equal(await page.getByRole('combobox', {name:'Output to connect',exact:true}).count(), 0);
-      // The quick start only shows while no output is configured, and leads to the setup assistant.
+      // The quick start only shows while no output is configured, and opens the setup assistant itself.
       status.routes=[];
       await page.goto(`${origin}/?page=dashboard`);
       await page.getByRole('button',{name:'Open the setup assistant',exact:true}).click();
-      await page.waitForFunction(()=>document.activeElement?.id==='main');
-      assert.match(await page.locator('main h1').innerText(), /Setup/);
-      assert.equal(await page.getByRole('tab',{name:'Assistant',exact:true}).getAttribute('aria-selected'), 'true');
+      await page.locator('.onboarding').waitFor();
       configuredRoutes = [route];
       status.routes=[{...runtime,is_connected:false,transport_state:'disconnected',error:null}];
       await page.goto(`${origin}/?page=dashboard`);
@@ -676,6 +674,7 @@ try {
       const label = `${lang}/${width}/${scenario}`;
       assert.match(await panel.innerText(), lang === 'fr' ? /OBS sur un autre PC/ : /OBS on another PC/, label);
       // The LAN input switch lives in this tab (no detour through Settings).
+      await panel.locator('.lan-head input:checked').waitFor();
       assert.equal(await panel.getByRole('checkbox', {name: fr ? 'Entrée LAN' : 'LAN input', exact:true}).isChecked(), true, label);
       const regenerate = panel.getByRole('button',{name:lang === 'fr' ? 'Régénérer le secret LAN' : 'Regenerate the LAN secret'});
       if (scenario === 'none') {

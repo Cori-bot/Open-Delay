@@ -310,14 +310,17 @@ code, pre { font-family: ui-monospace, Consolas, monospace; }
   .page-title { margin-bottom: 12px; }
   .delay-stage { padding: 14px 20px; }
   .stage-heading { margin-bottom: 10px; padding-bottom: 10px; }
-  .delay-number { font-size: 54px; }
   .delay-controls { margin-top: 12px; }
   .cut-controls { margin-top: 10px; padding-top: 10px; }
   .outputs { margin-top: 12px; }
   .dashboard-page > .outputs { min-height: 110px; }
   .delay-number { font-size: 44px; }
   .presets button, .stepper { min-height: 40px; }
-  .presets button { padding-block: 4px; }
+  /* Number above its label: COURT / MOYEN no longer touch the button edge, and the apply button stays on one line. */
+  .presets { flex-basis: 300px; gap: 6px; }
+  .presets button { flex-direction: column; justify-content: center; gap: 1px; padding: 3px 6px; text-align: center; }
+  .presets strong { font-size: 16px; line-height: 1.1; }
+  .custom-delay > .button { white-space: nowrap; padding-inline: 12px; }
   .panel { padding: 18px; }
   /* Stream Deck: same keys, less air around the device. */
   .deck-preview { padding: 14px 16px; }

@@ -62,7 +62,7 @@
 .overlay-settings-pane .theme-swatch { height: 34px; }
 .overlay-settings-pane .theme-picker button { gap: 5px; padding: 6px; }
 .overlay-settings-pane .color-picker-sample { gap: 6px; padding: 9px 10px; }
-.overlay-settings-pane .color-picker button { width: 24px; height: 24px; }
+.overlay-settings-pane .color-picker-sample button { width: 24px; height: 24px; }
 .overlay-settings-pane .color-picker-note { margin-top: 6px; }
 .tab-panel.overlay-settings-pane label:not(.toggle-row) { gap: 6px; margin: 8px 0; }
 .overlay-settings-pane .form-columns { gap: 12px; }
@@ -96,7 +96,7 @@
   .overlay-preview-tools { flex-wrap: wrap; justify-content: flex-start; }
   .overlay-preview-modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .overlay-settings-pane .color-picker-sample { gap: 5px; }
-  .overlay-settings-pane .color-picker button { width: 21px; height: 21px; }
+  .overlay-settings-pane .color-picker-sample button { width: 21px; height: 21px; }
   .overlay-live-tests { margin-top: 10px; padding: 10px 12px; }
   .overlay-legacy { margin-top: 8px; padding-top: 8px; }
   .overlay-settings-nav [role=tab] { min-height: 32px; }
@@ -113,3 +113,4 @@
   .overlay-preview-modes { margin: 8px 0 6px; }
   .overlay-preview-modes button { min-height: 30px; padding: 5px; }
 }
+.info-tip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
