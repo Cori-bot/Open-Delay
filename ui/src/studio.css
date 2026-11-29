@@ -314,3 +314,6 @@ code, pre { font-family: ui-monospace, Consolas, monospace; }
   .outputs { margin-top: 12px; }
   .panel { padding: 18px; }
 }
+
+.deck-download { display: grid; gap: 8px; justify-items: start; margin-top: 10px; }
+.deck-download .button { display: inline-flex; align-items: center; gap: 8px; }

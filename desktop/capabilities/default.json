@@ -12,6 +12,7 @@
     "allow-apply-desktop-preferences",
     "allow-update-status",
     "allow-check-update",
-    "allow-install-update"
+    "allow-install-update",
+    "allow-open-streamdeck-plugin-download"
   ]
 }

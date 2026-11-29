@@ -15,6 +15,7 @@ tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-updater = "~2.14.1"
 tauri-plugin-notification = "2"
+tauri-plugin-opener = "2"
 open-delay-service = { path = "../crates/service" }
 open-delay-core = { path = "../crates/core" }
 serde = { version = "1", features = ["derive"] }
