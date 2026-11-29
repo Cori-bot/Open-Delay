@@ -3,13 +3,15 @@ import { useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useReducedMotion } from 'motion/react';
 import { AppIcon } from './AppIcon';
+import { BrandMark } from './Brand';
 
 /**
  * Centred dialog. Escape, the close button and the backdrop play a short exit
  * before `close` runs (at once with reduced motion). `dismissible={false}` keeps
- * it open meanwhile, e.g. while a save is running.
+ * it open meanwhile, e.g. while a save is running. `brand` puts the Open-Delay mark
+ * before the title (welcome and setup dialogs); the accessible name stays the title.
  */
-export function Modal({ title, children, close, closeLabel, footer, dismissible = true }: { title: string; children: ReactNode; close: () => void; closeLabel: string; footer?: ReactNode; dismissible?: boolean }) {
+export function Modal({ title, children, close, closeLabel, footer, dismissible = true, brand = false }: { title: string; children: ReactNode; close: () => void; closeLabel: string; footer?: ReactNode; dismissible?: boolean; brand?: boolean }) {
   const [open, setOpen] = useState(true);
   const reduceMotion = useReducedMotion();
   const closed = useRef(false);
@@ -21,7 +23,7 @@ export function Modal({ title, children, close, closeLabel, footer, dismissible 
         <Dialog.Backdrop className="dialog-backdrop" />
         <Dialog.Popup className="dialog" aria-describedby={undefined}>
           <div className="dialog-head">
-            <Dialog.Title>{title}</Dialog.Title>
+            <Dialog.Title className={brand ? 'dialog-title-brand' : undefined}>{brand && <BrandMark size={18}/>}{title}</Dialog.Title>
             <Dialog.Close className="icon-button" aria-label={closeLabel} disabled={!dismissible}>
               <AppIcon name="close" />
             </Dialog.Close>

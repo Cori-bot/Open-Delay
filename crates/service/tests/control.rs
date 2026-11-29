@@ -1159,6 +1159,48 @@ async fn served_pages_carry_a_content_security_policy() {
     }
 }
 
+#[tokio::test]
+async fn ui_views_are_served_with_ok_status() {
+    // OBS docks and browser sources load these addresses: they must answer 200, not a
+    // 404 page that happens to carry index.html. Unknown paths keep the 404 fallback.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("index.html"),
+        "<!doctype html><title>open-delay-index</title>",
+    )
+    .unwrap();
+    let service = local_service(dir.path());
+    for path in [
+        "/",
+        "/dock",
+        "/dock/",
+        "/overlay",
+        "/overlay?managed=true",
+        "/?page=dashboard",
+    ] {
+        let response = api::router(service.clone())
+            .oneshot(request(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(
+            response.headers()["Content-Security-Policy"],
+            SERVED_CSP,
+            "{path}"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            String::from_utf8_lossy(&body).contains("open-delay-index"),
+            "{path}"
+        );
+    }
+    let missing = api::router(service)
+        .oneshot(request("/missing-page").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
 async fn json_body(response: axum::response::Response) -> serde_json::Value {
     serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
 }

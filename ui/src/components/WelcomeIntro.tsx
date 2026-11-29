@@ -81,7 +81,7 @@ export function WelcomeIntro({ t, onComplete, onSetup }: { t: Translate; onCompl
   const slide = slides[step];
   const transition = { duration: animate ? motionTokens.duration.normal : motionTokens.duration.fast, ease: motionTokens.easing.smooth };
 
-  return <Modal closeLabel={t('Fermer', 'Close')} title={t('Bienvenue dans Open-Delay', 'Welcome to Open-Delay')} close={onComplete} footer={<>
+  return <Modal brand closeLabel={t('Fermer', 'Close')} title={t('Bienvenue dans Open-Delay', 'Welcome to Open-Delay')} close={onComplete} footer={<>
         <div className="welcome-navigation">
           <ol aria-label={t('Présentation en quatre écrans', 'Four-screen introduction')}>{slides.map((item, index) => <li key={item.title}><button type="button" aria-label={`${index + 1} / ${slides.length} · ${item.title}`} aria-current={index === step ? 'step' : undefined} onClick={() => setStep(index)}><span/></button></li>)}</ol>
           <div className="welcome-actions">{step > 0 && <button className="button quiet" type="button" aria-label={t('Précédent', 'Back')} onClick={() => setStep(value => value - 1)}><ArrowLeft size={17}/></button>}<button type="button" className="button primary" onClick={() => step === last ? (onSetup ?? onComplete)() : setStep(value => value + 1)}>{step === last ? t('Configurer mon stream', 'Set up my stream') : t('Découvrir la suite', 'Keep exploring')}<ArrowRight size={17}/></button></div>

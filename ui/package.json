@@ -16,7 +16,8 @@
     "test:ux:live": "node tests/ux-live.e2e.mjs",
     "test:updates": "node tests/updates.e2e.mjs",
     "test:app": "node tests/app.e2e.mjs",
-    "test:fit": "node tests/fit.e2e.mjs"
+    "test:fit": "node tests/fit.e2e.mjs",
+    "test:dock": "node tests/dock.e2e.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
