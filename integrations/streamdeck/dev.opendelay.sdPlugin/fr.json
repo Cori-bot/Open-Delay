@@ -1,0 +1,29 @@
+{
+  "Name": "Open-Delay",
+  "Description": "Pilotez le moteur de délai Open-Delay installé sur ce PC.",
+  "dev.opendelay.setdelay": {
+    "Name": "Régler le délai",
+    "Tooltip": "Prépare puis applique un délai ; 0 revient au direct."
+  },
+  "dev.opendelay.golive": {
+    "Name": "Revenir au direct",
+    "Tooltip": "Annule la préparation et revient au direct."
+  },
+  "dev.opendelay.toggle": {
+    "Name": "Activer/couper le délai",
+    "Tooltip": "Active ou coupe le délai choisi."
+  },
+  "dev.opendelay.status": {
+    "Name": "État",
+    "Tooltip": "Affiche l’état réel des sorties."
+  },
+  "dev.opendelay.dump": {
+    "Name": "Couper",
+    "Tooltip": "Coupe les N prochaines secondes du différé (jamais diffusées)."
+  },
+  "dev.opendelay.panic": {
+    "Name": "Panique",
+    "Tooltip": "Revient au direct tout de suite sans plus rien diffuser du différé."
+  },
+  "Localization": {}
+}

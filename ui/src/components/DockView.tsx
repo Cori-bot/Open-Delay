@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
+import type { MouseEvent } from 'react';
 import { MotionConfig } from 'motion/react';
 import { useEngine } from '../useEngine';
-import { isChosenDelay } from '../engineLogic';
+import { api } from '../api';
+import { isChosenDelay, routeStateKey } from '../engineLogic';
 import { delayCommand, liveStateLabel, summarizeLive } from '../liveControl';
 import type { Language } from '../types';
 import { AppIcon as Icon } from './AppIcon';
@@ -12,6 +14,7 @@ import { ModeSwitch } from './ModeSwitch';
 import './DockView.css';
 
 const presets = [15, 30, 60];
+const FULL_APP = '/?page=dashboard&full=1';
 
 /**
  * OBS browser dock (`/dock`). A dock has no minimum size, so this is a separate, minimal
@@ -38,6 +41,25 @@ export function DockView() {
   }, [engine.preferences?.language]);
   useEffect(() => { document.documentElement.lang = lang; document.title = 'Open-Delay · Dock'; }, [lang]);
   const t = (fr: string, en: string) => lang === 'fr' ? fr : en;
+  // G: with the desktop app attached, the link brings its window forward instead of a second copy in a browser.
+  const [desktop, setDesktop] = useState(false);
+  const instance = status?.instance_id ?? '';
+  const reachable = !!status;
+  useEffect(() => {
+    if (!reachable) return;
+    const abort = new AbortController();
+    void api.focusAvailable(abort.signal).then(setDesktop).catch(() => { if (!abort.signal.aborted) setDesktop(false); });
+    return () => abort.abort();
+  }, [reachable, instance]);
+  const openApp = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (!desktop) return;
+    event.preventDefault();
+    void api.focus('dashboard').catch(() => { setDesktop(false); window.open(FULL_APP, '_blank', 'noopener,noreferrer'); });
+  };
+  const openLabel = desktop ? t('Afficher la fenêtre Open-Delay', 'Show the Open-Delay window') : t('Ouvrir Open-Delay en entier', 'Open the full Open-Delay');
+  // H: with several outputs, a tall dock also lists them (CSS shows it from 400 px high).
+  const outputs = engine.routes.filter(route => route.enabled);
+  const stateLabels = { degraded: t('Dégradé', 'Degraded'), recovering: t('Reconnexion', 'Reconnecting'), error: t('Erreur', 'Error'), waiting: t('En attente', 'Waiting'), preparing: t('Préparation', 'Preparing'), delayed: t('Délai actif', 'Delay active'), live: t('Direct', 'Live') };
   const live = summarizeLive(status, engine.routes);
   const { connected, issue, ready, actual, mixed, mode, target, preparing, disconnected, state } = live;
   const unreachable = !status && !!engine.error;
@@ -49,12 +71,12 @@ export function DockView() {
     : mixed ? t('Délai minimum des sorties', 'Minimum output delay')
     : preparing && target > 0 ? t(`Préparation · ${Math.max(0, Math.ceil((target - ready) / 1000))} s`, `Preparing · ${Math.max(0, Math.ceil((target - ready) / 1000))} s`)
     : t('Délai effectif', 'Effective delay');
-  return <MotionConfig reducedMotion="user"><div className="dock-shell"><div className="dock" data-state={state}>
+  return <MotionConfig reducedMotion="user"><div className="dock-shell"><div className={`dock ${outputs.length >= 2 ? 'has-outputs' : ''}`} data-state={state}>
     <header className="dock-head">
       <BrandMark className="dock-brand" size={15}/>
       <span role="status" className={`dock-state ${tone}`}><span className="status-dot"/>{unreachable ? t('Hors ligne', 'Offline') : liveStateLabel(live, t)}</span>
-      {/* No route from a dock to the desktop window: the full interface opens in a new window. */}
-      <a className="icon-button dock-open" href="/?page=dashboard&full=1" target="_blank" rel="noopener noreferrer" aria-label={t('Ouvrir Open-Delay en entier', 'Open the full Open-Delay')} title={t('Ouvrir Open-Delay en entier', 'Open the full Open-Delay')}><Icon name="external" size={15}/></a>
+      {/* Desktop attached: POST /api/v1/focus; otherwise (engine alone) the full interface opens in a new tab. */}
+      <a className="icon-button dock-open" href={FULL_APP} target="_blank" rel="noopener noreferrer" aria-label={openLabel} title={openLabel} onClick={openApp}><Icon name="external" size={15}/></a>
     </header>
     {engine.error && status && <div className="dock-error" role="alert"><p title={t(engine.error.fr, engine.error.en)}>{t(engine.error.fr, engine.error.en)}</p><button type="button" className="icon-button" aria-label={t('Fermer le message', 'Dismiss the message')} title={t('Fermer le message', 'Dismiss the message')} onClick={() => engine.setError(null)}><Icon name="close" size={14}/></button></div>}
     <section className="dock-readout" aria-label={t('Délai', 'Delay')}>
@@ -69,6 +91,14 @@ export function DockView() {
       <button type="button" className={`button secondary dock-live ${state === 'live' ? 'chosen' : ''}`} aria-pressed={state === 'live'} aria-label={t('Revenir au direct', 'Go live')} disabled={disconnected} onClick={() => void run({ action: 'go_live' })}><Icon name="routes" size={15}/><span className="dock-live-long">{t('Revenir au direct', 'Go live')}</span><span className="dock-live-short">{t('Direct', 'Live')}</span></button>
       <CutControls compact handle={cut} key={engine.preferences?.hotkeys.dump_seconds ?? 5} connected={connected} run={run} initialSeconds={engine.preferences?.hotkeys.dump_seconds ?? 5} mode={mode} t={t}/>
     </div>
+    {outputs.length >= 2 && <ul className="dock-outputs" aria-label={t('Sorties', 'Outputs')}>
+      {outputs.map(route => {
+        const runtime = status?.routes.find(item => item.id === route.id);
+        const key = routeStateKey(runtime);
+        const tone = ['degraded', 'recovering', 'error'].includes(key) ? 'warning' : runtime?.is_connected ? 'online' : '';
+        return <li key={route.id}><span className="dock-output-name" title={route.name}>{route.name}</span><span className={`dock-output-state ${tone}`}><span className="status-dot" aria-hidden="true"/>{stateLabels[key]}{!route.include_in_group && <span className="dock-output-outside"> · {t('hors groupe', 'not grouped')}</span>}</span><b className="dock-output-delay">{runtime?.is_connected ? `${Math.floor(runtime.effective_delay_ms / 1000)} s` : '—'}</b></li>;
+      })}
+    </ul>}
     <div className="dock-foot">
       <ModeSwitch group="dock-mode" className="dock-mode" iconSize={14} status={status} busy={busy} run={run} t={t}/>
     </div>

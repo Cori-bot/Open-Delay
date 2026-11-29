@@ -3597,6 +3597,7 @@ mod tests {
             lan: Default::default(),
             twitch: Default::default(),
             metrics: Default::default(),
+            desktop: Default::default(),
         };
         let original_cancel = CancellationToken::new();
         let (commands, _) = command_channel();
@@ -4779,6 +4780,7 @@ mod tests {
             lan: Default::default(),
             twitch: Default::default(),
             metrics: Default::default(),
+            desktop: Default::default(),
         }
     }
 

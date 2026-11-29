@@ -136,6 +136,84 @@ try {
     await page.close();
   }
   if (!shotsOnly) {
+    // H: a tall dock lists the outputs, only with at least two; a small dock never does. Never sideways.
+    const three = [...routes, { id: 'kick', name: 'Kick avec un nom de sortie très long pour tester', platform: 'kick', local_app: 'kick', upstream_url: 'rtmp://kick.example/app', enabled: true, include_in_group: false }];
+    for (const [list, size, present] of [[routes.slice(0, 1), { width: 600, height: 520 }, false], [three, { width: 600, height: 520 }, true], [three, { width: 260, height: 200 }, false], [three, { width: 260, height: 420 }, true]]) {
+      const page = await browser.newPage({ viewport: size, reducedMotion: 'reduce' });
+      await page.addInitScript(() => { localStorage.setItem('open-delay.language', 'fr'); });
+      const focusCalls = [];
+      await page.route('**/api/v1/**', async request => {
+        const url = new URL(request.request().url()); let data;
+        if (url.pathname.endsWith('/session')) data = { token: 'isolated-test' };
+        else if (url.pathname.endsWith('/events')) return request.fulfill({ status: 503, body: 'unavailable' });
+        else if (url.pathname.endsWith('/status')) data = { sequence: 1, version: '0.3.0', instance_id: 'a', mode: 'instant', effective_mode: 'instant_delayed', is_connected: true, desired_delay_ms: 30000, effective_delay_ms: 30000, transition_in_progress: false, overlay_hidden: false, routes: list.map((route, index) => runtime(route.id, index !== 1)), preferences, endpoints: { api_base: origin, rtmp_port: 49155 } };
+        else if (url.pathname.endsWith('/routes')) data = { routes: list };
+        else if (url.pathname.endsWith('/preferences')) data = preferences;
+        // G: an attached desktop window; the dock asks it to come forward instead of opening a tab.
+        else if (url.pathname.endsWith('/focus')) { if (request.request().method() === 'POST') { focusCalls.push(request.request().postDataJSON()); data = { success: true, focused: true }; } else data = { available: true }; }
+        else data = { entries: [] };
+        await request.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(data) });
+      });
+      const label = `${list.length} sortie(s) ${size.width}×${size.height}`;
+      await page.goto(`${origin}/dock`, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => document.querySelector('.dock-delay')?.textContent?.includes('30'));
+      await page.evaluate(() => document.fonts.ready);
+      const outputs = page.locator('.dock-outputs');
+      assert.equal(await outputs.isVisible(), present, `${label}: output list ${present ? 'shown' : 'hidden'}`);
+      if (list.length < 2) assert.equal(await outputs.count(), 0, `${label}: no list with one output`);
+      if (present) {
+        assert.equal(await outputs.locator('li').count(), 3);
+        assert.match(await outputs.innerText(), /Twitch[\s\S]*Délai actif[\s\S]*30 s[\s\S]*YouTube[\s\S]*En attente[\s\S]*—/i);
+      }
+      const { wide, tall } = await page.evaluate(() => ({ wide: document.documentElement.scrollWidth - innerWidth, tall: document.documentElement.scrollHeight - innerHeight }));
+      assert.ok(wide <= 0 && tall <= 0, `${label}: no page scroll (${wide}, ${tall})`);
+      for (const name of ['Revenir au direct', 'Panique']) {
+        const box = await page.getByRole('button', { name, exact: true }).boundingBox();
+        assert.ok(box && box.y + box.height <= size.height + 0.5, `${label}: ${name} visible`);
+      }
+      // The delay is not clipped by the list.
+      const clipped = await page.evaluate(() => { const readout = document.querySelector('.dock-readout').getBoundingClientRect(); const number = document.querySelector('.dock-delay').getBoundingClientRect(); return number.bottom > readout.bottom + 1 || number.top < readout.top - 1; });
+      assert.equal(clipped, false, `${label}: delay fully visible`);
+      if (present && size.height === 520) {
+        if (shots) await page.screenshot({ path: `${shots}/dock-${size.width}x${size.height}-outputs.png` });
+        const open = page.getByRole('link', { name: 'Afficher la fenêtre Open-Delay', exact: true });
+        await open.waitFor({ timeout: 3000 });
+        const tabs = page.context().pages().length;
+        await open.click();
+        for (let i = 0; i < 40 && !focusCalls.length; i++) await page.waitForTimeout(25);
+        assert.deepEqual(focusCalls, [{ page: 'dashboard' }], `${label}: focus requested`);
+        await page.waitForTimeout(200);
+        assert.equal(page.context().pages().length, tabs, `${label}: no browser tab opened`);
+      }
+      report.push(`${label}: list ${present ? 'shown' : 'hidden'}`);
+      await page.close();
+    }
+    // G: engine without the desktop app: the link keeps opening the full app in a new tab.
+    {
+      const page = await browser.newPage({ viewport: { width: 320, height: 480 } });
+      await page.addInitScript(() => { localStorage.setItem('open-delay.language', 'fr'); });
+      await page.route('**/api/v1/**', async request => {
+        const url = new URL(request.request().url()); let data;
+        if (url.pathname.endsWith('/session')) data = { token: 'isolated-test' };
+        else if (url.pathname.endsWith('/events')) return request.fulfill({ status: 503, body: 'unavailable' });
+        else if (url.pathname.endsWith('/status')) data = { sequence: 1, version: '0.3.0', mode: 'instant', effective_mode: 'live', is_connected: false, desired_delay_ms: 0, effective_delay_ms: 0, transition_in_progress: false, overlay_hidden: false, routes: [], preferences, endpoints: { api_base: origin, rtmp_port: 49155 } };
+        else if (url.pathname.endsWith('/routes')) data = { routes: [] };
+        else if (url.pathname.endsWith('/focus')) data = { available: false };
+        else data = preferences;
+        await request.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(data) });
+      });
+      await page.goto(`${origin}/dock`, { waitUntil: 'domcontentloaded' });
+      const open = page.getByRole('link', { name: 'Ouvrir Open-Delay en entier', exact: true });
+      await open.waitFor();
+      assert.equal(await open.getAttribute('target'), '_blank');
+      const popup = page.context().waitForEvent('page', { timeout: 3000 });
+      await open.click();
+      const tab = await popup;
+      assert.match(tab.url(), /full=1/);
+      await tab.close();
+      report.push('dock without desktop: new tab');
+      await page.close();
+    }
     // Inside OBS (window.obsstudio), the pre-0.3.0 dock address shows the dock; `full=1` and other pages keep the app.
     for (const [url, view] of [['/?page=dashboard', '.dock'], ['/', '.dock'], ['/?page=dashboard&full=1', '.app-shell'], ['/?page=settings', '.app-shell']]) {
       const page = await browser.newPage({ viewport: { width: 320, height: 480 } });
@@ -151,4 +229,4 @@ try {
   await browser?.close().catch(() => {});
   await server.close().catch(() => {});
 }
-if (!shotsOnly) console.log(`${report.join('\n')}\n\nOK dock usable at 260 × 200, 320 × 480 and 600 × 400`);
+if (!shotsOnly) console.log(`${report.join('\n')}\n\nOK dock usable at 260 × 200, 320 × 480 and 600 × 400; output list from 400 px high with 2+ outputs; focus link`);

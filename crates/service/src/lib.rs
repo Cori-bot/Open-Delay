@@ -78,6 +78,41 @@ pub struct Service {
     pub twitch: Arc<twitch::IngestDirectory>,
     /// CPU/RAM of the process running the engine (C-8).
     pub metrics: Arc<metrics::ProcessMetrics>,
+    /// Desktop window attached to this engine (`POST /api/v1/focus`); empty for a headless engine.
+    pub desktop: Arc<DesktopLink>,
+}
+
+/// Pages of the desktop window that `POST /api/v1/focus` can open.
+pub const FOCUS_PAGES: [&str; 7] = [
+    "dashboard",
+    "routes",
+    "overlay",
+    "streamdeck",
+    "setup",
+    "help",
+    "settings",
+];
+
+/// Brings the desktop window to the front, on `page` when given; `false` when it could not.
+pub type FocusHandler = Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
+
+/// Link from the engine to the desktop app embedding it. The desktop registers its
+/// handler right after starting the engine; a headless engine never has one.
+#[derive(Default)]
+pub struct DesktopLink(Mutex<Option<FocusHandler>>);
+impl DesktopLink {
+    pub fn attach(&self, handler: FocusHandler) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(handler);
+    }
+    pub fn attached(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+    /// `None` without a desktop window, otherwise whether it came forward.
+    pub fn focus(&self, page: Option<&str>) -> Option<bool> {
+        // Called outside the lock: the handler talks to the window event loop.
+        let handler = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        Some(handler(page))
+    }
 }
 
 /// Refused LAN publishers are logged at most once per address and window.
@@ -900,6 +935,7 @@ async fn start_with_config(
         lan: Arc::new(LanState::new(lan_bound)),
         twitch: Default::default(),
         metrics: Default::default(),
+        desktop: Default::default(),
     };
     let runtime_path = data_dir.join("runtime.json");
     std::fs::write(

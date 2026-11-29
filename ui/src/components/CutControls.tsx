@@ -22,9 +22,9 @@ const presets = [5, 10, 30];
  * works identically with mouse, keyboard, screen readers and shortcuts routed
  * through `handle`. Escape, or leaving the controls, disarms. `compact` (OBS dock)
  * keeps the same safety but drops the length picker and the bubbles: it cuts the
- * saved length (`initialSeconds`).
+ * saved length (`initialSeconds`). `lead` opens the row (the dashboard's "Go live").
  */
-export function CutControls({ connected, run, initialSeconds, mode, t, compact = false, handle }: { connected: RouteStatus[]; run: (command: Omit<Command, 'id'>) => Promise<void>; initialSeconds: number; mode: 'instant' | 'overlay'; t: Translate; compact?: boolean; handle?: Ref<CutHandle> }) {
+export function CutControls({ connected, run, initialSeconds, mode, t, compact = false, handle, lead }: { connected: RouteStatus[]; run: (command: Omit<Command, 'id'>) => Promise<void>; initialSeconds: number; mode: 'instant' | 'overlay'; t: Translate; compact?: boolean; handle?: Ref<CutHandle>; lead?: ReactNode }) {
   const [seconds, setSeconds] = useState(initialSeconds);
   const { armed, press, disarm, ignoreRepeat } = useTwoStep<Action>();
   const { dump, panic } = cutAvailability(connected, seconds);
@@ -51,6 +51,7 @@ export function CutControls({ connected, run, initialSeconds, mode, t, compact =
   const explain = (text: ReactNode, align: 'start' | 'end', render: (tip?: string) => ReactNode) => compact ? render() : <Tip text={text} align={align} className="cut-tip">{render}</Tip>;
   return <div className="cut-controls" onBlur={event => { if (armed && !event.currentTarget.contains(event.relatedTarget as Node | null)) disarm(); }}>
     <div className="cut-row">
+      {lead}
       {!compact && <div className="cut-length" role="group" aria-label={t('Durée à couper', 'Length to cut')}>
         {presets.map(value => <button type="button" key={value} aria-pressed={seconds === value} className={seconds === value ? 'chosen' : ''} onClick={() => { disarm(); setSeconds(value); }}>{value}<small>s</small></button>)}
         <label className="sr-only" htmlFor="cut-seconds">{t('Durée à couper en secondes', 'Length to cut in seconds')}</label>

@@ -136,14 +136,32 @@ try {
         }
       }
       if (current === 'help') {
+        // D: the engine state in plain words.
+        const state = await page.locator('.diagnostic-list').innerText();
+        assert.match(state, lang === 'fr' ? /Moteur\s+En marche[\s\S]*Version[\s\S]*Dernière mise à jour\s+(à l’instant|il y a \d+ s)[\s\S]*Sorties connectées\s+\d+ sur \d+/ : /Engine\s+Running[\s\S]*Version[\s\S]*Last update\s+(just now|\d+ s ago)[\s\S]*Connected outputs\s+\d+ of \d+/);
+        assert.doesNotMatch(state, /Séquence|sequence|Routes/);
         // AGY-I26: the media and "live now" answers match what the engine ships.
         await page.locator('.media-details summary').click();
         const help = await page.locator('main').innerText();
         assert.doesNotMatch(help, /pas encore pris en charge|not supported yet/, `${lang}/${width}: no outdated codec claim`);
         assert.match(help, lang === 'fr' ? /Enhanced RTMP[\s\S]*multipiste[\s\S]*vertical[\s\S]*Aitum/ : /Enhanced RTMP[\s\S]*multitrack[\s\S]*Vertical[\s\S]*Aitum/);
         await page.getByRole('tab', {name: 'Questions', exact: true}).click();
-        await page.locator('details summary', {hasText: lang === 'fr' ? 'Je dois revenir au direct immédiatement' : 'I need to return to live now'}).click();
-        assert.match(await page.locator('details[open]').innerText(), lang === 'fr' ? /Panique[\s\S]*Couper/ : /Panic[\s\S]*Cut/);
+        // FAQ: one answer open at a time, linked to its question; search folds accents.
+        const question = page.getByRole('button', {name: lang === 'fr' ? 'Revenir au direct, Couper ou Panique : quelle différence ?' : 'Go live, Cut or Panic: what is the difference?', exact: true});
+        await question.click();
+        assert.equal(await question.getAttribute('aria-expanded'), 'true');
+        const answer = page.locator(`[id="${await question.getAttribute('aria-controls')}"]`);
+        assert.match(await answer.innerText(), lang === 'fr' ? /Couper[\s\S]*Panique/ : /Cut[\s\S]*Panic/);
+        const other = page.getByRole('button', {name: lang === 'fr' ? 'Ma clé de stream est-elle en sécurité ?' : 'Is my stream key safe?', exact: true});
+        await other.click();
+        await page.waitForFunction(id => !document.getElementById(id), await question.getAttribute('aria-controls'));
+        assert.equal(await question.getAttribute('aria-expanded'), 'false', 'opening a question closes the other');
+        await page.getByRole('searchbox').fill(lang === 'fr' ? 'cle de stream' : 'stream key');
+        assert.ok(await page.locator('.faq-item').count() >= 1 && await page.locator('.faq-item').count() < 6, 'search narrows the list');
+        await page.getByRole('searchbox').fill('');
+        await page.locator('.faq-themes button', {hasText: 'Stream Deck'}).click();
+        assert.equal(await page.locator('.faq-item').count(), 1, 'topic filter');
+        await page.getByRole('button', {name: new RegExp(lang === 'fr' ? '^Toutes les questions' : '^All questions')}).click();
       }
       if (lang === 'en' && width === 320 && current === 'dashboard') {
         const presets = await page.locator('.presets button').evaluateAll(buttons => buttons.map(button => {
@@ -159,7 +177,7 @@ try {
           }
           return {name:button.textContent.trim(),fits:button.scrollWidth <= button.clientWidth + 1 && button.scrollHeight <= button.clientHeight + 1,textFits:textRects.length > 0 && textRects.every(rect => rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1 && rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1)};
         }));
-        assert.equal(presets.length, 4);
+        assert.equal(presets.length, 3);
         for (const preset of presets) {
           assert.equal(preset.fits, true, `${preset.name}: preset content is not clipped at 320px`);
           assert.equal(preset.textFits, true, `${preset.name}: all preset text stays inside its button at 320px`);
@@ -188,7 +206,7 @@ try {
         // AGY-I26: the six plugin actions, Dump and Panic included.
         assert.equal(await page.locator('button.deck-preview-key[aria-pressed]').count(), 6, 'Stream Deck action previews');
         assert.deepEqual(await page.locator('button.deck-preview-key').evaluateAll(els=>els.map(el=>el.getAttribute('aria-label').split(' — ')[0])), ['Set Delay','Go Live','Toggle Delay','Status','Dump','Panic']);
-        assert.match(await page.locator('main').innerText(), /Set Delay · Go Live · Toggle Delay · Status · Dump · Panic/);
+        assert.match(await page.locator('main').innerText(), lang === 'fr' ? /Régler le délai · Revenir au direct · Activer\/couper le délai · État · Couper · Panique/ : /Set Delay · Go Live · Toggle Delay · Status · Dump · Panic/);
         await page.locator('button.deck-preview-key').nth(5).click();
         assert.match(await page.locator('.deck-action-detail').innerText(), lang === 'fr' ? /Panic[\s\S]*aucun contenu différé[\s\S]*N\/A/ : /Panic[\s\S]*no delayed content[\s\S]*N\/A/);
         const toggleKey = page.locator('button.deck-preview-key').nth(2);
@@ -202,17 +220,19 @@ try {
       }
       if (lang === 'fr' && width === 1100 && current === 'settings') {
         await page.setViewportSize({width:375,height:667});
-        const languageField = page.getByRole('combobox', {name:'Langue',exact:true});
+        // C: the language is chosen in the sidebar only.
+        assert.equal(await page.getByRole('combobox', {name:'Langue',exact:true}).count(), 0, 'no language field in Settings');
+        const languageField = page.getByRole('combobox', {name:'Historique Instant par défaut',exact:true});
         await languageField.scrollIntoViewIfNeeded();
         const hit = await languageField.evaluate(el => {
           const rect = el.getBoundingClientRect();
           const target = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
           return {onScreen:rect.top >= 0 && rect.bottom <= innerHeight,unobstructed:target === el || el.contains(target)};
         });
-        assert.equal(hit.onScreen, true, 'Language field stays in view at 375×667');
-        assert.equal(hit.unobstructed, true, 'Save bar does not cover the language field after scrolling');
+        assert.equal(hit.onScreen, true, 'Last field stays in view at 375×667');
+        assert.equal(hit.unobstructed, true, 'Save bar does not cover the last field after scrolling');
         await languageField.click();
-        await page.getByRole('option', {name:'Français',exact:true}).waitFor();
+        await page.getByRole('option').first().waitFor();
         await page.keyboard.press('Escape');
         await page.setViewportSize({width,height:820});
       }
@@ -222,7 +242,7 @@ try {
         const before = commands.length;
         const cut = page.locator('.cut-button'); const panic = page.locator('.panic-button');
         // Explanation bubbles: linked for screen readers, shown on hover and focus, closed by Escape, never clipped.
-        for (const [button, words] of [[panic, fr ? /jamais diffusé/ : /never broadcast/], [cut, fr ? /ne les verront jamais/ : /never see them/], [page.locator('.go-live-button'), fr ? /utilisez Panique/ : /use Panic/]]) {
+        for (const [button, words] of [[panic, fr ? /jamais diffusé/ : /never broadcast/], [cut, fr ? /ne les verront jamais/ : /never see them/], [page.locator('.live-button'), fr ? /utilisez Panique/ : /use Panic/]]) {
           const tipId = (await button.getAttribute('aria-describedby')).split(' ').find(id => id !== 'cut-status');
           const tip = page.locator(`[id="${tipId}"]`);
           assert.match(await tip.textContent(), words);
@@ -232,6 +252,20 @@ try {
           await button.hover(); await until(true);
           const box = await tip.boundingBox(); assert.ok(box.x >= 0 && box.x + box.width <= 1440 && box.y >= 0, 'bubble stays on screen');
           await page.keyboard.press('Escape'); await until(false);
+          await page.mouse.move(0, 0);
+        }
+        // E: warm bubbles: right after one closes, the next opens at once and without animation.
+        {
+          const tipOf = async button => page.locator(`[id="${(await button.getAttribute('aria-describedby')).split(' ')[0]}"]`);
+          const cutTip = await tipOf(cut); const panicTip = await tipOf(panic);
+          await page.waitForTimeout(1100);
+          await cut.hover();
+          await page.waitForTimeout(150);
+          assert.notEqual(await cutTip.getAttribute('data-open'), 'true', 'the first bubble waits');
+          await page.waitForFunction(id => document.getElementById(id)?.dataset.open === 'true', await cutTip.getAttribute('id'));
+          await panic.hover();
+          await page.waitForFunction(id => document.getElementById(id)?.dataset.open === 'true', await panicTip.getAttribute('id'), {timeout: 150});
+          assert.equal(await panicTip.getAttribute('data-instant'), 'true');
           await page.mouse.move(0, 0);
         }
         await panic.focus(); await page.waitForFunction(() => document.querySelector('.panic-button + [role=tooltip]')?.dataset.open === 'true', null, {timeout:2000}); await panic.blur();
@@ -364,13 +398,13 @@ try {
       }
       if(lang==='fr' && width===1100 && current==='dashboard') {
         holdDelay = true;
-        await page.locator('.presets button').nth(1).click();
+        await page.locator('.presets button').nth(0).click();
         const liveResponse = page.waitForResponse(response => response.url().endsWith('/commands') && response.request().postDataJSON().action === 'go_live', {timeout:4000});
         try {
           await page.getByRole('button',{name:'Revenir au direct',exact:true}).click();
           await liveResponse;
           assert.deepEqual(commands,['set_delay','go_live']);
-          // AGY-m10: like the 0 s preset, the form's "Go live" stays available while a command runs.
+          // AGY-m10: like the "Go live" button, the form's 0 s stays available while a command runs.
           const customDelay = page.locator('#custom-delay'); const typed = await customDelay.inputValue();
           await customDelay.fill('0');
           assert.equal(await page.locator('.custom-delay button.primary').isDisabled(), false, '0 s form button usable while busy');
@@ -393,7 +427,7 @@ try {
         holdDelay = true;
         statusAfterTimeout = {sequence:3,desired_delay_ms:15000,effective_delay_ms:15000,routes:[{...runtime,desired_delay_ms:15000,effective_delay_ms:15000}]};
         try {
-          await page.locator('.presets button').nth(1).click();
+          await page.locator('.presets button').nth(0).click();
           await page.getByText(/Résultat incertain.*Vérifiez le délai effectif/).waitFor();
           await page.waitForFunction(()=>document.querySelector('.delay-number span')?.textContent==='15');
         } finally { holdDelay = false; releaseDelay?.(); statusAfterTimeout = null; }

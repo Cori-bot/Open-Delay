@@ -173,6 +173,7 @@ async fn retry_service(
         }
     };
     watch_engine(&app, &running.service);
+    attach_window(&app, &running.service);
     let preferences = running
         .service
         .lock_controller()
@@ -338,14 +339,14 @@ fn report_native_failure(app: &tauri::AppHandle, service: Option<&Service>, mess
 
 /// SF4: tray "Open": a missing window or a failed `show` is reported, never
 /// silent (unminimize and focus are cosmetic once the window is shown).
-fn show_main_window(app: &tauri::AppHandle) {
+fn show_main_window(app: &tauri::AppHandle) -> bool {
     let Some(window) = app.get_webview_window("main") else {
         report_native_failure(
             app,
             service(app).as_ref(),
             "Ouvrir / Open: the Open-Delay window is unavailable; restart the application",
         );
-        return;
+        return false;
     };
     if let Err(error) = window.show() {
         report_native_failure(
@@ -353,10 +354,31 @@ fn show_main_window(app: &tauri::AppHandle) {
             service(app).as_ref(),
             &format!("Ouvrir / Open: the Open-Delay window could not be shown: {error}"),
         );
-        return;
+        return false;
     }
     let _ = window.unminimize();
     let _ = window.set_focus();
+    true
+}
+
+/// Event telling the window which page `POST /api/v1/focus` asked for.
+const FOCUS_PAGE_EVENT: &str = "focus-page";
+
+/// G: the OBS dock's "open" link (`POST /api/v1/focus`) brings this window forward,
+/// on the requested page, instead of opening a second copy of the UI in a browser.
+fn attach_window(app: &tauri::AppHandle, service: &Service) {
+    let app = app.clone();
+    service.desktop.attach(Arc::new(move |page: Option<&str>| {
+        if !show_main_window(&app) {
+            return false;
+        }
+        if let Some(page) = page {
+            if let Err(error) = app.emit_to("main", FOCUS_PAGE_EVENT, page) {
+                eprintln!("Cannot send the requested page to the window: {error}");
+            }
+        }
+        true
+    }));
 }
 
 fn run_native_command(app: &tauri::AppHandle, label: &'static str, name: &'static str) {
@@ -654,6 +676,7 @@ fn main() {
             tauri::async_runtime::spawn(dispatch_native_commands(app.handle().clone(), commands));
             if let Some(service) = watched_engine {
                 watch_engine(app.handle(), &service);
+                attach_window(app.handle(), &service);
             }
             let show =
                 tauri::menu::MenuItem::with_id(app, "show", "Ouvrir / Open", true, None::<&str>)?;
@@ -675,7 +698,9 @@ fn main() {
                 tray = tray.icon(icon.clone());
             }
             tray.on_menu_event(|app, event| match event.id.as_ref() {
-                "show" => show_main_window(app),
+                "show" => {
+                    show_main_window(app);
+                }
                 "live" => run_native_command(app, "Retour au direct / Go live", "go_live"),
                 "quit" => request_quit(app),
                 _ => {}

@@ -71,10 +71,10 @@ Fréquence audio : 44,1 ou 48 kHz pour toutes. Twitch n'accepte HEVC qu'en Enhan
 1. Cliquez sur **Commencer le streaming** (*Start Streaming*) dans OBS.
 2. Dans la régie Open-Delay (**Tableau de bord**, *Dashboard*), la route passe à l'état connecté ; l'assistant affiche **Signal reçu** (*Signal received*).
 3. Choisissez le **Mode de délai** (*Delay mode*) : **Instant** (historique préparé, replay immédiat) ou **Overlay** (le direct continue pendant la construction).
-4. Choisissez un preset (**DIRECT** 0 s, **COURT**, **MOYEN**, **LONG**) ou un **Délai personnalisé en secondes**, puis **Préparer puis activer** (*Prepare & enable*) ou **Appliquer le délai** (*Apply delay*).
+4. Choisissez un préréglage (**COURT** 15 s, **MOYEN** 30 s, **LONG** 60 s) ou un **Délai personnalisé en secondes**, puis **Préparer puis activer** (*Prepare & enable*) ou **Appliquer le délai** (*Apply delay*).
 5. Vérifiez le **DÉLAI EFFECTIF** (*EFFECTIVE DELAY*). La consigne seule ne garantit pas que le délai est actif.
 
-Pour revenir au direct : preset **0 s** ou **Revenir au direct** (*Go live*). Cela annule aussi une préparation en cours. **Revenir au direct** continue le différé jusqu'à la prochaine image clé du direct ; **Panique** (*Panic*) revient au direct sans plus rien émettre du différé (la sortie est gelée jusqu'à cette image clé). **Couper** (*Cut*) retire les N prochaines secondes du différé sans revenir au direct. Ces deux boutons demandent une confirmation (second clic).
+Pour revenir au direct : le bouton vert **Revenir au direct** (*Go live*), dans la rangée de **Couper** et **Panique**, ou un délai personnalisé de 0 s. Cela annule aussi une préparation en cours. **Revenir au direct** continue le différé jusqu'à la prochaine image clé du direct ; **Panique** (*Panic*) revient au direct sans plus rien émettre du différé (la sortie est gelée jusqu'à cette image clé). **Couper** (*Cut*) retire les N prochaines secondes du différé sans revenir au direct. Ces deux boutons demandent une confirmation (second clic).
 
 Si OBS se déconnecte puis se reconnecte avec un délai actif, le délai est reconstruit : la plateforme ne reçoit rien tant que l'historique ne couvre pas le délai (voir [Dépannage](depannage.md#reconnexion-dobs-avec-un-délai-actif)).
 
@@ -86,7 +86,7 @@ Plusieurs destinations : chaque route exige sa propre sortie OBS (par exemple av
 2. Dans OBS : **Docks → Docks Internet personnalisés...** (*Docks → Custom Browser Docks*).
 3. **Nom du dock** (*Dock Name*) : `Open-Delay` ; URL : l'adresse copiée. Validez avec **Appliquer** (*Apply*).
 
-Le dock est une vue compacte, utilisable dès 260 × 200 px : état et délai effectif en grand, préréglages 15 / 30 / 60 s, **Direct**, **Couper** et **Panique** (deux clics pour confirmer, comme dans la régie), et le mode Instant / Overlay quand la hauteur le permet. Pendant le stream, changer de mode demande aussi deux clics : toutes les sorties connectées, même hors groupe, repassent en direct. Les raccourcis Couper et Panique arment le bouton ; un second appui confirme. L'icône en haut à droite ouvre l'interface complète dans une nouvelle fenêtre.
+Le dock est une vue compacte, utilisable dès 260 × 200 px : état et délai effectif en grand, préréglages 15 / 30 / 60 s, **Direct**, **Couper** et **Panique** (deux clics pour confirmer, comme dans la régie), et le mode Instant / Overlay quand la hauteur le permet. Pendant le stream, changer de mode demande aussi deux clics : toutes les sorties connectées, même hors groupe, repassent en direct. Les raccourcis Couper et Panique arment le bouton ; un second appui confirme. L'icône en haut à droite ramène la fenêtre Open-Delay au premier plan, sur le tableau de bord ; si le moteur tourne sans l'application de bureau, elle ouvre l'interface complète dans un nouvel onglet. Quand au moins deux sorties sont activées et que le dock fait au moins 400 px de haut, il liste aussi chaque sortie avec son état et son délai effectif.
 
 Un dock créé avant la 0.3.0 pointe vers `/?page=dashboard` : remplacez son URL par l'adresse `/dock`.
 
