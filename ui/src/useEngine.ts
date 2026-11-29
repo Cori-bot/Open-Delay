@@ -24,6 +24,8 @@ export function useEngine({ interceptHotkey }: { interceptHotkey?: (command: Omi
   const [transportError, setTransportError] = useState<Problem | null>(null);
   const [nativeError, setNativeError] = useState<Problem | null>(null);
   const [busy, setBusy] = useState(false);
+  // When the last engine status was accepted (Help › Status: "last update N s ago").
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
   const acceptedStatus = useRef<Status | null>(null);
   const mounted = useRef(false);
   const lifecycle = useRef(0);
@@ -64,6 +66,7 @@ export function useEngine({ interceptHotkey }: { interceptHotkey?: (command: Omi
     const snapshot = offline.current ? next : { ...next, version: next.version ?? old?.version, endpoints: next.endpoints ?? old?.endpoints };
     acceptedStatus.current = snapshot;
     setStatus(snapshot);
+    setUpdatedAt(Date.now());
     setPreferences(old => JSON.stringify(old) === JSON.stringify(next.preferences) ? old : next.preferences);
     setTransportError(null);
     // Routes are only loaded by refresh(): reload them once the engine is reachable again.
@@ -225,5 +228,5 @@ export function useEngine({ interceptHotkey }: { interceptHotkey?: (command: Omi
     document.addEventListener('keydown', keydown);
     return () => document.removeEventListener('keydown', keydown);
   }, [preferences, run]);
-  return { status, preferences, routes, error: mergeProblem(mergeProblem(nativeError, transportError), error), transportError, busy, run, refresh, reconnect, setError };
+  return { status, preferences, routes, error: mergeProblem(mergeProblem(nativeError, transportError), error), transportError, busy, updatedAt, run, refresh, reconnect, setError };
 }

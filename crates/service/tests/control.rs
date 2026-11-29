@@ -52,6 +52,7 @@ fn local_service(dir: &std::path::Path) -> Service {
         lan: Default::default(),
         twitch: Default::default(),
         metrics: Default::default(),
+        desktop: Default::default(),
     }
 }
 fn request(path: &str) -> axum::http::request::Builder {
@@ -1376,6 +1377,7 @@ fn lan_service(dir: &std::path::Path) -> Service {
         lan: Arc::new(open_delay_service::LanState::new(true)),
         twitch: Default::default(),
         metrics: Default::default(),
+        desktop: Default::default(),
         ..local_service(dir)
     }
 }
@@ -2528,4 +2530,141 @@ async fn sf3_history_still_in_use_at_stop_is_reported() {
         "{logged:?}"
     );
     drop(extra);
+}
+
+#[tokio::test]
+async fn focus_requires_the_token_checks_the_page_and_reports_a_missing_desktop() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let post = |body: &str, token: Option<&str>| {
+        let mut builder = request("/api/v1/focus")
+            .method("POST")
+            .header("Content-Type", "application/json");
+        if let Some(token) = token {
+            builder = builder.header("X-OpenDelay-Token", token);
+        }
+        builder.body(Body::from(body.to_owned())).unwrap()
+    };
+    let app = api::router(service.clone());
+    // Like every command: no token or a wrong one is refused before any work.
+    for token in [None, Some("wrong-token")] {
+        let response = app.clone().oneshot(post("{}", token)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let unauthenticated_read = app
+        .clone()
+        .oneshot(request("/api/v1/focus").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated_read.status(), StatusCode::UNAUTHORIZED);
+    // Headless engine: a clear refusal the dock falls back on.
+    let response = app
+        .clone()
+        .oneshot(post(r#"{"page":"dashboard"}"#, Some("test-token")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = json_body(response).await;
+    assert_eq!(body["accepted"], false);
+    assert_eq!(body["reason"], "no_desktop");
+    let available = app
+        .clone()
+        .oneshot(
+            request("/api/v1/focus")
+                .header("X-OpenDelay-Token", "test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(json_body(available).await["available"], false);
+    // Attached desktop: the handler receives the page.
+    let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let log = seen.clone();
+    service.desktop.attach(Arc::new(move |page: Option<&str>| {
+        log.lock().unwrap().push(page.map(str::to_owned));
+        true
+    }));
+    for (body, page) in [(r#"{"page":"settings"}"#, Some("settings")), ("{}", None)] {
+        let response = app
+            .clone()
+            .oneshot(post(body, Some("test-token")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{body}");
+        // "Request accepted": the window comes forward later, on its own thread.
+        assert_eq!(json_body(response).await["accepted"], true);
+        assert_eq!(seen.lock().unwrap().last().unwrap().as_deref(), page);
+    }
+    let no_body = app
+        .clone()
+        .oneshot(
+            request("/api/v1/focus")
+                .method("POST")
+                .header("X-OpenDelay-Token", "test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_body.status(), StatusCode::OK);
+    // Unknown pages and fields never reach the window.
+    let before = seen.lock().unwrap().len();
+    for body in [
+        r#"{"page":"../admin"}"#,
+        r#"{"page":"Dashboard"}"#,
+        r#"{"tab":"x"}"#,
+    ] {
+        let response = app
+            .clone()
+            .oneshot(post(body, Some("test-token")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
+    let refused = app
+        .clone()
+        .oneshot(post(r#"{"page":"nowhere"}"#, Some("test-token")))
+        .await
+        .unwrap();
+    assert_eq!(json_body(refused).await["reason"], "invalid_page");
+    assert_eq!(seen.lock().unwrap().len(), before);
+    let available = app
+        .oneshot(
+            request("/api/v1/focus")
+                .header("X-OpenDelay-Token", "test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(json_body(available).await["available"], true);
+    // A window that cannot take the request: an honest refusal.
+    service
+        .desktop
+        .attach(Arc::new(|_page: Option<&str>| false));
+    let response = app_after(&service, post("{}", Some("test-token"))).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_body(response).await["reason"], "window_unavailable");
+    // Stopping engine: the request is ignored, the window is never asked.
+    let asked = Arc::new(Mutex::new(0));
+    let count = asked.clone();
+    service.desktop.attach(Arc::new(move |_page: Option<&str>| {
+        *count.lock().unwrap() += 1;
+        true
+    }));
+    service.shutdown.cancel();
+    let response = app_after(&service, post("{}", Some("test-token"))).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = json_body(response).await;
+    assert_eq!(body["accepted"], false);
+    assert_eq!(body["reason"], "stopping");
+    assert_eq!(*asked.lock().unwrap(), 0);
+}
+
+async fn app_after(
+    service: &Service,
+    request: axum::http::Request<Body>,
+) -> axum::response::Response {
+    api::router(service.clone()).oneshot(request).await.unwrap()
 }

@@ -410,6 +410,7 @@ async fn recover_service(app: &tauri::AppHandle, ports: (u16, u16)) -> Result<()
                 native_errors: crate::apply_engine_preferences(app, &running.service, &prefs),
             };
             crate::watch_engine(app, &running.service);
+            crate::attach_window(app, &running.service);
             *desktop
                 .running
                 .lock()

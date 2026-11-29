@@ -14,6 +14,7 @@ import { SelectField } from './SelectField';
 import { BrandMark } from './Brand';
 import { SegmentIndicator, SubTabs, TabPanel } from './SubTabs';
 import { Tip } from './Tip';
+import { OutputsPill } from './OutputsPill';
 import './OverlayEditor.css';
 
 type Translate = (fr: string, en: string) => string;
@@ -123,7 +124,7 @@ export function OverlayEditor({ t, lang, port, status, routes, onDirtyChange, ta
   const toggle = (key: keyof Pick<OverlayConfig, 'badge' | 'popup' | 'icon' | 'circleIcon' | 'iconMatchText' | 'hideLive' | 'instantLive' | 'liveGreen' | 'motion' | 'overrideBadgeText'>, label: string, detail?: string, disabled = false) => <label className="toggle-row" key={key}><span><strong>{label}</strong>{detail && <small>{detail}</small>}</span><input type="checkbox" checked={config[key]} disabled={disabled || loading} onChange={event => update({ [key]: event.target.checked })}/><span className="toggle-track" aria-hidden="true"/></label>;
 
   return <div className="overlay-workspace">
-    <div className="page-title"><h1>Overlay</h1><span className={`overlay-source-state ${linked ? 'is-active' : ''}`}><span className="status-dot"/>{linked ? t('Source active récemment', 'Source recently active') : t('Source non détectée', 'Source not detected')}</span></div>
+    <div className="page-title"><div className="page-heading"><h1>Overlay</h1><OutputsPill/></div><span className={`overlay-source-state ${linked ? 'is-active' : ''}`}><span className="status-dot"/>{linked ? t('Source active récemment', 'Source recently active') : t('Source non détectée', 'Source not detected')}</span></div>
     <div className="overlay-workspace-grid">
       <div className="overlay-settings-shell">
         <SubTabs prefix="overlay" className="overlay-settings-nav" label={t('Réglages de l’overlay', 'Overlay settings')} value={section} onChange={setSection} tabs={sections.map(item => ({ id: item.id, label: item.label, icon: <item.Icon size={17} aria-hidden="true"/> }))}/>

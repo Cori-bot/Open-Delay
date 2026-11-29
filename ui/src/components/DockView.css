@@ -20,7 +20,8 @@ html:has(.dock-shell) { overflow-x: hidden; }
 
 .dock > .dock-readout { flex: 1 1 0; }
 .dock-readout { display: grid; align-content: center; justify-items: center; min-height: 0; overflow: hidden; text-align: center; }
-.dock-delay { display: flex; align-items: baseline; margin: 0; color: #fff; font-size: clamp(30px, min(26cqh, 34cqw), 128px); font-weight: 600; line-height: .92; letter-spacing: -.045em; font-variant-numeric: tabular-nums; }
+.dock { --delay-size: clamp(30px, min(26cqh, 34cqw), 128px); }
+.dock-delay { display: flex; align-items: baseline; margin: 0; color: #fff; font-size: var(--delay-size); font-weight: 600; line-height: .92; letter-spacing: -.045em; font-variant-numeric: tabular-nums; }
 .dock-delay small { margin-left: .12em; color: #b5b5b9; font-size: .32em; font-weight: 500; letter-spacing: 0; }
 .dock-delay:not(.online) b { color: #d6d6d8; }
 /* No connected output: a quiet dash, not a heavy bar. */
@@ -43,11 +44,11 @@ html:has(.dock-shell) { overflow-x: hidden; }
 .dock-actions .cut-controls, .dock-actions .cut-row { display: contents; }
 .dock-actions .button { min-width: 0; min-height: 40px; padding: 6px; gap: 6px; font-size: 12.5px; line-height: 1.15; white-space: nowrap; }
 .dock-actions .button svg { flex: none; }
-.dock-actions .dock-live { border-color: #5a5a5e; background: #323235; font-weight: 700; }
-.dock-actions .dock-live:hover:not(:disabled) { background: #3b3b3e; }
+.dock-actions .button.dock-live { border-color: #496351; background: #1f2e24; color: #d1ead7; font-weight: 700; }
+.dock-actions .button.dock-live:hover:not(:disabled) { background: #26392c; }
 .dock-live-long { display: none; }
 .dock-actions .cut-label { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-.dock-actions .dock-live.chosen { border-color: #496351; background: #24342a; color: #d1ead7; }
+.dock-actions .button.dock-live.chosen { border-color: #6f9a7b; background: #2a3f30; color: #e6f4ea; }
 
 .dock-foot { display: flex; justify-content: center; min-width: 0; }
 .dock-mode.mode-switch { justify-self: stretch; width: 100%; padding: 3px; }
@@ -80,3 +81,29 @@ html:has(.dock-shell) { overflow-x: hidden; }
   .dock-actions .button { flex-direction: column; gap: 2px; font-size: 11.5px; }
   .dock-actions .button svg { width: 14px; height: 14px; }
 }
+
+/* H: several outputs and a tall dock: a compact list of them (name, state, effective delay).
+   Hidden below 400 px high; the delay keeps its room and the list scrolls in its own area. */
+.dock-outputs { display: none; margin: 0; padding: 0; list-style: none; }
+@container dock (min-height: 400px) {
+  .dock.has-outputs { --delay-size: clamp(30px, min(16cqh, 30cqw), 112px); }
+  .dock.has-outputs > .dock-readout { min-height: calc(var(--delay-size) * .92 + 24px); }
+  .dock-outputs { display: grid; align-content: start; gap: 4px; flex: 0 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; scrollbar-width: thin; }
+}
+.dock-outputs li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 10px; min-width: 0; min-height: 30px; padding: 4px 10px; border: 1px solid #2f2f33; border-radius: 7px; background: #18181a; font-size: 12px; }
+.dock-output-name { min-width: 0; overflow: hidden; color: var(--text); font-weight: 600; white-space: nowrap; text-overflow: ellipsis; }
+.dock-output-state { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: #bcbcc0; font-size: 10.5px; font-weight: 650; letter-spacing: .03em; text-transform: uppercase; white-space: nowrap; }
+.dock-output-state.online { color: #acd9b8; }
+.dock-output-state.online .status-dot { background: var(--live); }
+.dock-output-state.warning { color: var(--warning); }
+.dock-output-state.warning .status-dot { background: var(--warning); }
+.dock-output-outside { color: var(--muted); text-transform: none; letter-spacing: 0; font-weight: 500; }
+.dock-output-delay { min-width: 3.2em; color: #fff; font-size: 12.5px; font-weight: 650; text-align: right; font-variant-numeric: tabular-nums; }
+.outside-short { display: none; }
+/* Narrow dock: the words stay for screen readers, a small tag stays visible. */
+@container dock (max-width: 340px) {
+  .outside-long { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+  .outside-short { display: inline-block; margin-left: 5px; padding: 0 4px; border: 1px solid currentColor; border-radius: 4px; font-size: 10px; line-height: 14px; }
+}
+.dock-blocked { margin: 0; font-size: 12px; }
+.dock-blocked a { display: inline-flex; align-items: center; gap: 4px; color: var(--text); text-decoration: underline; text-underline-offset: 2px; }

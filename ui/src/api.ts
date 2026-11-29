@@ -87,7 +87,15 @@ export const api = {
   /** C-7: the engine asks Twitch for its servers; only on an explicit click. */
   twitchIngests: (signal?: AbortSignal) => request('/twitch/ingests', parseTwitchIngests, {}, signal),
   metrics: (signal?: AbortSignal) => request('/metrics', parseMetrics, undefined, signal),
+  /** G: whether a desktop window is attached to the engine (the dock then brings it forward). */
+  focusAvailable: (signal?: AbortSignal) => request('/focus', value => flag(value, 'available'), undefined, signal),
+  /** G: brings the desktop window forward on `page`; an engine without it answers 409 `no_desktop`. */
+  focus: (page?: string) => request('/focus', value => flag(value, 'accepted'), page ? { page } : {}),
 };
+function flag(value: unknown, key: string): boolean {
+  if (!value || typeof value !== 'object' || typeof (value as Record<string, unknown>)[key] !== 'boolean') throw new Error(`Invalid ${key} response`);
+  return (value as Record<string, boolean>)[key];
+}
 export async function statusEvents(signal: AbortSignal, receive: (status: Status) => void): Promise<void> {
   const response = await reach(`${await getApiBase()}${base}/events`, { signal, cache: 'no-store', headers: { 'X-OpenDelay-Token': await token(), Accept: 'text/event-stream' } });
   if (response.status === 401) session = undefined;

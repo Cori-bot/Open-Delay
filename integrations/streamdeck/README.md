@@ -1,6 +1,6 @@
 # Open-Delay Stream Deck
 
-Original plugin for Stream Deck 7.1+, Windows 10+, Node.js 24 runtime supplied by Stream Deck. Six keypad actions: Set Delay, Go Live, Toggle Delay, Status, Dump, Panic. All but Status support Multi Actions. Dump and Panic are enabled only when the engine reports `capabilities.dump` / `capabilities.panic` (otherwise `N/A`). Zero seconds means Go Live.
+Original plugin for Stream Deck 7.1+, Windows 10+, Node.js 24 runtime supplied by Stream Deck. Six keypad actions: Set Delay, Go Live, Toggle Delay, Status, Dump, Panic. All but Status support Multi Actions. Dump and Panic are enabled only when the engine reports `capabilities.dump` / `capabilities.panic` (otherwise `N/A`). Zero seconds means Go Live. Action names and tooltips are translated for a French Stream Deck in `dev.opendelay.sdPlugin/fr.json` (Stream Deck SDK localization file, packed with the plugin); the manifest keeps the English strings.
 
 `npm ci`, `npm test`, `npm run validate`, `npm run pack`. The pack command creates `dist/dev.opendelay.streamDeckPlugin`; open that file to install through Stream Deck. No automatic installation or developer-mode changes are performed by these commands.
 

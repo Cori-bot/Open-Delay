@@ -23,7 +23,7 @@ Chaque démarrage du moteur a un nouvel identifiant d'instance (`instance_id`), 
 
 ## 3. Ce que fait chaque touche
 
-Chaque touche affiche son pictogramme, son nom (en français si Stream Deck est en français) et, en bas, l'état réel du stream (voir [Lire les touches](#5-lire-les-touches)). Une touche active passe en fond clair.
+Chaque touche affiche son pictogramme, son nom (en français si Stream Deck est en français ; la liste des actions aussi : Régler le délai, Revenir au direct, Activer/couper le délai, État, Couper, Panique) et, en bas, l'état réel du stream (voir [Lire les touches](#5-lire-les-touches)). Une touche active passe en fond clair.
 
 Rappel : avec un délai de 30 s, vos spectateurs voient ce que vous faisiez il y a 30 s. Les secondes « en attente » sont celles que vous avez déjà jouées et qu'ils n'ont pas encore vues.
 
@@ -83,7 +83,7 @@ Rappel : avec un délai de 30 s, vos spectateurs voient ce que vous faisiez il y
 | Couper N s | Délai − N (Instant) ou reconstruit (Overlay) | N secondes | Saut en avant de N s |
 | Panique | 0 | Tout le différé en attente | Image figée 2 à 10 s, puis direct |
 
-Dans l'application, les mêmes explications s'affichent en infobulle au survol (ou au focus clavier) des boutons **Couper**, **Panique** et **Revenir au direct** de la régie, et la page **Stream Deck** les présente touche par touche.
+Dans l'application, les mêmes explications s'affichent en infobulle au survol (ou au focus clavier) des boutons **Revenir au direct**, **Couper** et **Panique**, réunis sur la même rangée de la régie, et la page **Stream Deck** les présente touche par touche.
 
 ## 4. Référence des actions
 

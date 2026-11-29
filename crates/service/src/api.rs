@@ -349,6 +349,7 @@ pub fn router(service: Service) -> Router {
         .route("/api/v1/lan/regenerate", post(regenerate_lan))
         .route("/api/v1/twitch/ingests", post(twitch_ingests))
         .route("/api/v1/metrics", get(metrics))
+        .route("/api/v1/focus", get(focus_available).post(focus))
         .route("/api/v1/shutdown", post(shutdown))
         .route_service("/dock", index.clone())
         .route_service("/dock/", index.clone())
@@ -366,6 +367,61 @@ async fn status(State(service): State<Service>) -> Response {
     match service.snapshot() {
         Some(snapshot) => Json(snapshot).into_response(),
         None => failure(StatusCode::INTERNAL_SERVER_ERROR, "Controller unavailable"),
+    }
+}
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct FocusRequest {
+    #[serde(default)]
+    page: Option<String>,
+}
+/// G: whether a desktop window is attached, so the OBS dock knows before a click
+/// whether its link brings that window forward or opens a browser tab.
+async fn focus_available(State(service): State<Service>) -> Json<Value> {
+    Json(json!({"available": service.desktop.attached()}))
+}
+/// G: `POST /api/v1/focus` `{page?}` asks the desktop window to come to the front
+/// (and open `page`). The answer means "request accepted": the window is shown
+/// asynchronously on its own thread. `409` `no_desktop` for an engine running
+/// without the desktop app, `503` `stopping` while the engine stops.
+async fn focus(
+    State(service): State<Service>,
+    body: Result<Option<Json<FocusRequest>>, JsonRejection>,
+) -> Response {
+    let request = match body {
+        Ok(body) => body.map(|Json(request)| request).unwrap_or_default(),
+        Err(rejection) => return bad_body(rejection, INVALID_BODY),
+    };
+    let page = request.page.as_deref();
+    if page.is_some_and(|page| !crate::FOCUS_PAGES.contains(&page)) {
+        return refusal(StatusCode::BAD_REQUEST, "invalid_page", "Unknown page");
+    }
+    let refused = |code: StatusCode, reason: &str, message: &str| {
+        (
+            code,
+            Json(json!({"success":false,"accepted":false,"reason":reason,"message":message})),
+        )
+            .into_response()
+    };
+    if service.shutdown.is_cancelled() {
+        return refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "stopping",
+            "The engine is stopping",
+        );
+    }
+    match service.desktop.focus(page) {
+        Some(true) => Json(json!({"success":true,"accepted":true})).into_response(),
+        Some(false) => refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "window_unavailable",
+            "The desktop window cannot take the request",
+        ),
+        None => refused(
+            StatusCode::CONFLICT,
+            "no_desktop",
+            "No desktop window is attached to this engine",
+        ),
     }
 }
 #[derive(serde::Deserialize, Default)]
