@@ -73,9 +73,9 @@ try {
     await assertOnScreen(dialog.getByRole('button', { name: 'Précédent', exact: true }), viewport, 'Introduction back action stays visible on slide two');
     await assertOnScreen(dialog.getByRole('button', { name: 'Découvrir la suite', exact: true }), viewport, 'Introduction next action stays visible on slide two');
     await dialog.getByRole('button', { name: 'Découvrir la suite', exact: true }).click();
-    await assertOnScreen(dialog.getByRole('button', { name: 'Configurer mon stream', exact: true }), viewport, 'Setup action stays visible on slide three');
-    await dialog.getByRole('button', { name: 'Précédent', exact: true }).click();
-    await dialog.getByRole('button', { name: 'Précédent', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Découvrir la suite', exact: true }).click();
+    await assertOnScreen(dialog.getByRole('button', { name: 'Configurer mon stream', exact: true }), viewport, 'Setup action stays visible on the last screen');
+    for (let back = 0; back < 3; back++) await dialog.getByRole('button', { name: 'Précédent', exact: true }).click();
     await dialog.getByRole('button', { name: 'Passer la présentation', exact: true }).click();
     const setup = intro.getByRole('dialog', { name: 'Open-Delay', exact: true });
     await setup.waitFor();
@@ -168,6 +168,7 @@ try {
   const source = watch(await context.newPage());
   await source.goto(`${origin}/overlay?managed=true`);
   await page.getByText('Source active récemment', { exact: true }).waitFor();
+  await page.getByRole('tab', { name: 'Source OBS', exact: true }).click();
   await page.getByRole('button', { name: 'Test délai', exact: true }).click();
   await source.locator('.overlay-popup').waitFor();
   assert.match(await source.locator('.overlay-popup').innerText(), /TEST UX LOCAL/);

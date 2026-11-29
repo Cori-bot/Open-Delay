@@ -105,9 +105,9 @@ L'étape overlay est facultative en mode Instant.
 
 Pour un PC de stream séparé (OBS sur le PC A, Open-Delay sur le PC B, même réseau local) :
 
-1. Sur le PC d'Open-Delay : **Paramètres** (*Settings*) → **Réseau local** (*Local network*) → activez **Autoriser l'entrée RTMP depuis le réseau local** (*Allow RTMP input from the local network*), **Enregistrer les réglages**, puis redémarrez le moteur (l'application de bureau le fait). Seule l'entrée média est ouverte au réseau ; le contrôle, le dock et l'overlay restent limités à ce PC.
-2. Page **Multi-stream** (titre **Destinations**) : le panneau **OBS sur un autre PC (réseau local)** affiche l'adresse IP de ce PC. Si plusieurs réseaux sont détectés, choisissez celui que partage le PC d'OBS.
-3. Sur la carte de chaque destination, sous l'adresse locale, **Depuis un autre PC (LAN)** donne une adresse de la forme `rtmp://<IP>:<port>/<chemin>~<secret>`. Copiez-la.
+1. Sur le PC d'Open-Delay : **Configuration** (*Setup*) → onglet **OBS sur un autre PC** (*OBS on another PC*) → activez **Autoriser l'entrée RTMP depuis le réseau local** (*Allow RTMP input from the local network*). Le réglage est enregistré aussitôt et l'application de bureau redémarre le moteur (hors stream uniquement). Seule l'entrée média est ouverte au réseau ; le contrôle, le dock et l'overlay restent limités à ce PC.
+2. Dans le même onglet, le panneau **OBS sur un autre PC (réseau local)** affiche l'adresse IP de ce PC. Si plusieurs réseaux sont détectés, choisissez celui que partage le PC d'OBS.
+3. À côté, **Adresses LAN des destinations** donne, pour chaque destination, une adresse de la forme `rtmp://<IP>:<port>/<chemin>~<secret>`. Copiez-la.
 4. Dans l'OBS de l'autre PC : **Serveur** (*Server*) = cette adresse LAN ; **Clé de stream** (*Stream Key*) = votre clé habituelle, inchangée.
 5. Si Windows demande l'autorisation pour Open-Delay, autorisez-le sur les **réseaux privés** uniquement, et vérifiez que le réseau est de type **Privé** dans Windows.
 

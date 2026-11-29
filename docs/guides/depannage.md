@@ -119,11 +119,11 @@ Open-Delay n'utilise pas de port fixe : les adresses affichées correspondent to
 | Symptôme | Cause | Action |
 |---|---|---|
 | Fonctionnement sur un seul PC | L'API, le dock, l'overlay et l'entrée RTMP écoutent uniquement sur `127.0.0.1` | Aucune règle de pare-feu nécessaire |
-| Un second PC (PC de stream séparé) ne parvient pas à envoyer vers Open-Delay | L'entrée réseau local est désactivée par défaut, ou le pare-feu Windows bloque le port RTMP | Activez **Paramètres → Réseau local → Autoriser l'entrée RTMP depuis le réseau local**, redémarrez le moteur, autorisez Open-Delay sur les **réseaux privés** si Windows le demande. Seule l'entrée média est exposée ; le contrôle reste limité à ce PC |
+| Un second PC (PC de stream séparé) ne parvient pas à envoyer vers Open-Delay | L'entrée réseau local est désactivée par défaut, ou le pare-feu Windows bloque le port RTMP | Activez **Configuration → OBS sur un autre PC → Autoriser l'entrée RTMP depuis le réseau local** (le moteur redémarre), autorisez Open-Delay sur les **réseaux privés** si Windows le demande. Seule l'entrée média est exposée ; le contrôle reste limité à ce PC |
 
 ## OBS sur un autre PC (LAN)
 
-Mise en place : [OBS Studio → OBS sur un autre PC (LAN)](obs-studio.md#7-obs-sur-un-autre-pc-lan). Les adresses LAN apparaissent page **Multi-stream** quand l'entrée réseau local est active.
+Mise en place : [OBS Studio → OBS sur un autre PC (LAN)](obs-studio.md#7-obs-sur-un-autre-pc-lan). Les adresses LAN apparaissent dans **Configuration → OBS sur un autre PC** quand l'entrée réseau local est active.
 
 | Symptôme | Cause | Action |
 |---|---|---|

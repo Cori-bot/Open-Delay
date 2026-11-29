@@ -16,3 +16,6 @@
 .route-lan .copy-field{margin-bottom:0}
 .route-lan small{color:var(--muted);font-size:12px}
 @media(max-width:480px){.lan-regenerate{justify-self:stretch;justify-content:center}}
+/* LAN input switch in the panel heading (Setup › OBS on another PC). */
+.lan-head .toggle-row{min-height:0;margin-left:auto;padding:0;gap:10px;flex:none}
+.lan-head .toggle-row strong{font-size:12px;font-weight:550;color:var(--muted)}

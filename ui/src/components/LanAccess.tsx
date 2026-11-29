@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { api } from '../api';
 import { describeError } from '../engineLogic';
 import type { LanInfo } from '../types';
@@ -65,7 +66,7 @@ export function useLan(wanted: boolean, key: string) {
 }
 
 /** IP choice, firewall reminder and secret regeneration; per-route URLs are on the cards. */
-export function LanPanel({ t, lan, selected, select }: { t: Translate; lan: ReturnType<typeof useLan>; selected: number; select: (index: number) => void }) {
+export function LanPanel({ t, lan, selected, select, control }: { t: Translate; lan: ReturnType<typeof useLan>; selected: number; select: (index: number) => void; control?: ReactNode }) {
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -97,7 +98,7 @@ export function LanPanel({ t, lan, selected, select }: { t: Translate; lan: Retu
     <p className="lan-status">{t('Dans l’OBS de l’autre PC, utilisez l’adresse LAN de la destination comme serveur. La clé de stream reste inchangée.', 'In OBS on the other PC, use the destination’s LAN address as the server. The stream key stays the same.')}</p>
   </>;
   return <section className="panel lan-panel" aria-labelledby="lan-title">
-    <div className="lan-head"><Icon name="lan"/><h2 id="lan-title">{t('OBS sur un autre PC (réseau local)', 'OBS on another PC (local network)')}</h2></div>
+    <div className="lan-head"><Icon name="lan"/><h2 id="lan-title">{t('OBS sur un autre PC (réseau local)', 'OBS on another PC (local network)')}</h2>{control}</div>
     {body}
     {info?.enabled && <p className="lan-status lan-firewall"><Icon name="warn" size={16}/><span>{t('Si Windows le demande, autorisez Open-Delay sur les réseaux privés uniquement. Le réseau doit être de type « Privé » dans Windows.', 'If Windows asks, allow Open-Delay on private networks only. The network must be set to “Private” in Windows.')}</span></p>}
     {info?.enabled && <p className="lan-status lan-firewall lan-cleartext"><Icon name="warn" size={16}/><span>{t('Le flux LAN et son secret circulent en clair : à utiliser uniquement sur un réseau privé de confiance.', 'The LAN stream and its secret travel unencrypted: use them only on a trusted private network.')}</span></p>}
