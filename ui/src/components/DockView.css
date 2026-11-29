@@ -99,4 +99,11 @@ html:has(.dock-shell) { overflow-x: hidden; }
 .dock-output-state.warning .status-dot { background: var(--warning); }
 .dock-output-outside { color: var(--muted); text-transform: none; letter-spacing: 0; font-weight: 500; }
 .dock-output-delay { min-width: 3.2em; color: #fff; font-size: 12.5px; font-weight: 650; text-align: right; font-variant-numeric: tabular-nums; }
-@container dock (max-width: 340px) { .dock-output-outside { display: none; } }
+.outside-short { display: none; }
+/* Narrow dock: the words stay for screen readers, a small tag stays visible. */
+@container dock (max-width: 340px) {
+  .outside-long { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+  .outside-short { display: inline-block; margin-left: 5px; padding: 0 4px; border: 1px solid currentColor; border-radius: 4px; font-size: 10px; line-height: 14px; }
+}
+.dock-blocked { margin: 0; font-size: 12px; }
+.dock-blocked a { display: inline-flex; align-items: center; gap: 4px; color: var(--text); text-decoration: underline; text-underline-offset: 2px; }

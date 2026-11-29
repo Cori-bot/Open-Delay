@@ -38,12 +38,12 @@ const entries: Entry[] = [
   ] },
   { id: 'difference', theme: 'urgent', q: ['Revenir au direct, Couper ou Panique : quelle différence ?', 'Go live, Cut or Panic: what is the difference?'], a: [
     ['Revenir au direct : retour en douceur. Le différé continue jusqu’à la prochaine image clé du direct, les secondes en attente sont sautées.', 'Go live: a smooth return. The delayed output runs until the next live keyframe; seconds still waiting are skipped.'],
-    ['Couper N s : supprime les N prochaines secondes du différé, vous restez en différé. En Instant, le délai baisse d’autant.', 'Cut N s: removes the next N seconds of the delayed output; you stay delayed. In Instant, the delay drops by that much.'],
-    ['Panique : direct immédiat. Rien de ce qui attend n’est diffusé ; l’image se fige 2 à 10 s au plus, jusqu’à la prochaine image clé.', 'Panic: live right now. Nothing waiting is broadcast; the picture freezes for 2 to 10 s at most, until the next keyframe.'],
+    ['Couper N s : supprime les N prochaines secondes du différé, arrondies à l’image clé suivante. Vous restez en différé ; en Instant, le délai baisse d’autant.', 'Cut N s: removes the next N seconds of the delayed output, rounded up to the next keyframe. You stay delayed; in Instant, the delay drops by that much.'],
+    ['Panique : direct immédiat, rien de ce qui attend n’est diffusé. La sortie attend l’image clé suivante du direct ; si elle n’arrive pas à temps, la sortie peut s’arrêter.', 'Panic: live right now, nothing waiting is broadcast. The output waits for the next live keyframe; if it does not arrive in time, the output can stop.'],
   ], link: { page: 'dashboard', label: ['Voir les commandes', 'See the controls'] } },
   { id: 'two-clicks', theme: 'urgent', q: ['Pourquoi Couper et Panique demandent deux clics ?', 'Why do Cut and Panic take two clicks?'], a: [
     ['Ce sont des actions irréversibles. Le premier clic arme le bouton pendant 4 s, le second confirme ; un double-clic ne compte pas. Échap désarme.', 'They cannot be undone. The first click arms the button for 4 s, the second confirms; a double click does not count. Escape disarms.'],
-    ['Les raccourcis suivent la même règle : un appui arme, un second confirme.', 'Shortcuts follow the same rule: one press arms, a second confirms.'],
+    ['Raccourcis : dans le dock OBS et l’interface ouverte dans un navigateur, un appui arme et un second confirme. Les raccourcis globaux de l’app de bureau, eux, déclenchent Couper et Panique dès le premier appui : choisissez des touches que vous ne pressez pas par erreur.', 'Shortcuts: in the OBS dock and the interface opened in a browser, one press arms and a second confirms. The desktop app’s global shortcuts run Cut and Panic on the first press: pick keys you will not hit by mistake.'],
   ], link: { page: 'settings', tab: 'shortcuts', label: ['Régler les raccourcis', 'Set up shortcuts'] } },
   { id: 'obs-settings', theme: 'obs', q: ['Quels réglages OBS pour un délai fiable ?', 'Which OBS settings for a reliable delay?'], a: [
     ['Intervalle d’images clés : 2 s (Paramètres → Sortie). Commencez en H.264 / AAC, et sans B-frames si une bascule pose problème.', 'Keyframe interval: 2 s (Settings → Output). Start with H.264 / AAC, and without B-frames if a switch causes trouble.'],
@@ -70,7 +70,8 @@ const entries: Entry[] = [
     ['Sur une touche, « ... » veut dire session en cours d’ouverture, ERR moteur injoignable, OFF aucune sortie connectée.', 'On a key, “...” means the session is opening, ERR engine unreachable, OFF no connected output.'],
   ], link: { page: 'streamdeck', label: ['Page Stream Deck', 'Stream Deck page'] } },
   { id: 'key', theme: 'install', q: ['Ma clé de stream est-elle en sécurité ?', 'Is my stream key safe?'], a: [
-    ['Elle reste dans OBS ou Streamlabs : Open-Delay ne demande que le serveur. Elle n’est jamais enregistrée dans sa configuration ni dans ses journaux, que vous pouvez donc partager.', 'It stays in OBS or Streamlabs: Open-Delay only asks for the server. It is never stored in its settings or logs, so you can share them.'],
+    ['La clé de stream de la plateforme reste dans OBS ou Streamlabs : Open-Delay ne demande que le serveur et ne l’enregistre jamais.', 'The platform’s stream key stays in OBS or Streamlabs: Open-Delay only asks for the server and never stores it.'],
+    ['La configuration contient en revanche le secret réseau local (LAN), qui protège les adresses d’envoi depuis un autre PC. Ne partagez pas config.json tel quel : pour demander de l’aide, envoyez les journaux, ou retirez ce secret avant.', 'The settings file does hold the local network (LAN) secret, which protects the publish addresses used from another PC. Do not share config.json as is: to ask for help, send the logs, or remove that secret first.'],
     ['Le contrôle n’écoute que sur ce PC, et chaque commande exige un jeton de session.', 'Control only listens on this PC, and every command needs a session token.'],
   ] },
   { id: 'smartscreen', theme: 'install', q: ['Windows SmartScreen bloque l’installation', 'Windows SmartScreen blocks the installer'], a: [
@@ -121,7 +122,7 @@ export function Faq({ t, lang, navigate }: { t: Translate; lang: Language; navig
           const expanded = open === entry.id;
           const ids = { button: `${base}-${entry.id}-q`, panel: `${base}-${entry.id}-a` };
           return <div key={entry.id} className={`faq-item ${expanded ? 'open' : ''}`}>
-            <h3><button type="button" id={ids.button} aria-expanded={expanded} aria-controls={ids.panel} onClick={() => setOpen(expanded ? null : entry.id)}><span>{entry.q[index]}</span><Icon name="chevron" size={16}/></button></h3>
+            <h3><button type="button" id={ids.button} aria-expanded={expanded} aria-controls={expanded ? ids.panel : undefined} onClick={() => setOpen(expanded ? null : entry.id)}><span>{entry.q[index]}</span><Icon name="chevron" size={16}/></button></h3>
             <AnimatePresence initial={false}>
               {expanded && <motion.div key="answer" id={ids.panel} role="region" aria-labelledby={ids.button} className="faq-answer" initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1, transition: reveal(motionTokens.duration.base) }} exit={{ height: 0, opacity: 0, transition: reveal(motionTokens.duration.fast) }}>
                 <div className="faq-answer-inner">

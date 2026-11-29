@@ -2565,7 +2565,7 @@ async fn focus_requires_the_token_checks_the_page_and_reports_a_missing_desktop(
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
     let body = json_body(response).await;
-    assert_eq!(body["focused"], false);
+    assert_eq!(body["accepted"], false);
     assert_eq!(body["reason"], "no_desktop");
     let available = app
         .clone()
@@ -2592,7 +2592,8 @@ async fn focus_requires_the_token_checks_the_page_and_reports_a_missing_desktop(
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{body}");
-        assert_eq!(json_body(response).await["focused"], true);
+        // "Request accepted": the window comes forward later, on its own thread.
+        assert_eq!(json_body(response).await["accepted"], true);
         assert_eq!(seen.lock().unwrap().last().unwrap().as_deref(), page);
     }
     let no_body = app
@@ -2638,4 +2639,32 @@ async fn focus_requires_the_token_checks_the_page_and_reports_a_missing_desktop(
         .await
         .unwrap();
     assert_eq!(json_body(available).await["available"], true);
+    // A window that cannot take the request: an honest refusal.
+    service
+        .desktop
+        .attach(Arc::new(|_page: Option<&str>| false));
+    let response = app_after(&service, post("{}", Some("test-token"))).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_body(response).await["reason"], "window_unavailable");
+    // Stopping engine: the request is ignored, the window is never asked.
+    let asked = Arc::new(Mutex::new(0));
+    let count = asked.clone();
+    service.desktop.attach(Arc::new(move |_page: Option<&str>| {
+        *count.lock().unwrap() += 1;
+        true
+    }));
+    service.shutdown.cancel();
+    let response = app_after(&service, post("{}", Some("test-token"))).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = json_body(response).await;
+    assert_eq!(body["accepted"], false);
+    assert_eq!(body["reason"], "stopping");
+    assert_eq!(*asked.lock().unwrap(), 0);
+}
+
+async fn app_after(
+    service: &Service,
+    request: axum::http::Request<Body>,
+) -> axum::response::Response {
+    api::router(service.clone()).oneshot(request).await.unwrap()
 }

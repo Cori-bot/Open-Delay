@@ -19,8 +19,11 @@ export function Tip({ text, align = 'start', className = '', children }: { text:
   const shown = useRef(false);
   const anchor = useRef<HTMLSpanElement>(null);
   const timer = useRef<number | undefined>(undefined);
+  // Escape is heard from the first hover or focus, so it also cancels a bubble still waiting to open.
+  const escape = useRef((event: KeyboardEvent) => { if (event.key === 'Escape') hide(); });
   const show = (delay: number) => {
     window.clearTimeout(timer.current);
+    document.addEventListener('keydown', escape.current);
     setInstant(delay === 0 && tipWarmth.warm(performance.now()));
     timer.current = window.setTimeout(() => {
       // Keep the bubble on screen: flip to the other edge of the control when it would overflow.
@@ -33,19 +36,14 @@ export function Tip({ text, align = 'start', className = '', children }: { text:
       setOpen(true);
     }, delay);
   };
-  const hide = () => {
+  function hide() {
     window.clearTimeout(timer.current);
+    document.removeEventListener('keydown', escape.current);
     if (shown.current) tipWarmth.closed(performance.now());
     shown.current = false;
     setOpen(false);
-  };
-  useEffect(() => () => window.clearTimeout(timer.current), []);
-  useEffect(() => {
-    if (!open) return;
-    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') { shown.current = false; setOpen(false); } };
-    document.addEventListener('keydown', escape);
-    return () => document.removeEventListener('keydown', escape);
-  }, [open]);
+  }
+  useEffect(() => { const listener = escape.current; return () => { window.clearTimeout(timer.current); document.removeEventListener('keydown', listener); }; }, []);
   return <span ref={anchor} className={`tip-anchor ${className}`} onPointerEnter={event => { if (event.pointerType !== 'touch') show(tipWarmth.delay(performance.now())); }} onPointerLeave={hide} onFocus={() => show(0)} onBlur={hide}>
     {children(id)}
     <span role="tooltip" id={id} className={`tip tip-${side} ${below ? 'tip-below' : ''}`} data-open={open} data-instant={instant || undefined}>{text}</span>

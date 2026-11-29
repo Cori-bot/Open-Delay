@@ -90,7 +90,7 @@ export const api = {
   /** G: whether a desktop window is attached to the engine (the dock then brings it forward). */
   focusAvailable: (signal?: AbortSignal) => request('/focus', value => flag(value, 'available'), undefined, signal),
   /** G: brings the desktop window forward on `page`; an engine without it answers 409 `no_desktop`. */
-  focus: (page?: string) => request('/focus', value => flag(value, 'focused'), page ? { page } : {}),
+  focus: (page?: string) => request('/focus', value => flag(value, 'accepted'), page ? { page } : {}),
 };
 function flag(value: unknown, key: string): boolean {
   if (!value || typeof value !== 'object' || typeof (value as Record<string, unknown>)[key] !== 'boolean') throw new Error(`Invalid ${key} response`);

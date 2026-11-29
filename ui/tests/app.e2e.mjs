@@ -150,12 +150,15 @@ try {
         const question = page.getByRole('button', {name: lang === 'fr' ? 'Revenir au direct, Couper ou Panique : quelle différence ?' : 'Go live, Cut or Panic: what is the difference?', exact: true});
         await question.click();
         assert.equal(await question.getAttribute('aria-expanded'), 'true');
-        const answer = page.locator(`[id="${await question.getAttribute('aria-controls')}"]`);
+        const answerId = await question.getAttribute('aria-controls');
+        assert.ok(answerId, 'an open question names its answer');
+        const answer = page.locator(`[id="${answerId}"]`);
         assert.match(await answer.innerText(), lang === 'fr' ? /Couper[\s\S]*Panique/ : /Cut[\s\S]*Panic/);
         const other = page.getByRole('button', {name: lang === 'fr' ? 'Ma clé de stream est-elle en sécurité ?' : 'Is my stream key safe?', exact: true});
         await other.click();
-        await page.waitForFunction(id => !document.getElementById(id), await question.getAttribute('aria-controls'));
+        await page.waitForFunction(id => !document.getElementById(id), answerId);
         assert.equal(await question.getAttribute('aria-expanded'), 'false', 'opening a question closes the other');
+        assert.equal(await question.getAttribute('aria-controls'), null, 'a closed question points at no missing answer');
         await page.getByRole('searchbox').fill(lang === 'fr' ? 'cle de stream' : 'stream key');
         assert.ok(await page.locator('.faq-item').count() >= 1 && await page.locator('.faq-item').count() < 6, 'search narrows the list');
         await page.getByRole('searchbox').fill('');
@@ -287,6 +290,21 @@ try {
         assert.match(await page.locator('.cut-status').innerText(), fr ? /Panique/ : /Panic/);
         await page.locator('.cut-length button', {hasText:'10'}).click();
         assert.notEqual(await cut.getAttribute('aria-disabled'), 'true');
+        // Escape also cancels a bubble still waiting to open (no timer left behind).
+        {
+          const panicTip = page.locator(`[id="${(await panic.getAttribute('aria-describedby')).split(' ')[0]}"]`);
+          await page.mouse.move(0, 0); await page.waitForTimeout(1100);
+          await panic.hover(); await page.waitForTimeout(100);
+          await page.keyboard.press('Escape'); await page.waitForTimeout(500);
+          assert.notEqual(await panicTip.getAttribute('data-open'), 'true', 'Escape cancels a pending bubble');
+          await page.mouse.move(0, 0);
+        }
+        // Go live cancels an armed Panic or Cut.
+        await panic.click();
+        assert.match(await panic.innerText(), fr ? /Confirmer : direct immédiat/ : /Confirm: live now/);
+        await page.locator('.live-button').click();
+        assert.match(await panic.innerText(), fr ? /^Panique$/ : /^Panic$/, 'Go live disarms Panic');
+        await page.locator('.live-button').blur();
         await panic.click();
         assert.match(await panic.innerText(), fr ? /Confirmer : direct immédiat/ : /Confirm: live now/);
         await page.keyboard.press('Escape');

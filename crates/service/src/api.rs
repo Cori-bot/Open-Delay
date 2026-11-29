@@ -380,8 +380,10 @@ struct FocusRequest {
 async fn focus_available(State(service): State<Service>) -> Json<Value> {
     Json(json!({"available": service.desktop.attached()}))
 }
-/// G: `POST /api/v1/focus` `{page?}` brings the desktop window to the front (and
-/// opens `page`). `409` `no_desktop` for an engine running without the desktop app.
+/// G: `POST /api/v1/focus` `{page?}` asks the desktop window to come to the front
+/// (and open `page`). The answer means "request accepted": the window is shown
+/// asynchronously on its own thread. `409` `no_desktop` for an engine running
+/// without the desktop app, `503` `stopping` while the engine stops.
 async fn focus(
     State(service): State<Service>,
     body: Result<Option<Json<FocusRequest>>, JsonRejection>,
@@ -394,18 +396,32 @@ async fn focus(
     if page.is_some_and(|page| !crate::FOCUS_PAGES.contains(&page)) {
         return refusal(StatusCode::BAD_REQUEST, "invalid_page", "Unknown page");
     }
+    let refused = |code: StatusCode, reason: &str, message: &str| {
+        (
+            code,
+            Json(json!({"success":false,"accepted":false,"reason":reason,"message":message})),
+        )
+            .into_response()
+    };
+    if service.shutdown.is_cancelled() {
+        return refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "stopping",
+            "The engine is stopping",
+        );
+    }
     match service.desktop.focus(page) {
-        Some(true) => Json(json!({"success":true,"focused":true})).into_response(),
-        Some(false) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"success":false,"focused":false,"reason":"window_unavailable","message":"The desktop window could not be shown"})),
-        )
-            .into_response(),
-        None => (
+        Some(true) => Json(json!({"success":true,"accepted":true})).into_response(),
+        Some(false) => refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "window_unavailable",
+            "The desktop window cannot take the request",
+        ),
+        None => refused(
             StatusCode::CONFLICT,
-            Json(json!({"success":false,"focused":false,"reason":"no_desktop","message":"No desktop window is attached to this engine"})),
-        )
-            .into_response(),
+            "no_desktop",
+            "No desktop window is attached to this engine",
+        ),
     }
 }
 #[derive(serde::Deserialize, Default)]

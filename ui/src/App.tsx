@@ -147,14 +147,24 @@ export function App() {
   const showOnboarding = !showIntro && (setupOpen || (!!engine.preferences && !engine.preferences.onboarding_complete && !dismissedOnboarding));
   const apiPort = engine.status?.endpoints ? Number(new URL(engine.status.endpoints.api_base).port) : 0;
   // G: the OBS dock brought this window forward (POST /api/v1/focus) and asks for a page.
+  // Only events sent to this window count. While a dialog is open (a destination
+  // form, a confirmation), the page change waits for it to close so no draft is lost;
+  // unsaved page edits still go through the usual "unsaved changes" prompt.
   const navigateRef = useRef(navigate);
   useEffect(() => { navigateRef.current = navigate; });
   useEffect(() => {
     if (!isDesktop()) return;
-    let stopped = false; let remove: (() => void) | undefined;
-    void listen<unknown>('focus-page', event => { const target = event.payload; if (typeof target === 'string' && pages.some(item => item.id === target)) navigateRef.current(target as Page); })
+    let stopped = false; let remove: (() => void) | undefined; let waiting: MutationObserver | undefined;
+    const dialogOpen = () => !!document.querySelector('[role="dialog"], [role="alertdialog"]');
+    const open = (target: Page) => {
+      waiting?.disconnect(); waiting = undefined;
+      if (!dialogOpen()) { navigateRef.current(target); return; }
+      waiting = new MutationObserver(() => { if (dialogOpen()) return; waiting?.disconnect(); waiting = undefined; navigateRef.current(target); });
+      waiting.observe(document.body, { childList: true, subtree: true });
+    };
+    void listen<unknown>('focus-page', event => { const target = event.payload; if (typeof target === 'string' && pages.some(item => item.id === target)) open(target as Page); }, { target: 'main' })
       .then(unlisten => { if (stopped) unlisten(); else remove = unlisten; }).catch(() => undefined);
-    return () => { stopped = true; remove?.(); };
+    return () => { stopped = true; remove?.(); waiting?.disconnect(); };
   }, []);
   return <MotionConfig reducedMotion="user"><div className="app-shell">
     <a className="skip-link" href="#main">{t('Aller au contenu', 'Skip to content')}</a>
@@ -195,7 +205,7 @@ function Dashboard({ engine, t, navigate, startSetup, cutHandle }: { engine: Eng
   const firstRun = !!engine.preferences && !enabledRoutes.length;
   // Variant B2: the only "Go live" button, wide and green, in the emergency row with Cut and Panic (as on the dock and Stream Deck).
   // AGY-m10: never blocked by a running command.
-  const goLive = <Tip align="start" className="cut-tip" text={<><b>{t('Revenir au direct', 'Go live')}</b>{t('Retour au direct en douceur : le différé continue jusqu’à la prochaine image clé du direct, puis la sortie bascule. Les secondes encore en attente sont sautées. Annule aussi une préparation en cours.', 'Smooth return to live: the delayed output continues until the next live keyframe, then switches. Seconds still waiting are skipped. Also cancels a pending preparation.')}<small>{t('Pour ne plus rien diffuser du différé, même une seconde, utilisez Panique.', 'To stop sending delayed content at once, use Panic.')}</small></>}>{tip => <button type="button" className="button live-button" aria-describedby={tip} disabled={disconnected} onClick={() => void run({ action: 'go_live' })}><Icon name="routes" size={16}/>{t('Revenir au direct', 'Go live')}</button>}</Tip>;
+  const goLive = <Tip align="start" className="cut-tip" text={<><b>{t('Revenir au direct', 'Go live')}</b>{t('Retour au direct en douceur : le différé continue jusqu’à la prochaine image clé du direct, puis la sortie bascule. Les secondes encore en attente sont sautées. Annule aussi une préparation en cours.', 'Smooth return to live: the delayed output continues until the next live keyframe, then switches. Seconds still waiting are skipped. Also cancels a pending preparation.')}<small>{t('Pour ne plus rien diffuser du différé, même une seconde, utilisez Panique.', 'To stop sending delayed content at once, use Panic.')}</small></>}>{tip => <button type="button" className="button live-button" aria-describedby={tip} aria-disabled={disconnected || undefined} onClick={() => { if (disconnected) return; void run({ action: 'go_live' }); }}><Icon name="routes" size={16}/>{t('Revenir au direct', 'Go live')}</button>}</Tip>;
   const resources = <EngineResources t={t} lang={t('fr', 'en') as Language}/>;
   return <div className="dashboard-page">
     <div className="page-title"><div className="page-heading"><h1>{t('Contrôle du direct', 'Live control')}</h1><OutputsPill/></div><button className="text-button" onClick={() => navigate('setup')}>{t('Configurer mon stream', 'Set up my stream')}<Icon name="arrow" size={16}/></button></div>

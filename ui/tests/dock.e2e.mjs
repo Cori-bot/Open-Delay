@@ -141,7 +141,7 @@ try {
     for (const [list, size, present] of [[routes.slice(0, 1), { width: 600, height: 520 }, false], [three, { width: 600, height: 520 }, true], [three, { width: 260, height: 200 }, false], [three, { width: 260, height: 420 }, true]]) {
       const page = await browser.newPage({ viewport: size, reducedMotion: 'reduce' });
       await page.addInitScript(() => { localStorage.setItem('open-delay.language', 'fr'); });
-      const focusCalls = [];
+      const focusCalls = []; let focusChecks = 0; let desktopGone = false;
       await page.route('**/api/v1/**', async request => {
         const url = new URL(request.request().url()); let data;
         if (url.pathname.endsWith('/session')) data = { token: 'isolated-test' };
@@ -150,7 +150,7 @@ try {
         else if (url.pathname.endsWith('/routes')) data = { routes: list };
         else if (url.pathname.endsWith('/preferences')) data = preferences;
         // G: an attached desktop window; the dock asks it to come forward instead of opening a tab.
-        else if (url.pathname.endsWith('/focus')) { if (request.request().method() === 'POST') { focusCalls.push(request.request().postDataJSON()); data = { success: true, focused: true }; } else data = { available: true }; }
+        else if (url.pathname.endsWith('/focus')) { if (request.request().method() === 'POST') { focusCalls.push(request.request().postDataJSON()); data = { success: true, accepted: true }; } else { focusChecks += 1; data = { available: !desktopGone }; } }
         else data = { entries: [] };
         await request.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(data) });
       });
@@ -164,6 +164,11 @@ try {
       if (present) {
         assert.equal(await outputs.locator('li').count(), 3);
         assert.match(await outputs.innerText(), /Twitch[\s\S]*Délai actif[\s\S]*30 s[\s\S]*YouTube[\s\S]*En attente[\s\S]*—/i);
+        // "Not grouped" stays visible, as a short tag in a narrow dock (the full words stay for screen readers).
+        const narrow = size.width <= 340;
+        assert.equal(await outputs.locator('.outside-short').isVisible(), narrow, `${label}: short not-grouped tag`);
+        assert.equal(await outputs.locator('.outside-long').evaluate(element => element.getBoundingClientRect().width > 2), !narrow, `${label}: long not-grouped label`);
+        assert.match(await outputs.locator('.outside-long').textContent(), /hors groupe/);
       }
       const { wide, tall } = await page.evaluate(() => ({ wide: document.documentElement.scrollWidth - innerWidth, tall: document.documentElement.scrollHeight - innerHeight }));
       assert.ok(wide <= 0 && tall <= 0, `${label}: no page scroll (${wide}, ${tall})`);
@@ -184,6 +189,22 @@ try {
         assert.deepEqual(focusCalls, [{ page: 'dashboard' }], `${label}: focus requested`);
         await page.waitForTimeout(200);
         assert.equal(page.context().pages().length, tabs, `${label}: no browser tab opened`);
+        // The window closed since: the click checks again and opens a tab (or offers a link if blocked).
+        const checks = focusChecks; desktopGone = true;
+        const popup = page.context().waitForEvent('page', { timeout: 3000 }).catch(() => null);
+        await open.click();
+        const tab = await popup;
+        assert.ok(focusChecks > checks, `${label}: availability checked on click`);
+        assert.equal(focusCalls.length, 1, `${label}: no focus asked of a gone window`);
+        if (tab) { assert.match(tab.url(), /full=1/); await tab.close(); }
+        else await page.locator('.dock-blocked a').waitFor({ timeout: 1000 });
+        // Direct cancels an armed Panic.
+        const panicButton = page.getByRole('button', { name: 'Panique', exact: true });
+        await panicButton.click();
+        await page.getByRole('button', { name: 'Confirmer : direct immédiat', exact: true }).waitFor();
+        await page.getByRole('button', { name: 'Revenir au direct', exact: true }).click();
+        await panicButton.waitFor({ timeout: 1000 });
+        assert.equal(await page.locator('.panic-button.armed').count(), 0, `${label}: Direct disarms Panic`);
       }
       report.push(`${label}: list ${present ? 'shown' : 'hidden'}`);
       await page.close();

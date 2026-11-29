@@ -93,7 +93,8 @@ pub const FOCUS_PAGES: [&str; 7] = [
     "settings",
 ];
 
-/// Brings the desktop window to the front, on `page` when given; `false` when it could not.
+/// Asks the desktop window to come to the front, on `page` when given. It only queues the
+/// request (the window is shown on its own thread, later): `false` when it was not accepted.
 pub type FocusHandler = Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
 
 /// Link from the engine to the desktop app embedding it. The desktop registers its
@@ -107,7 +108,7 @@ impl DesktopLink {
     pub fn attached(&self) -> bool {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
-    /// `None` without a desktop window, otherwise whether it came forward.
+    /// `None` without a desktop window, otherwise whether the request was accepted.
     pub fn focus(&self, page: Option<&str>) -> Option<bool> {
         // Called outside the lock: the handler talks to the window event loop.
         let handler = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()?;

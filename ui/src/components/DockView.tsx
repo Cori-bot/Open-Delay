@@ -51,15 +51,26 @@ export function DockView() {
     void api.focusAvailable(abort.signal).then(setDesktop).catch(() => { if (!abort.signal.aborted) setDesktop(false); });
     return () => abort.abort();
   }, [reachable, instance]);
+  // The window may have closed since the last check: availability is asked again on
+  // each click. A tab opened after that wait can be blocked as a pop-up: a plain link
+  // is then offered instead.
+  const [blocked, setBlocked] = useState(false);
+  const openTab = () => {
+    const tab = window.open(FULL_APP, '_blank');
+    if (tab) { tab.opener = null; setBlocked(false); } else setBlocked(true);
+  };
   const openApp = (event: MouseEvent<HTMLAnchorElement>) => {
     if (!desktop) return;
     event.preventDefault();
-    void api.focus('dashboard').catch(() => { setDesktop(false); window.open(FULL_APP, '_blank', 'noopener,noreferrer'); });
+    void api.focusAvailable()
+      .then(available => { setDesktop(available); if (!available) throw new Error('no desktop'); return api.focus('dashboard'); })
+      .then(() => setBlocked(false))
+      .catch(() => { setDesktop(false); openTab(); });
   };
   const openLabel = desktop ? t('Afficher la fenêtre Open-Delay', 'Show the Open-Delay window') : t('Ouvrir Open-Delay en entier', 'Open the full Open-Delay');
   // H: with several outputs, a tall dock also lists them (CSS shows it from 400 px high).
   const outputs = engine.routes.filter(route => route.enabled);
-  const stateLabels = { degraded: t('Dégradé', 'Degraded'), recovering: t('Reconnexion', 'Reconnecting'), error: t('Erreur', 'Error'), waiting: t('En attente', 'Waiting'), preparing: t('Préparation', 'Preparing'), delayed: t('Délai actif', 'Delay active'), live: t('Direct', 'Live') };
+  const stateLabels = { degraded: t('Dégradé', 'Degraded'), recovering: t('Reconnexion', 'Reconnecting'), error: t('Erreur', 'Error'), waiting: t('En attente', 'Waiting'), preparing: t('Préparation', 'Preparing'), returning: t('Retour au direct', 'Returning live'), delayed: t('Délai actif', 'Delay active'), live: t('Direct', 'Live') };
   const live = summarizeLive(status, engine.routes);
   const { connected, issue, ready, actual, mixed, mode, target, preparing, disconnected, state } = live;
   const unreachable = !status && !!engine.error;
@@ -69,6 +80,7 @@ export function DockView() {
     : issue ? t('Vérifiez vos sorties', 'Check your outputs')
     : disconnected ? t('Aucune sortie connectée', 'No connected output')
     : mixed ? t('Délai minimum des sorties', 'Minimum output delay')
+    : state === 'returning' ? t('Retour au direct · 0 s', 'Returning to live · 0 s')
     : preparing && target > 0 ? t(`Préparation · ${Math.max(0, Math.ceil((target - ready) / 1000))} s`, `Preparing · ${Math.max(0, Math.ceil((target - ready) / 1000))} s`)
     : t('Délai effectif', 'Effective delay');
   return <MotionConfig reducedMotion="user"><div className="dock-shell"><div className={`dock ${outputs.length >= 2 ? 'has-outputs' : ''}`} data-state={state}>
@@ -78,6 +90,7 @@ export function DockView() {
       {/* Desktop attached: POST /api/v1/focus; otherwise (engine alone) the full interface opens in a new tab. */}
       <a className="icon-button dock-open" href={FULL_APP} target="_blank" rel="noopener noreferrer" aria-label={openLabel} title={openLabel} onClick={openApp}><Icon name="external" size={15}/></a>
     </header>
+    {blocked && <p className="dock-blocked" role="status"><a href={FULL_APP} target="_blank" rel="noopener noreferrer" onClick={() => setBlocked(false)}>{t('Ouvrir Open-Delay dans un onglet', 'Open Open-Delay in a tab')}<Icon name="external" size={13}/></a></p>}
     {engine.error && status && <div className="dock-error" role="alert"><p title={t(engine.error.fr, engine.error.en)}>{t(engine.error.fr, engine.error.en)}</p><button type="button" className="icon-button" aria-label={t('Fermer le message', 'Dismiss the message')} title={t('Fermer le message', 'Dismiss the message')} onClick={() => engine.setError(null)}><Icon name="close" size={14}/></button></div>}
     <section className="dock-readout" aria-label={t('Délai', 'Delay')}>
       <p className={`dock-delay ${tone} ${disconnected ? 'empty' : ''}`}><b>{disconnected ? '—' : Math.floor(actual / 1000)}</b>{!disconnected && <small>s</small>}</p>
@@ -88,15 +101,17 @@ export function DockView() {
       {presets.map(value => <button key={value} type="button" aria-pressed={chosen(value)} className={chosen(value) ? 'chosen' : ''} disabled={disconnected || busy} onClick={() => void run(delayCommand(value, live))}>{value}<small>s</small></button>)}
     </div>
     <div className="dock-actions">
-      <button type="button" className={`button secondary dock-live ${state === 'live' ? 'chosen' : ''}`} aria-pressed={state === 'live'} aria-label={t('Revenir au direct', 'Go live')} disabled={disconnected} onClick={() => void run({ action: 'go_live' })}><Icon name="routes" size={15}/><span className="dock-live-long">{t('Revenir au direct', 'Go live')}</span><span className="dock-live-short">{t('Direct', 'Live')}</span></button>
+      <button type="button" className={`button secondary dock-live ${state === 'live' ? 'chosen' : ''}`} aria-pressed={state === 'live'} aria-label={t('Revenir au direct', 'Go live')} disabled={disconnected} onClick={() => { cut.current?.disarm(); void run({ action: 'go_live' }); }}><Icon name="routes" size={15}/><span className="dock-live-long">{t('Revenir au direct', 'Go live')}</span><span className="dock-live-short">{t('Direct', 'Live')}</span></button>
       <CutControls compact handle={cut} key={engine.preferences?.hotkeys.dump_seconds ?? 5} connected={connected} run={run} initialSeconds={engine.preferences?.hotkeys.dump_seconds ?? 5} mode={mode} t={t}/>
     </div>
     {outputs.length >= 2 && <ul className="dock-outputs" aria-label={t('Sorties', 'Outputs')}>
       {outputs.map(route => {
         const runtime = status?.routes.find(item => item.id === route.id);
-        const key = routeStateKey(runtime);
+        // A route moving to 0 s is a return to live, not a preparation.
+        const base = routeStateKey(runtime);
+        const key = base === 'preparing' && runtime?.desired_delay_ms === 0 ? 'returning' : base;
         const tone = ['degraded', 'recovering', 'error'].includes(key) ? 'warning' : runtime?.is_connected ? 'online' : '';
-        return <li key={route.id}><span className="dock-output-name" title={route.name}>{route.name}</span><span className={`dock-output-state ${tone}`}><span className="status-dot" aria-hidden="true"/>{stateLabels[key]}{!route.include_in_group && <span className="dock-output-outside"> · {t('hors groupe', 'not grouped')}</span>}</span><b className="dock-output-delay">{runtime?.is_connected ? `${Math.floor(runtime.effective_delay_ms / 1000)} s` : '—'}</b></li>;
+        return <li key={route.id}><span className="dock-output-name" title={route.name}>{route.name}</span><span className={`dock-output-state ${tone}`}><span className="status-dot" aria-hidden="true"/>{stateLabels[key]}{!route.include_in_group && <span className="dock-output-outside" title={t('Hors groupe : les commandes du dock ne la pilotent pas', 'Not grouped: the dock commands do not control it')}><span className="outside-long"> · {t('hors groupe', 'not grouped')}</span><span className="outside-short" aria-hidden="true">{t('hors', 'solo')}</span></span>}</span><b className="dock-output-delay">{runtime?.is_connected ? `${Math.floor(runtime.effective_delay_ms / 1000)} s` : '—'}</b></li>;
       })}
     </ul>}
     <div className="dock-foot">

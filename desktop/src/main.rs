@@ -366,19 +366,33 @@ const FOCUS_PAGE_EVENT: &str = "focus-page";
 
 /// G: the OBS dock's "open" link (`POST /api/v1/focus`) brings this window forward,
 /// on the requested page, instead of opening a second copy of the UI in a browser.
-fn attach_window(app: &tauri::AppHandle, service: &Service) {
+/// The API handler runs on a Tokio worker: it only posts the work to the main thread
+/// (`run_on_main_thread` never waits), so it cannot block on the event loop, even
+/// while `RunEvent::Exit` stops the engine there. A stopping engine takes nothing.
+pub(crate) fn attach_window(app: &tauri::AppHandle, service: &Service) {
     let app = app.clone();
+    let shutdown = service.shutdown.clone();
     service.desktop.attach(Arc::new(move |page: Option<&str>| {
-        if !show_main_window(&app) {
+        if shutdown.is_cancelled() {
             return false;
         }
-        if let Some(page) = page {
-            if let Err(error) = app.emit_to("main", FOCUS_PAGE_EVENT, page) {
-                eprintln!("Cannot send the requested page to the window: {error}");
-            }
-        }
-        true
+        let handle = app.clone();
+        let page = page.map(str::to_owned);
+        app.run_on_main_thread(move || focus_window(&handle, page.as_deref()))
+            .is_ok()
     }));
+}
+
+/// Main thread: show, restore and focus the window, then tell it which page to open.
+fn focus_window(app: &tauri::AppHandle, page: Option<&str>) {
+    if !show_main_window(app) {
+        return;
+    }
+    if let Some(page) = page {
+        if let Err(error) = app.emit_to("main", FOCUS_PAGE_EVENT, page) {
+            eprintln!("Cannot send the requested page to the window: {error}");
+        }
+    }
 }
 
 fn run_native_command(app: &tauri::AppHandle, label: &'static str, name: &'static str) {

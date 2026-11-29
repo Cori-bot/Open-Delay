@@ -12,7 +12,7 @@ export { ARM_MS, CONFIRM_MIN_MS } from './useTwoStep';
 type Translate = (fr: string, en: string) => string;
 type Action = 'dump' | 'panic';
 /** Lets a shortcut press Cut or Panic like a click: the first press arms, a second one confirms. */
-export type CutHandle = { request: (action: Action) => void };
+export type CutHandle = { request: (action: Action) => void; disarm: () => void };
 const presets = [5, 10, 30];
 
 /**
@@ -22,7 +22,8 @@ const presets = [5, 10, 30];
  * works identically with mouse, keyboard, screen readers and shortcuts routed
  * through `handle`. Escape, or leaving the controls, disarms. `compact` (OBS dock)
  * keeps the same safety but drops the length picker and the bubbles: it cuts the
- * saved length (`initialSeconds`). `lead` opens the row (the dashboard's "Go live").
+ * saved length (`initialSeconds`). `lead` opens the row (the dashboard's "Go live"):
+ * pressing it disarms Cut and Panic.
  */
 export function CutControls({ connected, run, initialSeconds, mode, t, compact = false, handle, lead }: { connected: RouteStatus[]; run: (command: Omit<Command, 'id'>) => Promise<void>; initialSeconds: number; mode: 'instant' | 'overlay'; t: Translate; compact?: boolean; handle?: Ref<CutHandle>; lead?: ReactNode }) {
   const [seconds, setSeconds] = useState(initialSeconds);
@@ -33,7 +34,7 @@ export function CutControls({ connected, run, initialSeconds, mode, t, compact =
     if ((armed === 'dump' && dump) || (armed === 'panic' && !panic)) disarm();
   }, [armed, dump, panic, disarm]);
   const arm = (action: Action, detail: number) => press(action, detail, () => run(action === 'dump' ? { action: 'dump', seconds } : { action: 'panic' }));
-  useImperativeHandle(handle, () => ({ request: action => { if (action === 'dump' ? !dump : panic) arm(action, 1); } }));
+  useImperativeHandle(handle, () => ({ request: action => { if (action === 'dump' ? !dump : panic) arm(action, 1); }, disarm }));
   const hints: Record<CutBlock, string> = {
     disconnected: t('Aucune sortie connectée.', 'No connected output.'),
     issue: t('Indisponible tant qu’une sortie est en erreur ou en reconnexion.', 'Unavailable while an output is failing or reconnecting.'),
@@ -50,7 +51,8 @@ export function CutControls({ connected, run, initialSeconds, mode, t, compact =
   // The dock has no room for bubbles over the delay: there the status line (read by screen readers) explains instead.
   const explain = (text: ReactNode, align: 'start' | 'end', render: (tip?: string) => ReactNode) => compact ? render() : <Tip text={text} align={align} className="cut-tip">{render}</Tip>;
   return <div className="cut-controls" onBlur={event => { if (armed && !event.currentTarget.contains(event.relatedTarget as Node | null)) disarm(); }}>
-    <div className="cut-row">
+    {/* Any other press in the row (Go live, a length) cancels an armed Cut or Panic. */}
+    <div className="cut-row" onClickCapture={event => { if (armed && !(event.target as Element).closest('.cut-button, .panic-button')) disarm(); }}>
       {lead}
       {!compact && <div className="cut-length" role="group" aria-label={t('Durée à couper', 'Length to cut')}>
         {presets.map(value => <button type="button" key={value} aria-pressed={seconds === value} className={seconds === value ? 'chosen' : ''} onClick={() => { disarm(); setSeconds(value); }}>{value}<small>s</small></button>)}
