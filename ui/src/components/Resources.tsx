@@ -35,7 +35,7 @@ export function TwitchIngestPicker({ t, value, choose }: { t: Translate; value: 
     <button type="button" className="button secondary twitch-ingests-load" disabled={busy} onClick={() => void load()}>
       <Icon name="refresh" size={15}/>{busy ? t('Demande à Twitch…', 'Asking Twitch…') : ingests ? t('Actualiser la liste Twitch', 'Refresh Twitch list') : t('Choisir un serveur Twitch', 'Choose a Twitch server')}
     </button>
-    <small>{t('La liste est demandée à Twitch (ingest.twitch.tv) uniquement quand vous cliquez. Aucune clé ni donnée de compte n’est envoyée.', 'The list is requested from Twitch (ingest.twitch.tv) only when you click. No key or account data is sent.')}</small>
+    <small>{t('Demandée à Twitch seulement au clic, sans clé ni compte.', 'Asked from Twitch only on click, with no key or account.')}</small>
     {error && <p role="alert" className="field-error">{error}</p>}
     {ingests && <div className="twitch-ingest-list" role="group" aria-label={t('Serveurs Twitch', 'Twitch servers')}>
       {ingests.map((ingest, index) => <button type="button" key={`${ingest.rtmps_url}-${index}`} aria-pressed={value === ingest.rtmps_url} className="twitch-ingest" onClick={() => choose(ingest.rtmps_url)}>
@@ -44,7 +44,7 @@ export function TwitchIngestPicker({ t, value, choose }: { t: Translate; value: 
         <span className="twitch-ingest-url">{ingest.rtmps_url}</span>
       </button>)}
     </div>}
-    {ingests && <small>{t('Ordre proposé par Twitch pour votre connexion. La clé de stream reste dans OBS.', 'Order suggested by Twitch for your connection. The stream key stays in OBS.')}</small>}
+    {ingests && <small>{t('Ordre proposé par Twitch pour votre connexion.', 'Order suggested by Twitch for your connection.')}</small>}
   </div>;
 }
 

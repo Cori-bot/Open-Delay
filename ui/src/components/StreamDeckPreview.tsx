@@ -21,7 +21,7 @@ export function StreamDeckPreview({ t }: { t: Translate }) {
   const action = actions[selected];
 
   return <section className="deck-preview" aria-label={t('Découvrir les actions Stream Deck', 'Explore Stream Deck actions')}>
-    <div className="deck-preview-toolbar"><span className="deck-demo-badge">{t('APERÇU INTERACTIF', 'INTERACTIVE PREVIEW')}</span><button type="button" className="deck-view-toggle" aria-pressed={perspective} onClick={() => setPerspective(value => !value)}>{perspective ? t('Vue de face', 'Front view') : t('Vue en relief', 'Perspective view')}</button></div>
+    <div className="deck-preview-toolbar"><button type="button" className="deck-view-toggle" aria-pressed={perspective} onClick={() => setPerspective(value => !value)}>{perspective ? t('Vue de face', 'Front view') : t('Vue en relief', 'Perspective view')}</button></div>
     <div className={`deck-preview-scene ${perspective ? 'is-perspective' : ''}`}>
       <div className="deck-preview-device">
         <div className="deck-preview-brand"><BrandMark size={15}/><span>open-delay</span></div>
@@ -33,8 +33,7 @@ export function StreamDeckPreview({ t }: { t: Translate }) {
         </div>
       </div>
     </div>
-    <p className="deck-preview-hint">{t('Sélectionnez une touche pour comprendre son rôle.', 'Select a key to learn what it does.')}</p>
+    <p className="deck-preview-hint">{t('Sélectionnez une touche pour voir son rôle. Aperçu : aucune commande envoyée.', 'Select a key to see what it does. Preview: no commands sent.')}</p>
     <div id={detailId} className="deck-action-detail" role="status" aria-live="polite" aria-atomic="true"><span>{action.name}</span><h2>{action.title}</h2><p>{action.detail}</p></div>
-    <p className="deck-preview-disclaimer">{t('Démonstration locale. Aucune commande envoyée, aucun matériel connecté détecté ici.', 'Local demonstration. No commands sent; connected hardware is not detected here.')}</p>
   </section>;
 }

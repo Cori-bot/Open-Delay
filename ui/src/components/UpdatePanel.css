@@ -1,4 +1,5 @@
-.update-panel { margin-top: 24px; }
+.update-panel { margin-top: 0; }
+.update-panel + .settings-form { margin-top: 16px; }
 .update-panel-heading { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
 .update-panel-heading h2 { margin: 0 0 4px; }
 .update-panel-heading span { color: var(--muted); font-size: 11px; }

@@ -12,6 +12,7 @@ export function Tip({ text, align = 'start', className = '', children }: { text:
   const id = useId();
   const [open, setOpen] = useState(false);
   const [side, setSide] = useState(align);
+  const [below, setBelow] = useState(false);
   const anchor = useRef<HTMLSpanElement>(null);
   const timer = useRef<number | undefined>(undefined);
   const show = (delay: number) => {
@@ -21,6 +22,8 @@ export function Tip({ text, align = 'start', className = '', children }: { text:
       const rect = anchor.current?.getBoundingClientRect();
       const width = Math.min(300, window.innerWidth * 0.8);
       if (rect) setSide(align === 'start' ? (rect.left + width > window.innerWidth - 8 ? 'end' : 'start') : (rect.right - width < 8 ? 'start' : 'end'));
+      // Bubbles open above; near the top of the window there is no room, so they open below.
+      if (rect) setBelow(rect.top < 240 && window.innerHeight - rect.bottom > rect.top);
       setOpen(true);
     }, delay);
   };
@@ -34,6 +37,6 @@ export function Tip({ text, align = 'start', className = '', children }: { text:
   }, [open]);
   return <span ref={anchor} className={`tip-anchor ${className}`} onPointerEnter={event => { if (event.pointerType !== 'touch') show(350); }} onPointerLeave={hide} onFocus={() => show(0)} onBlur={hide}>
     {children(id)}
-    <span role="tooltip" id={id} className={`tip tip-${side}`} data-open={open}>{text}</span>
+    <span role="tooltip" id={id} className={`tip tip-${side} ${below ? 'tip-below' : ''}`} data-open={open}>{text}</span>
   </span>;
 }

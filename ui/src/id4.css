@@ -19,7 +19,6 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,su
 .free-label{color:#9a9a9a;font-size:8px;letter-spacing:.7px}.version{color:#7a7a7a}
 .app-main{background:#0a0a0a}.app-main main{max-width:1320px;margin:0 auto;padding:38px 42px 46px}
 .topbar{height:60px;min-height:60px;background:#0a0a0a;border-color:#ffffff0d;padding:0 42px}
-.topbar-metrics small{color:#9a9a9a;font-size:9px}.topbar-metrics b{color:#ededed;font-family:inherit;font-variant-numeric:tabular-nums;font-size:11px}.topbar-metrics .local-badge{color:#9a9a9a;border-color:#ffffff14}
 .connection-label{font-size:9px;letter-spacing:.6px;color:#9a9a9a}.connection-label.online{color:#ededed}
 .app-footer{border-color:#ffffff0d;color:#7a7a7a}.tiny-diamond{background:#ededed}
 .eyebrow{display:none}

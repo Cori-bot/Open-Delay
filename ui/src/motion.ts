@@ -1,5 +1,6 @@
+/** Mirrors the CSS motion tokens (--dur-fast, --dur-base, --ease-out-expo in studio.css). */
 export const motionTokens = {
-  duration: { instant: .08, fast: .18, normal: .35, slow: .6, crawl: 1 },
+  duration: { instant: .08, fast: .14, base: .2, normal: .35, slow: .6, crawl: 1 },
   easing: { smooth: [.22, 1, .36, 1] as const },
   distance: { sm: 8, md: 16, lg: 24, xl: 48 },
   scale: { subtle: .98, press: .95, pop: 1.04, entrance: .85, waveStart: .1 },

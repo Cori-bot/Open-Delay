@@ -151,6 +151,31 @@ PFX is mostly available from cloud-HSM offers. Options:
 - An OV/EV certificate from a CA whose cloud signing tool works with
   `signCommand`. Use the PFX path above only if the CA delivers a PFX.
 
+### Free options, and what does not work
+
+- **Self-signed certificate: no.** Windows does not trust it, so SmartScreen
+  shows the same warning. Users would have to import the certificate
+  themselves, which is worse than the warning.
+- **SignPath Foundation (free for open source): not eligible today.** Its terms
+  (https://signpath.org/terms) require an OSI-approved license with no
+  commercial dual license. The Open-Delay license
+  (`LicenseRef-OpenDelay-NoSale-1.0`, source-available, no sale) does not meet
+  this. If the project ever moves to an OSI license, apply at
+  https://signpath.org/apply. SignPath then requires MFA for every member, a
+  manual approval of each release, signing from the CI build, and a "Code
+  signing policy" page. The publisher shown is "SignPath Foundation", not
+  Open-Delay.
+- **Free without a certificate: build SmartScreen reputation.**
+  - Keep the same installer name and the same download source (GitHub
+    Releases).
+  - Submit each new installer as a false positive at
+    https://www.microsoft.com/wdsi/filesubmission ("Software developer").
+  - Publish to winget (`microsoft/winget-pkgs`).
+  - The warning goes away as downloads build up. Users can click "More info →
+    Run anyway" in the meantime. The release page and the README say so.
+- **Cheapest paid option:** Azure Trusted Signing / Artifact Signing (about
+  10 USD per month, identity validation required), wired as above.
+
 ## Publish a version
 
 1. Update `[workspace.package].version` in `Cargo.toml`, `desktop/tauri.conf.json`,

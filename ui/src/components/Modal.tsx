@@ -1,16 +1,28 @@
 import { Dialog } from '@base-ui/react/dialog';
+import { useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { useReducedMotion } from 'motion/react';
 import { AppIcon } from './AppIcon';
 
-export function Modal({ title, children, close, footer }: { title: string; children: ReactNode; close: () => void; footer?: ReactNode }) {
+/**
+ * Centred dialog. Escape, the close button and the backdrop play a short exit
+ * before `close` runs (at once with reduced motion). `dismissible={false}` keeps
+ * it open meanwhile, e.g. while a save is running.
+ */
+export function Modal({ title, children, close, closeLabel, footer, dismissible = true }: { title: string; children: ReactNode; close: () => void; closeLabel: string; footer?: ReactNode; dismissible?: boolean }) {
+  const [open, setOpen] = useState(true);
+  const reduceMotion = useReducedMotion();
+  const closed = useRef(false);
+  const finish = () => { if (closed.current) return; closed.current = true; close(); };
   return (
-    <Dialog.Root open onOpenChange={(open) => { if (!open) close(); }}>
+    // `!open` means the dismissal started here while it was allowed: only then does the end of the exit close it.
+    <Dialog.Root open={open} onOpenChange={(next) => { if (next || !dismissible) return; if (reduceMotion) finish(); else setOpen(false); }} onOpenChangeComplete={(next) => { if (!next && !open) finish(); }}>
       <Dialog.Portal>
         <Dialog.Backdrop className="dialog-backdrop" />
         <Dialog.Popup className="dialog" aria-describedby={undefined}>
           <div className="dialog-head">
             <Dialog.Title>{title}</Dialog.Title>
-            <Dialog.Close className="icon-button" aria-label="Fermer / Close">
+            <Dialog.Close className="icon-button" aria-label={closeLabel} disabled={!dismissible}>
               <AppIcon name="close" />
             </Dialog.Close>
           </div>

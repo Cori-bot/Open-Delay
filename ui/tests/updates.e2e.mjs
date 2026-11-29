@@ -48,7 +48,11 @@ try {
     await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(data)});
   });
   const page=await context.newPage();const errors=[];page.on('pageerror',e=>errors.push(e.message));
-  await page.goto(`${origin}/?page=settings`);
+  // The NEW badge in the sidebar leads to the Updates tab, which carries the badge too.
+  await page.goto(`${origin}/?page=dashboard`);
+  await page.locator('.sidebar .update-nav-badge').waitFor();
+  await page.locator('.sidebar nav button',{hasText:'Settings'}).click();
+  await page.locator('[role=tab][aria-selected=true] .update-nav-badge').waitFor();
   const install=page.getByRole('button',{name:'Download and install',exact:true});await install.waitFor();
   await page.getByText('Stop all outputs before installing an update.',{exact:true}).waitFor();
   assert.equal(await install.isDisabled(),true,'Even an output outside the group blocks installing');
@@ -59,7 +63,7 @@ try {
   await page.evaluate(()=>window.emitNative('command-result',{success:false,reason:'buffer_not_ready',status:window.nativeStatusFixture,results:[]}));
   await page.getByText('Command refused: not enough history',{exact:true}).waitFor();
   runtime.is_connected=false;status.is_connected=false;
-  await page.goto(`${origin}/?page=settings`);
+  await page.goto(`${origin}/?page=settings&tab=updates`);
   await install.waitFor();await install.click();
   await page.getByRole('button',{name:'Install and restart',exact:true}).click();
   await page.waitForTimeout(700);

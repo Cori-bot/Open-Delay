@@ -6,7 +6,8 @@
 .route-warnings-badge:hover{background:var(--raised)}
 .route-warnings-badge:focus-visible,.route-warnings-badge[data-popup-open]{outline:2px solid var(--accent);outline-offset:2px}
 .route-warnings-positioner{z-index:150;outline:none}
-.route-warnings-popup{box-sizing:border-box;width:min(360px,var(--available-width));max-height:min(var(--available-height),420px);overflow-y:auto;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--raised);color:var(--text);box-shadow:0 12px 28px #0009;font-size:13px;line-height:1.45;transform-origin:var(--transform-origin);transition:opacity .12s ease-out,transform .12s ease-out}
+.route-warnings-popup{box-sizing:border-box;width:min(360px,var(--available-width));max-height:min(var(--available-height),420px);overflow-y:auto;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--raised);color:var(--text);box-shadow:0 12px 28px #0009;font-size:13px;line-height:1.45;transform-origin:var(--transform-origin);transition:opacity var(--dur-fast) var(--ease-out-expo),transform var(--dur-fast) var(--ease-out-expo)}
+.route-warnings-popup[data-ending-style]{transition-duration:var(--dur-instant)}
 .route-warnings-popup[data-starting-style],.route-warnings-popup[data-ending-style]{opacity:0;transform:scale(.97)}
 .route-warnings-title{margin:0 0 10px;font-size:13px;font-weight:650}
 .route-warnings-popup ul{display:grid;gap:12px;margin:0;padding:0;list-style:none}

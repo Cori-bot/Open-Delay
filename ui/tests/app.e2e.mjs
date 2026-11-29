@@ -94,7 +94,8 @@ try {
       if (current === 'routes' && (width === 320 || width === 1440)) {
         // C-7: Twitch is asked only on the explicit click; choosing a server fills the field.
         assert.equal(twitchReads, 0, `${lang}/${width}: no Twitch request on page load`);
-        await page.locator('.route-card').filter({ hasText: 'Twitch' }).getByRole('button').last().click();
+        // Platforms without an output are offered as "Add" chips.
+        await page.getByRole('button', { name: lang === 'fr' ? 'Ajouter Twitch' : 'Add Twitch', exact: true }).click();
         const dialog = page.getByRole('dialog');
         const server = dialog.locator('input[placeholder="rtmps://server.example/app"]');
         assert.equal(await server.inputValue(), 'rtmps://ingest.global-contribute.live-video.net/app');
@@ -136,9 +137,11 @@ try {
       }
       if (current === 'help') {
         // AGY-I26: the media and "live now" answers match what the engine ships.
+        await page.locator('.media-details summary').click();
         const help = await page.locator('main').innerText();
         assert.doesNotMatch(help, /pas encore pris en charge|not supported yet/, `${lang}/${width}: no outdated codec claim`);
-        assert.match(help, lang === 'fr' ? /Enhanced RTMP[\s\S]*multipiste/ : /Enhanced RTMP[\s\S]*multitrack/);
+        assert.match(help, lang === 'fr' ? /Enhanced RTMP[\s\S]*multipiste[\s\S]*vertical[\s\S]*Aitum/ : /Enhanced RTMP[\s\S]*multitrack[\s\S]*Vertical[\s\S]*Aitum/);
+        await page.getByRole('tab', {name: 'Questions', exact: true}).click();
         await page.locator('details summary', {hasText: lang === 'fr' ? 'Je dois revenir au direct immédiatement' : 'I need to return to live now'}).click();
         assert.match(await page.locator('details[open]').innerText(), lang === 'fr' ? /Panique[\s\S]*Couper/ : /Panic[\s\S]*Cut/);
       }
@@ -337,6 +340,7 @@ try {
         } finally { preferences.hotkeys = saved; }
       }
       if(width===1440 && current==='settings') {
+        await page.getByRole('tab', {name: lang === 'fr' ? 'Raccourcis' : 'Shortcuts', exact: true}).click();
         await page.getByText(lang === 'fr' ? 'Panique (direct immédiat)' : 'Panic (live now)', {exact:true}).waitFor();
         await page.getByText(lang === 'fr' ? 'Couper le différé' : 'Cut the delayed output', {exact:true}).waitFor();
         // UR5: seconds fields can be emptied while typing and are clamped on blur.
@@ -389,7 +393,7 @@ try {
       console.log(`OK ${lang} ${width} ${current}`);
     }
     if (lang === 'fr' && width === 1100) {
-      await page.goto(`${origin}/?page=settings`);
+      await page.goto(`${origin}/?page=settings&tab=shortcuts`);
       const delayField = page.getByLabel('Durée du raccourci personnalisé', {exact:true});
       await delayField.fill('75');
       await page.getByRole('navigation').getByRole('button', {name:'Aide',exact:true}).click();
@@ -427,7 +431,7 @@ try {
       assert.equal(await page.getByRole('dialog').count(), 0);
       await page.goto(`${origin}/?page=routes`);
       await page.setViewportSize({width:760,height:400});
-      await page.getByRole('button', {name:'Configurer',exact:true}).first().click();
+      await page.locator('.platform-chip').first().click();
       const dialog = page.getByRole('dialog');
       await dialog.getByRole('button', {name:'Enregistrer',exact:true}).scrollIntoViewIfNeeded();
       const saveBox = await dialog.getByRole('button', {name:'Enregistrer',exact:true}).boundingBox();
@@ -440,7 +444,7 @@ try {
       preferences.hotkeys.go_live = 'Ctrl+Shift+L';
       await page.goto(`${origin}/?page=dashboard`);
       const goLive = page.getByRole('button',{name:'Revenir au direct',exact:true});
-      await page.getByText('Commandes du groupe · 0 sortie(s) activée(s), 0 connectée(s)', {exact:true}).waitFor();
+      await page.getByText('Groupe · 0/0 connectée(s)', {exact:true}).waitFor();
       assert.equal(await goLive.isDisabled(),true);
       const reads = routeReads;
       configuredRoutes = [route,second];
@@ -509,17 +513,17 @@ try {
       await page.goto(`${origin}/?page=setup`);
       await page.getByText('Set up an output in the assistant to get your OBS address.', {exact:true}).waitFor();
       assert.equal(await page.getByRole('combobox', {name:'Output to connect',exact:true}).count(), 0);
-      configuredRoutes = [route];
-      route.include_in_group=false;
-      status.routes=[runtime];
+      // The quick start only shows while no output is configured, and leads to the destinations.
+      status.routes=[];
       await page.goto(`${origin}/?page=dashboard`);
-      await page.getByRole('button',{name:'Set up my output',exact:true}).waitFor();
-      route.include_in_group=true;
+      await page.getByRole('button',{name:'Set up my output',exact:true}).click();
+      await page.waitForFunction(()=>document.activeElement?.id==='main');
+      assert.match(await page.locator('main h1').innerText(), /Destinations/);
+      configuredRoutes = [route];
       status.routes=[{...runtime,is_connected:false,transport_state:'disconnected',error:null}];
       await page.goto(`${origin}/?page=dashboard`);
-      await page.getByRole('button',{name:'View my OBS address',exact:true}).click();
-      await page.waitForFunction(()=>document.activeElement?.id==='main');
-      assert.match(await page.locator('main h1').innerText(), /Set|Connect|Configuration/i);
+      await page.locator('.destination-card').waitFor();
+      assert.equal(await page.locator('.quick-start').count(), 0, 'no quick start once an output exists');
       preferences.onboarding_complete=false;
       await page.goto(`${origin}/?page=dashboard`);
       await page.getByRole('dialog').waitFor();
@@ -606,7 +610,8 @@ try {
     await desktop.getByText('rtmps://b.rtmps.youtube.com/live2',{exact:true}).waitFor({timeout:5000});
     await desktop.locator('.copy-field').filter({hasText:'/youtube-main'}).waitFor({timeout:5000});
     // U-I3: both sessions save settings from the same stale revision; no change is lost.
-    for (const page of [desktop, dock]) { await page.goto(`${origin}/?page=settings`); await page.getByLabel('Durée du raccourci personnalisé',{exact:true}).waitFor(); }
+    await desktop.goto(`${origin}/?page=settings&tab=general`); await desktop.getByRole('checkbox',{name:/Quitter à la fermeture de la fenêtre/}).waitFor();
+    await dock.goto(`${origin}/?page=settings&tab=shortcuts`); await dock.getByLabel('Durée du raccourci personnalisé',{exact:true}).waitFor();
     await desktop.getByRole('checkbox',{name:/Quitter à la fermeture de la fenêtre/}).check({force:true});
     await desktop.getByRole('button',{name:'Enregistrer les réglages',exact:true}).click();
     await desktop.getByText('Réglages enregistrés.',{exact:true}).waitFor();
@@ -620,6 +625,9 @@ try {
     assert.equal(engine.prefs.quit_on_close, true, 'The desktop change survives the dock save');
     assert.equal(engine.prefs.lan_ingest, true, 'The change saved during the dock write survives');
     // Each session shows the other one's saved values.
+    // Sub-tabs share one draft: switching tabs shows the values saved meanwhile.
+    await desktop.getByRole('tab',{name:'Raccourcis',exact:true}).click();
+    await dock.getByRole('tab',{name:'Général',exact:true}).click();
     const desktopDelay = desktop.getByLabel('Durée du raccourci personnalisé',{exact:true});
     for (let tries = 0; await desktopDelay.inputValue() !== '75' && tries < 50; tries++) await desktop.waitForTimeout(100);
     assert.equal(await desktopDelay.inputValue(), '75');
@@ -660,7 +668,7 @@ try {
         else data = {entries:[]};
         await request.fulfill({status:200,contentType:'application/json',body:JSON.stringify(data)});
       });
-      await page.goto(`${origin}/?page=routes`,{waitUntil:'domcontentloaded'});
+      await page.goto(`${origin}/?page=setup&tab=lan`,{waitUntil:'domcontentloaded'});
       const panel = page.locator('.lan-panel'); await panel.waitFor({timeout:5000});
       const label = `${lang}/${width}/${scenario}`;
       assert.match(await panel.innerText(), lang === 'fr' ? /OBS sur un autre PC/ : /OBS on another PC/, label);
@@ -680,12 +688,10 @@ try {
         assert.equal(await lanCopy.innerText(), `rtmp://192.168.1.20:49155/youtube~${secrets[0]}`, `${label}: secret shown on request`);
         await page.locator('.route-lan').getByRole('button', {name: fr ? 'Masquer le secret' : 'Hide the secret', exact:true}).click();
         assert.equal(await lanCopy.innerText(), 'rtmp://192.168.1.20:49155/youtube~••••••••', `${label}: secret hidden again`);
-        assert.match(await page.locator('.route-lan').innerText(), lang === 'fr' ? /Clé de stream inchangée/ : /Stream key unchanged/);
+        assert.match(await page.locator('.lan-routes').innerText(), lang === 'fr' ? /Clé de stream inchangée/ : /Stream key unchanged/);
         assert.match(await panel.innerText(), lang === 'fr' ? /réseaux privés uniquement/ : /private networks only/);
         // SR1: the LAN stream and its secret travel in clear text.
         assert.match(await panel.innerText(), lang === 'fr' ? /circulent en clair : à utiliser uniquement sur un réseau privé de confiance/ : /travel unencrypted: use them only on a trusted private network/, `${label}: clear-text warning`);
-        // The local address stays next to the LAN one.
-        await page.locator('.copy-field code', {hasText:'rtmp://127.0.0.1:49155/youtube'}).first().waitFor();
         if (captures && (width === 1280 || width === 360)) await page.screenshot({path:`${captures}/lan-${lang}-${width}.png`, fullPage: width === 360});
         // Choose the other network: every LAN URL follows.
         await panel.getByRole('combobox').click();
