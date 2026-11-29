@@ -84,6 +84,7 @@ summary{color:var(--text);font-size:13px;cursor:pointer}summary:hover{color:#fff
 /* Keep modal controls outside the scrollable content: sticky footers covered form fields. */
 .dialog { display: flex; flex-direction: column; padding: 0; overflow: hidden; max-height: calc(100dvh - 32px); }
 .dialog-head { flex: none; padding: 16px 24px; }
+.dialog-title-brand { display: inline-flex; align-items: center; gap: 10px; }
 .dialog-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 24px 24px; }
 .dialog-footer { flex: none; padding: 14px 24px; border-top: 1px solid var(--line); background: var(--panel); }
 .dialog-footer .dialog-actions { margin: 0; }

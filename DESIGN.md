@@ -82,7 +82,7 @@ Panneaux aux coins arrondis, champs et commandes plus compacts. Les repères de 
 
 ## Components
 
-Le panneau de contrôle expose l’état de sortie, le délai mesuré, la consigne, l’historique disponible et les commandes de direct. Les pages secondaires utilisent des panneaux, champs et dialogues cohérents. Base UI fournit dialogues et menus, Lucide les icônes d’action et Sonner les confirmations ponctuelles. Les transitions respectent `prefers-reduced-motion`.
+Le panneau de contrôle expose l’état de sortie, le délai mesuré, la consigne, l’historique disponible et les commandes de direct. Le dock OBS (`/dock`) est une vue à part, sans taille minimale : marque, état, délai effectif en grand, préréglages, Direct / Couper / Panique avec les mêmes confirmations, et le mode lorsque la hauteur le permet ; ses tailles suivent le dock (unités de conteneur). Les pages secondaires utilisent des panneaux, champs et dialogues cohérents. Base UI fournit dialogues et menus, Lucide les icônes d’action et Sonner les confirmations ponctuelles. Les transitions respectent `prefers-reduced-motion`.
 
 ## Do's and Don'ts
 

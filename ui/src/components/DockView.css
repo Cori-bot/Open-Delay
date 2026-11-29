@@ -1,0 +1,68 @@
+/* OBS dock (/dock): one screen, no minimum size. Sized from the dock itself
+   (container units) so the delay stays the largest thing at any size. */
+html:has(.dock-shell) { overflow-x: hidden; }
+.dock-shell { container: dock / size; height: 100vh; height: 100dvh; min-height: 190px; }
+.dock { display: flex; flex-direction: column; gap: 6px; height: 100%; max-width: 620px; margin: 0 auto; padding: 8px; }
+
+.dock > * { flex: none; }
+.dock-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.dock-brand { color: var(--text); }
+.dock-state { display: inline-flex; align-items: center; gap: 6px; min-width: 0; margin-right: auto; overflow: hidden; color: #cbcbce; font-size: 10.5px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; white-space: nowrap; text-overflow: ellipsis; }
+.dock-state.online { color: #c3e3cb; }
+.dock-state.online .status-dot { background: var(--live); }
+.dock-state.warning { color: #f1d5a2; }
+.dock-state.warning .status-dot { background: var(--warning); }
+.dock-open.icon-button { width: 30px; height: 30px; margin: -3px -3px -3px 0; }
+
+.dock-error { padding: 5px 8px; border: 1px solid #814e4b; border-radius: 7px; background: #2c1c1c; color: #ffe3df; font-size: 11.5px; line-height: 1.35; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+
+.dock > .dock-readout { flex: 1 1 0; }
+.dock-readout { display: grid; align-content: center; justify-items: center; min-height: 0; overflow: hidden; text-align: center; }
+.dock-delay { display: flex; align-items: baseline; margin: 0; color: #fff; font-size: clamp(30px, min(26cqh, 34cqw), 128px); font-weight: 600; line-height: .92; letter-spacing: -.045em; font-variant-numeric: tabular-nums; }
+.dock-delay small { margin-left: .12em; color: #b5b5b9; font-size: .32em; font-weight: 500; letter-spacing: 0; }
+.dock-delay:not(.online) b { color: #d6d6d8; }
+/* No connected output: a quiet dash, not a heavy bar. */
+.dock-delay.empty b { color: #77777d; font-size: .5em; font-weight: 400; }
+.dock-caption { margin: 4px 0 0; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .03em; }
+.dock-progress { width: min(100%, 220px); height: 5px; margin-top: 6px; accent-color: var(--warning); }
+.dock-progress::-webkit-progress-bar { border-radius: 5px; background: #504733; }
+.dock-progress::-webkit-progress-value { border-radius: 5px; background: var(--warning); }
+
+/* Presets: Stream Deck-like keys, number first. */
+.dock-presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.dock-presets button { min-width: 0; min-height: 34px; padding: 4px; border: 1px solid #49494d; border-radius: 8px; background: #262628; color: #f3f3f1; font-size: 15px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.dock-presets button small { margin-left: 1px; color: #bbbabe; font-size: 10px; }
+.dock-presets button:hover:not(:disabled) { border-color: #b4b4b8; background: #303033; }
+.dock-presets button.chosen { border-color: #e9e9e7; background: #38383b; }
+.dock-presets button:disabled { opacity: .48; }
+
+/* Direct / Cut / Panic on one row; CutControls keeps its two-click safety. */
+.dock-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.dock-actions .cut-controls, .dock-actions .cut-row { display: contents; }
+.dock-actions .button { min-width: 0; min-height: 40px; padding: 6px; gap: 6px; font-size: 12.5px; line-height: 1.15; white-space: nowrap; }
+.dock-actions .button svg { flex: none; }
+.dock-live.chosen { border-color: #496351; background: #24342a; color: #d1ead7; }
+
+.dock-foot { display: flex; justify-content: center; min-width: 0; }
+.dock-mode.mode-switch { justify-self: stretch; width: 100%; padding: 3px; }
+.dock-mode button { flex: 1; min-width: 0; min-height: 30px; padding: 4px 8px; font-size: 12.5px; }
+
+/* Roomier docks: bigger keys. */
+@container dock (min-height: 380px) {
+  .dock { gap: 10px; padding: 12px; }
+  .dock-presets button { min-height: 46px; font-size: 18px; }
+  .dock-actions .button { min-height: 48px; font-size: 13px; }
+  .dock-caption { font-size: 12px; }
+}
+/* Short docks: the delay and the actions first; the mode stays in the full app. */
+@container dock (max-height: 279px) {
+  .dock-foot { display: none; }
+}
+@container dock (max-height: 229px) {
+  .dock-caption { display: none; }
+}
+/* Narrow docks: icons only above the action labels, so the labels never squeeze. */
+@container dock (max-width: 380px) {
+  .dock-actions .button { flex-direction: column; gap: 2px; font-size: 11.5px; }
+  .dock-actions .button svg { width: 14px; height: 14px; }
+}

@@ -1,4 +1,5 @@
 import { AppIcon } from './AppIcon';
+import { BrandMark } from './Brand';
 
 type Props = {
   available: boolean;
@@ -9,7 +10,7 @@ type Props = {
 /** First run only: shown while no output is configured. */
 export function QuickStart({ available, t, configure }: Props) {
   return <section className="quick-start" aria-labelledby="quick-start-title">
-    <span className="quick-start-mark"><AppIcon name="setup" size={22}/></span>
+    <span className="quick-start-mark"><BrandMark size={22}/></span>
     <div className="quick-start-body">
       <h2 id="quick-start-title">{available ? t('Votre régie commence ici', 'Your studio starts here') : t('Connexion au moteur…', 'Connecting to the engine…')}</h2>
       <p>{t('L’assistant ajoute votre destination et relie OBS ou Streamlabs. Vous pilotez ensuite le délai ici.', 'The assistant adds your output and connects OBS or Streamlabs. Then you control the delay here.')}</p>
