@@ -7,12 +7,9 @@ import type { AlertSoundKind } from './api';
 import { useEngine } from './useEngine';
 import { DestinationServerPicker, EngineResources } from './components/Resources';
 import { useUpdates } from './useUpdates';
-import { UpdatePanel } from './components/UpdatePanel';
 import { defaultAlerts, platforms } from './types';
 import type { AlertsPreferences, Language, Preferences, RouteConfig, RouteStatus } from './types';
 import { canonicalHotkey, isAllowedHotkey } from './hotkeys';
-import { OverlayEditor } from './components/OverlayEditor';
-import { QuickStart } from './components/QuickStart';
 import { StreamDeckPreview } from './components/StreamDeckPreview';
 import { SetupProgress } from './components/SetupProgress';
 import { SelectField } from './components/SelectField';
@@ -36,7 +33,6 @@ import { LanPanel, useLan } from './components/LanAccess';
 import { SegmentIndicator, SubTabs, TabPanel } from './components/SubTabs';
 import { visibleWarnings } from './warnings';
 import { OutputsContext, OutputsPill } from './components/OutputsPill';
-import { Faq } from './components/Faq';
 import { StreamSummary } from './components/StreamSummary';
 import { RollingNumber } from './components/RollingNumber';
 import { Meter } from './components/Meter';
@@ -45,6 +41,10 @@ type Page = 'dashboard' | 'routes' | 'overlay' | 'streamdeck' | 'setup' | 'help'
 type Translate = (fr: string, en: string) => string;
 type Engine = ReturnType<typeof useEngine>;
 const WelcomeIntro = lazy(() => import('./components/WelcomeIntro').then(module => ({ default: module.WelcomeIntro })));
+const OverlayEditor = lazy(() => import('./components/OverlayEditor').then(module => ({ default: module.OverlayEditor })));
+const QuickStart = lazy(() => import('./components/QuickStart').then(module => ({ default: module.QuickStart })));
+const Faq = lazy(() => import('./components/Faq').then(module => ({ default: module.Faq })));
+const UpdatePanel = lazy(() => import('./components/UpdatePanel').then(module => ({ default: module.UpdatePanel })));
 type Navigate = (page: Page, tab?: string) => void;
 const pages: { id: Page; fr: string; en: string; icon: string }[] = [
   { id: 'dashboard', fr: 'Tableau de bord', en: 'Dashboard', icon: 'dashboard' }, { id: 'routes', fr: 'Multi-stream', en: 'Multi-stream', icon: 'routes' }, { id: 'overlay', fr: 'Overlay', en: 'Overlay', icon: 'overlay' }, { id: 'streamdeck', fr: 'Stream Deck', en: 'Stream Deck', icon: 'deck' }, { id: 'setup', fr: 'Configuration', en: 'Setup', icon: 'setup' }, { id: 'help', fr: 'Aide', en: 'Help', icon: 'help' }, { id: 'settings', fr: 'Paramètres', en: 'Settings', icon: 'settings' },
@@ -187,7 +187,7 @@ export function App() {
       <main id="main" tabIndex={-1}>{engine.error && <div className="error-banner" role="alert"><Icon name="warn"/><div><strong>{engine.status ? t('Action à vérifier.', 'Check the last action.') : t('Le moteur est injoignable.', 'The engine is unavailable.')}</strong><p>{t(engine.error.fr, engine.error.en)}</p>{!engine.status && <p>{t('Démarrez Open-Delay ou vérifiez que ses ports sont disponibles.', 'Start Open-Delay or check that its ports are available.')}</p>}</div><button className="button quiet" onClick={() => { engine.setError(null); void engine.refresh().catch(cause => engine.setError(describeError(cause))); }}>{t('Réessayer', 'Retry')}</button></div>}
         {!engine.status && isDesktop() && <Panel title={t('Connexion au moteur', 'Engine connection')}><p>{t('Attribuer automatiquement deux ports libres sans toucher aux autres applications.', 'Automatically allocate two free ports without touching other applications.')}</p><button className="button secondary" onClick={() => void retryService(0, 0).then(engine.reconnect).catch(cause => engine.setError(describeError(cause)))}>{t('Relancer avec des ports libres', 'Retry with free ports')}</button></Panel>}
         {routeStates.filter(route => route.error).map(route => <div className="error-banner" role="alert" key={route.id}><Icon name="warn"/><div><strong>{engine.routes.find(item => item.id === route.id)?.name ?? route.id}</strong><p>{route.error}</p></div></div>)}
-        <div key={page} className="page-view">
+        <Suspense fallback={null}><div key={page} className="page-view">
           {page === 'dashboard' && <Dashboard engine={engine} t={t} navigate={navigate} startSetup={() => setSetupOpen(true)} cutHandle={cutHandle}/>}
           {page === 'routes' && <Routes engine={engine} t={t}/>}
           {page === 'overlay' && <OverlayEditor tab={tabs.overlay} setTab={selectTab} onDirtyChange={setHasUnsavedChanges} t={t} lang={lang} routes={engine.routes} status={engine.transportError ? null : engine.status} port={apiPort}/>}
@@ -195,7 +195,7 @@ export function App() {
           {page === 'setup' && <Setup engine={engine} t={t} tab={tabs.setup} setTab={selectTab} start={() => setSetupOpen(true)} replayIntro={() => setIntroOpen(true)}/>}
           {page === 'help' && <Help engine={engine} t={t} lang={lang} tab={tabs.help} setTab={selectTab} navigate={navigate}/>}
           {page === 'settings' && <Settings engine={engine} t={t} tab={tabs.settings} setTab={selectTab} onDirtyChange={setHasUnsavedChanges} updateAvailable={updateAvailable} updatesPanel={<UpdatePanel updates={updates} engineReady={!!engine.status && !engine.transportError} active={!!engine.status?.routes.some(route => route.is_connected)} t={t}/>}/>}
-        </div>
+        </div></Suspense>
       </main>
     </div></OutputsContext.Provider>
     <Notifications/>

@@ -114,7 +114,7 @@ try {
     });
     for (const current of pages) {
       await page.goto(`${origin}/?page=${current}`,{waitUntil:'domcontentloaded'});
-      await page.locator('main').waitFor(); await page.waitForTimeout(250);
+      await page.locator('main h1').waitFor({ state:'visible', timeout:5000 });
       assert.equal(await page.locator('main h1').count(),1,`${lang}/${width}/${current}: heading`);
       const overflow=await page.evaluate(()=>document.documentElement.scrollWidth-document.documentElement.clientWidth);
       assert.ok(overflow<=1,`${lang}/${width}/${current}: horizontal overflow ${overflow}px`);
