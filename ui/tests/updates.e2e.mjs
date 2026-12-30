@@ -1,4 +1,5 @@
 import { chromium } from 'playwright';
+import { launchHeadless } from './headless.mjs';
 import { createServer } from 'vite';
 import assert from 'node:assert/strict';
 const server=await createServer({server:{host:'127.0.0.1',port:0,strictPort:false},logLevel:'error'});
@@ -9,7 +10,7 @@ const status={sequence:1,version:'0.2.0',mode:'instant',effective_mode:'live',is
 const output={id:'custom-id',name:'Custom Twitch',platform:'twitch',local_app:'custom-path',upstream_url:'rtmp://live.twitch.tv/app',enabled:true,include_in_group:false};
 try {
   await server.listen(); const origin=`http://127.0.0.1:${server.httpServer.address().port}`;
-  browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true});
+  browser=await launchHeadless(chromium, {executablePath:process.env.CHROMIUM_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true});
   const context=await browser.newContext({viewport:{width:1100,height:820},reducedMotion:'reduce'});
   context.setDefaultTimeout(10000);
   await context.addInitScript(({origin,status})=>{

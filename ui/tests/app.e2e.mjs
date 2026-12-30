@@ -1,4 +1,5 @@
 import { chromium } from 'playwright';
+import { launchHeadless } from './headless.mjs';
 import { createServer } from 'vite';
 import assert from 'node:assert/strict';
 
@@ -14,7 +15,7 @@ const metrics = {process:{cpu_percent:0.3,cpu_window_ms:10000,logical_cores:8,wo
 const status = {sequence:1,version:'0.1.0',mode:'instant',effective_mode:'instant_delayed',is_connected:true,desired_delay_ms:30000,effective_delay_ms:30000,transition_in_progress:false,overlay_hidden:false,routes:[runtime],preferences,endpoints:{api_base:'http://127.0.0.1:49154',rtmp_port:49155}};
 try {
   await server.listen(); const address=server.httpServer.address(); const origin=`http://127.0.0.1:${address.port}`;
-  browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true,timeout:15000});
+  browser=await launchHeadless(chromium, {executablePath:process.env.CHROMIUM_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true,timeout:15000});
   for (const lang of ['fr','en']) for (const width of [320,640,721,760,800,1001,1100,1440,1920]) {
     preferences.onboarding_complete = true;
     status.is_connected = true;

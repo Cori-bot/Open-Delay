@@ -1,5 +1,6 @@
 // Real engine + built UI, isolated first-run data and loopback ports. No media ingestion.
 import { chromium } from 'playwright';
+import { launchHeadless } from './headless.mjs';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -59,7 +60,7 @@ try {
   assert.equal(routes.filter(route => route.enabled).length, 1, 'Only one preset is enabled');
   assert.match(initial.version, /^\d+\.\d+\.\d+/, 'Status exposes the engine version');
 
-  browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
+  browser = await launchHeadless(chromium, { executablePath: process.env.CHROMIUM_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true });
   // Each fresh context exercises an actual first-run presentation, not simulated API data.
   for (const viewport of [{ width: 1280, height: 720 }, { width: 320, height: 480 }]) {
     const context = await browser.newContext({ viewport, reducedMotion: 'reduce', locale: 'fr-FR' });

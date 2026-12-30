@@ -1,5 +1,6 @@
 // Real service + real browser-source document, isolated data and dynamic ports.
 import { chromium } from 'playwright';
+import { launchHeadless } from './headless.mjs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import assert from 'node:assert/strict';
@@ -24,7 +25,7 @@ try {
   const prefs=await (await fetch(`${origin}/api/v1/preferences`,{headers})).json();
   const prefResponse=await fetch(`${origin}/api/v1/preferences`,{method:'POST',headers,body:JSON.stringify({...prefs,language:'en',onboarding_complete:true})});
   assert.equal(prefResponse.status,200);
-  browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true});
+  browser=await launchHeadless(chromium, {executablePath:process.env.CHROMIUM_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true});
   const context=await browser.newContext({viewport:{width:1100,height:900},reducedMotion:'reduce'});
   await context.addInitScript(()=>localStorage.setItem('open-delay.language','en'));
   const errors=[]; const commands=[];

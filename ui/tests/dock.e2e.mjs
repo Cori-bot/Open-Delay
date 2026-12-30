@@ -1,4 +1,5 @@
 import { chromium } from 'playwright';
+import { launchHeadless } from './headless.mjs';
 import { createServer } from 'vite';
 import assert from 'node:assert/strict';
 
@@ -22,7 +23,7 @@ let browser;
 try {
   await server.listen();
   const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
-  browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true, timeout: 15000 });
+  browser = await launchHeadless(chromium, { executablePath: process.env.CHROMIUM_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true, timeout: 15000 });
   for (const lang of ['fr', 'en']) for (const size of sizes) for (const scenario of ['live', 'offline']) {
     const connected = scenario === 'live';
     const page = await browser.newPage({ viewport: size, reducedMotion: 'reduce' });
