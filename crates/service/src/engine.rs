@@ -1203,7 +1203,7 @@ async fn publisher(
         service.clone(),
         route.clone(),
         generation,
-        key,
+        key.clone(),
         media.clone(),
         notify.clone(),
         commands_rx,
@@ -1213,6 +1213,7 @@ async fn publisher(
     ));
     service.publish();
     let mut output_joined = false;
+    let mut graceful_stop = false;
     let result=async {
         write(&mut writer,&rtmp::user_control(0,stream_id)).await?;
         write(&mut writer,&rtmp::on_status(stream_id,"NetStream.Publish.Start","Publishing to local delay route").map_err(|_|Fault("Command encoding failed"))?).await?;
@@ -1249,7 +1250,22 @@ async fn publisher(
                         rtmp::USER_CONTROL=>reply_ping(&mut writer,&message).await?,
                         rtmp::COMMAND_AMF0|rtmp::COMMAND_AMF3=>{
                             let command=amf0::command(&message).map_err(|_|Fault("Unsupported publisher command encoding"))?;
-                            if matches!(command.name.as_str(),"deleteStream"|"closeStream"|"FCUnpublish"){return Ok(());}
+                            let stream_end = match command.name.as_str() {
+                                "deleteStream" => message.stream_id == 0
+                                    && command.arguments.first().and_then(amf0::Value::as_number)
+                                        == Some(stream_id as f64),
+                                "closeStream" => message.stream_id == stream_id
+                                    && command.arguments.is_empty(),
+                                _ => false,
+                            };
+                            let unpublish = command.name == "FCUnpublish"
+                                && message.stream_id == 0
+                                && command.arguments.get(1).and_then(amf0::Value::as_str)
+                                    == Some(key.as_str());
+                            if unpublish || stream_end {
+                                graceful_stop = true;
+                                return Ok(());
+                            }
                         }
                         rtmp::AUDIO|rtmp::VIDEO|rtmp::DATA_AMF0|rtmp::DATA_AMF3|rtmp::AGGREGATE=>{
                             if message.stream_id!=stream_id{return Err(Fault("Multiple message streams per route are unsupported"));}
@@ -1274,8 +1290,62 @@ async fn publisher(
     // Notify before cancellation so a final complete message can be observed;
     // termination intentionally does not drain an obsolete delayed session.
     notify.notify_waiters();
-    cancel.cancel();
+    let drain_timeout = if graceful_stop && result.is_ok() {
+        let final_source_ms = media
+            .lock()
+            .map_err(|_| Fault("Media state unavailable"))?
+            .latest_source;
+        service
+            .lock_controller()
+            .begin_drain(&route.id, generation, final_source_ms)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    if let Some(timeout_ms) = drain_timeout {
+        service.publish();
+        if !output_joined {
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let mut progress = tokio::time::interval_at(
+                Instant::now() + Duration::from_millis(250),
+                Duration::from_millis(250),
+            );
+            progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let joined = tokio::time::timeout_at(deadline, async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut output => break result,
+                        _ = progress.tick() => service.publish(),
+                    }
+                }
+            })
+            .await;
+            match joined {
+                Ok(Ok(Ok(()))) => output_joined = true,
+                Ok(Ok(Err(fault))) => {
+                    service.record(
+                        "warning",
+                        &format!("Route {}: drain stopped: {}", route.id, fault.message),
+                    );
+                    output_joined = true;
+                }
+                Ok(Err(error)) => {
+                    record_output_join_error(&service, &route.id, error);
+                    output_joined = true;
+                }
+                Err(_) => service.record(
+                    "warning",
+                    &format!("Route {}: drain reached its time limit", route.id),
+                ),
+            }
+        }
+    } else {
+        cancel.cancel();
+    }
     if !output_joined {
+        cancel.cancel();
         stop_output(&service, &route.id, output).await;
     }
     cleanup.finish(&result);
@@ -2700,6 +2770,8 @@ struct Playback {
     requested_delay: u64,
     last_output_source: Option<u64>,
     restoring_delay: bool,
+    drain_target: Option<u64>,
+    drain_deadline: Option<Instant>,
 }
 impl Playback {
     fn new() -> Self {
@@ -2717,6 +2789,8 @@ impl Playback {
             requested_delay: 0,
             last_output_source: None,
             restoring_delay: false,
+            drain_target: None,
+            drain_deadline: None,
         }
     }
     fn command(&mut self, action: TimelineAction, latest: u64) -> EngineResult<()> {
@@ -2743,6 +2817,15 @@ impl Playback {
                     freeze: matches!(action.kind, TimelineActionKind::Panic),
                 });
             }
+            TimelineActionKind::Drain {
+                final_source_ms,
+                timeout_ms,
+            } => {
+                self.drain_target = Some(final_source_ms);
+                self.drain_deadline = Some(Instant::now() + Duration::from_millis(timeout_ms));
+                self.pending = self.cursor.is_none().then_some(Pending::Initial);
+            }
+            TimelineActionKind::CancelDrain => return Err(Fault("Drain cancelled")),
             TimelineActionKind::Dump { skip_ms, delay_ms } => {
                 // The cut starts at the output position: the source time of
                 // the last coded packet sent.
@@ -2956,6 +3039,9 @@ async fn playback(
         let mut upstream = match connection {
             Ok(upstream) => upstream,
             Err(fault) => {
+                if state.drain_target.is_some() {
+                    return Err(fault);
+                }
                 recovering(&service, &route.id, generation, &fault.message);
                 wait_retry(&cancel, &mut retry, &mut commands, generation).await?;
                 continue;
@@ -2991,6 +3077,9 @@ async fn playback(
             Err(PlaybackFailure::Terminal(fault)) => return Err(fault),
             Err(PlaybackFailure::AwaitingResume) => continue,
             Err(PlaybackFailure::Upstream(fault)) => {
+                if state.drain_target.is_some() {
+                    return Err(fault);
+                }
                 if connected_at.elapsed() >= Duration::from_secs(30) {
                     retry = 0;
                 }
@@ -3136,6 +3225,12 @@ async fn play_connected(
     const PACKETS_PER_BATCH: usize = 32;
     let mut batch_full = false;
     loop {
+        if state
+            .drain_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(Fault("Drain reached its time limit").into());
+        }
         let mut action = tokio::select! {
             biased;
             _=cancel.cancelled()=>return Ok(()),
@@ -3180,6 +3275,11 @@ async fn play_connected(
             let (selected, reanchor) =
                 select_packet(service, &route.id, generation, state, latest)?;
             let Some(packet) = selected else {
+                if state.drain_target.is_some_and(|target| {
+                    state.last_output_source.is_some_and(|sent| sent >= target)
+                }) {
+                    return Ok(());
+                }
                 break;
             };
             let transition = if reanchor {
@@ -3362,6 +3462,12 @@ async fn play_connected(
             }
             if matches!(packet.type_id, rtmp::AUDIO | rtmp::VIDEO) && !packet.configuration {
                 state.last_output_source = Some(packet.timestamp_ms);
+            }
+            if state
+                .drain_target
+                .is_some_and(|target| packet.timestamp_ms >= target && !packet.configuration)
+            {
+                return Ok(());
             }
             {
                 let mut shared = media.lock().map_err(|_| Fault("Media state unavailable"))?;

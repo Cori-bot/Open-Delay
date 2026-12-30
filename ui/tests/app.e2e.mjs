@@ -728,6 +728,34 @@ try {
     assert.deepEqual(errors,[]); await page.close();
   }
   {
+    // Step 7: draining blocks incompatible controls, while Cut, Panic and cancel stay one-click.
+    const page = await browser.newPage({ viewport: { width: 1200, height: 820 }, reducedMotion: 'reduce' });
+    const commands = [];
+    const drainRoute = { ...runtime, draining: true, drain_remaining_ms: 4200 };
+    const drainStatus = { ...status, routes: [drainRoute], preferences: { ...preferences, drain_on_stop: true }, endpoints: { ...status.endpoints, api_base: origin } };
+    await page.addInitScript(() => { localStorage.setItem('open-delay.language', 'fr'); localStorage.setItem('open-delay.intro-v1', 'seen'); });
+    await page.route('**/api/v1/**', async request => {
+      const url = new URL(request.request().url()); let data;
+      if (url.pathname.endsWith('/session')) data = { token: 'isolated-test' };
+      else if (url.pathname.endsWith('/events')) return request.fulfill({ status: 503, body: 'unavailable' });
+      else if (url.pathname.endsWith('/status')) data = drainStatus;
+      else if (url.pathname.endsWith('/routes')) data = { routes: [route] };
+      else if (url.pathname.endsWith('/commands')) { const body = request.request().postDataJSON(); commands.push(body); data = { success: true, status: drainStatus, results: [] }; }
+      else if (url.pathname.endsWith('/summary')) data = summaryMock;
+      else data = preferences;
+      await request.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(data) });
+    });
+    await page.goto(`${origin}/?page=dashboard`, { waitUntil: 'domcontentloaded' });
+    await page.getByText('VIDAGE · 5 s', { exact: true }).waitFor();
+    assert.equal(await page.locator('.live-button').getAttribute('aria-disabled'), 'true');
+    assert.equal(await page.locator('.presets button').first().isDisabled(), true);
+    assert.equal(await page.locator('.mode-switch button[aria-pressed="false"]').isDisabled(), true);
+    await page.getByRole('button', { name: 'Couper immédiatement', exact: true }).click();
+    await page.getByRole('button', { name: 'Panique immédiate', exact: true }).click();
+    assert.deepEqual(commands.map(item => item.action), ['cancel_drain', 'panic']);
+    await page.close();
+  }
+  {
     // Two sessions (desktop window + OBS dock) on one stateful engine with revisions.
     console.log('Checking two clients editing the same engine');
     const engine = { routes:[{...route}], prefs:structuredClone({...preferences,language:'fr',onboarding_complete:true,quit_on_close:false,lan_ingest:false,hotkeys:{...preferences.hotkeys,go_live:null,custom_delay_ms:60000}}), routesRev:1, prefsRev:1, sequence:100, raceOnNextDockRead:false, conflicts:0 };

@@ -11,7 +11,7 @@ use std::{
 };
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 
@@ -63,6 +63,7 @@ struct DesktopState {
     native_commands: tokio::sync::mpsc::Sender<NativeCommand>,
     native_command_drops: Arc<std::sync::atomic::AtomicU64>,
     low_level_hotkeys: Mutex<Option<low_level_hotkeys::HookWorker>>,
+    quit_after_drain: Mutex<bool>,
 }
 
 /// Longest wait at exit for a restart, update or API stop to finish.
@@ -741,6 +742,13 @@ async fn engine_for_exit<T>(
 }
 
 fn request_quit(app: &tauri::AppHandle) {
+    if let Some(service) = service(app) {
+        let status = service.lock_controller().snapshot();
+        if status.preferences.drain_on_stop && drain_quit_is_safe(&status) {
+            prompt_drain_quit(app);
+            return;
+        }
+    }
     let active = service(app)
         .map(|s| s.lock_controller().snapshot().is_connected)
         .unwrap_or(false);
@@ -761,6 +769,149 @@ fn request_quit(app: &tauri::AppHandle) {
     } else {
         app.exit(0);
     }
+}
+
+/// A pending drain exit is safe only while every connected route is draining
+/// and no route is rebuilding after a publisher reconnect.
+fn drain_quit_is_safe(status: &open_delay_core::Status) -> bool {
+    drain_quit_conditions(status.routes.iter().map(|route| {
+        (
+            route.is_connected,
+            route.draining,
+            route.resume_build || route.recovery_reason.as_deref() == Some("publisher_reconnect"),
+        )
+    }))
+}
+
+fn drain_quit_conditions(routes: impl IntoIterator<Item = (bool, bool, bool)>) -> bool {
+    let mut active = 0;
+    for (connected, draining, reconnecting) in routes {
+        if reconnecting || (connected && !draining) {
+            return false;
+        }
+        if connected {
+            active += 1;
+        }
+    }
+    active > 0
+}
+
+fn prompt_drain_quit(app: &tauri::AppHandle) {
+    // A new close prompt supersedes any previous delayed exit. In particular,
+    // cancelling this prompt must not leave the old countdown armed.
+    cancel_quit_after_drain(app);
+    app.dialog()
+        .message("Le vidage est en cours. / The buffer is draining.")
+        .title("Open-Delay")
+        .buttons(MessageDialogButtons::YesNoCancelCustom(
+            "Quitter après le vidage / Quit after drain".into(),
+            "Quitter maintenant / Quit now".into(),
+            "Annuler / Cancel".into(),
+        ))
+        .show_with_result({
+            let app = app.clone();
+            move |choice| match drain_quit_choice(choice) {
+                DrainQuitChoice::AfterDrain => begin_quit_after_drain(&app),
+                DrainQuitChoice::Now => quit_now_after_drain(&app),
+                DrainQuitChoice::Cancel => cancel_quit_after_drain(&app),
+            }
+        });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainQuitChoice {
+    AfterDrain,
+    Now,
+    Cancel,
+}
+
+fn drain_quit_choice(choice: MessageDialogResult) -> DrainQuitChoice {
+    match choice {
+        MessageDialogResult::Custom(label)
+            if label == "Quitter après le vidage / Quit after drain" =>
+        {
+            DrainQuitChoice::AfterDrain
+        }
+        MessageDialogResult::Custom(label) if label == "Quitter maintenant / Quit now" => {
+            DrainQuitChoice::Now
+        }
+        _ => DrainQuitChoice::Cancel,
+    }
+}
+
+fn cancel_quit_after_drain(app: &tauri::AppHandle) {
+    *app.state::<DesktopState>()
+        .quit_after_drain
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = false;
+}
+
+fn drain_quit_has_unsafe_route(status: &open_delay_core::Status) -> bool {
+    drain_quit_unsafe_routes(status.routes.iter().map(|route| {
+        (
+            route.is_connected,
+            route.draining,
+            route.resume_build || route.recovery_reason.as_deref() == Some("publisher_reconnect"),
+        )
+    }))
+}
+
+fn drain_quit_unsafe_routes(routes: impl IntoIterator<Item = (bool, bool, bool)>) -> bool {
+    routes
+        .into_iter()
+        .any(|(connected, draining, reconnecting)| reconnecting || (connected && !draining))
+}
+
+fn begin_quit_after_drain(app: &tauri::AppHandle) {
+    let state = app.state::<DesktopState>();
+    *state
+        .quit_after_drain
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = true;
+    let Some(service) = service(app) else {
+        app.exit(0);
+        return;
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let pending = *app
+                .state::<DesktopState>()
+                .quit_after_drain
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !pending {
+                return;
+            }
+            let status = service.lock_controller().snapshot();
+            if drain_quit_has_unsafe_route(&status) {
+                cancel_quit_after_drain(&app);
+                return;
+            }
+            if !status.routes.iter().any(|route| route.draining) {
+                if !status.is_connected {
+                    quit_now_after_drain(&app);
+                } else {
+                    cancel_quit_after_drain(&app);
+                }
+                return;
+            }
+        }
+    });
+}
+
+fn quit_now_after_drain(app: &tauri::AppHandle) {
+    cancel_quit_after_drain(app);
+    if app.state::<updates::UpdaterState>().is_installing() {
+        report_native_failure(
+            app,
+            service(app).as_ref(),
+            "Quitter : mise à jour en cours d’installation / Quit: an update is being installed",
+        );
+        return;
+    }
+    app.exit(0);
 }
 
 fn main() {
@@ -822,6 +973,7 @@ fn main() {
                 native_commands,
                 native_command_drops,
                 low_level_hotkeys: Mutex::new(None),
+                quit_after_drain: Mutex::new(false),
             });
             tauri::async_runtime::spawn(dispatch_native_commands(app.handle().clone(), commands));
             tauri::async_runtime::spawn(watch_native_command_drops(
@@ -876,11 +1028,12 @@ fn main() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let quit = service(window.app_handle())
+                let app = window.app_handle();
+                let quit = service(app)
                     .map(|s| s.lock_controller().config().preferences.quit_on_close)
                     .unwrap_or(true);
                 if quit {
-                    request_quit(window.app_handle());
+                    request_quit(app);
                 } else {
                     let _ = window.hide();
                 }
@@ -1015,6 +1168,46 @@ mod tests {
         assert_eq!(quit_plan(true, true), QuitPlan::Refuse);
         assert_eq!(quit_plan(false, true), QuitPlan::Confirm);
         assert_eq!(quit_plan(false, false), QuitPlan::Now);
+    }
+
+    #[test]
+    fn drain_quit_requires_all_active_routes_draining_without_obs_reconnect() {
+        assert!(!drain_quit_conditions([]));
+        assert!(drain_quit_conditions([(true, true, false)]));
+        assert!(!drain_quit_conditions([
+            (true, true, false),
+            (true, false, false)
+        ]));
+        assert!(!drain_quit_conditions([(true, true, true)]));
+        assert!(drain_quit_unsafe_routes([
+            (true, true, false),
+            (true, false, false)
+        ]));
+        assert!(!drain_quit_unsafe_routes([(false, false, false)]));
+    }
+
+    #[test]
+    fn drain_dialog_custom_labels_map_to_the_three_real_choices() {
+        assert_eq!(
+            drain_quit_choice(MessageDialogResult::Custom(
+                "Quitter après le vidage / Quit after drain".into()
+            )),
+            DrainQuitChoice::AfterDrain
+        );
+        assert_eq!(
+            drain_quit_choice(MessageDialogResult::Custom(
+                "Quitter maintenant / Quit now".into()
+            )),
+            DrainQuitChoice::Now
+        );
+        assert_eq!(
+            drain_quit_choice(MessageDialogResult::Custom("Annuler / Cancel".into())),
+            DrainQuitChoice::Cancel
+        );
+        assert_eq!(
+            drain_quit_choice(MessageDialogResult::Cancel),
+            DrainQuitChoice::Cancel
+        );
     }
 
     /// An exit during a lifecycle operation that has taken the engine

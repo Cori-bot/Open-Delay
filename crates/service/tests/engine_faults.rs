@@ -24,7 +24,7 @@ use tokio::{
     },
     sync::{broadcast, oneshot, watch},
     task::JoinHandle,
-    time::{timeout, Instant},
+    time::{timeout, timeout_at, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -96,6 +96,24 @@ async fn start_ingest(service: &Service) -> (SocketAddr, JoinHandle<()>) {
 
 fn route_status(service: &Service) -> RouteStatus {
     status_of(service, "custom")
+}
+async fn wait_route_status(
+    service: &Service,
+    limit: Duration,
+    done: impl Fn(&RouteStatus) -> bool,
+) -> RouteStatus {
+    let deadline = Instant::now() + limit;
+    loop {
+        let status = route_status(service);
+        if done(&status) {
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "route state not reached: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 fn status_of(service: &Service, id: &str) -> RouteStatus {
     service
@@ -670,6 +688,21 @@ struct Obs {
     latest: Arc<AtomicU64>,
 }
 impl Obs {
+    async fn stop_cleanly(&mut self) {
+        let command = rtmp::command_message(
+            "FCUnpublish",
+            3.0,
+            0,
+            vec![Value::Null, Value::String(PUBLISH_KEY.into())],
+        )
+        .unwrap();
+        send(&mut self.writer, command).await;
+    }
+    async fn delete_stream(&mut self) {
+        let command =
+            rtmp::command_message("deleteStream", 4.0, 0, vec![Value::Number(1.0)]).unwrap();
+        send(&mut self.writer, command).await;
+    }
     async fn frame(&mut self) {
         let frame = tagged_keyframe(self.session, self.source);
         send(&mut self.writer, frame).await;
@@ -722,6 +755,236 @@ impl Obs {
             self.frame().await;
         }
     }
+}
+
+#[tokio::test]
+async fn confirmed_obs_stop_drains_history_and_cancel_cuts_the_tail() {
+    const DELAY: u64 = 1200;
+    let h = Harness::new().await;
+    let mut obs = h.publish(1).await;
+    obs.feed_for(Duration::from_millis(2200)).await;
+    assert!(
+        h.execute("drain-delay", Action::SetDelay { delay_ms: DELAY })
+            .success
+    );
+    obs.feed_until(&h.service, Duration::from_secs(8), &mut vec![], |status| {
+        status.effective_delay_ms >= 900
+    })
+    .await;
+    obs.feed_for(Duration::from_millis(300)).await;
+    obs.stop_cleanly().await;
+    let draining =
+        wait_route_status(&h.service, Duration::from_secs(2), |status| status.draining).await;
+    assert!(draining.drain_remaining_ms > 0);
+    let before_cancel = h.platform.session(1).len();
+    assert!(h.execute("cancel-tail", Action::CancelDrain).success);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while route_status(&h.service).is_connected {
+        assert!(Instant::now() < deadline, "cancelled drain did not stop");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let after_cancel = h.platform.session(1).len();
+    assert!(
+        after_cancel.saturating_sub(before_cancel) < 8,
+        "tail continued after cancel"
+    );
+    assert!(
+        h.resume_target().is_some(),
+        "cancel removed the delay resume intent"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn confirmed_obs_stop_drains_the_identifiable_tail_at_playback_rate() {
+    const DELAY: u64 = 1200;
+    let h = Harness::new().await;
+    let mut events = h.service.events.subscribe();
+    let mut obs = h.protected_session(DELAY).await;
+    obs.feed_for(Duration::from_millis(300)).await;
+
+    // The clean stop is ordered behind the final media message on the RTMP
+    // connection, so this tag is the last source frame the engine can drain.
+    let final_source = h.latest.load(Ordering::SeqCst) % SESSION_SPAN;
+    obs.stop_cleanly().await;
+    let draining =
+        wait_route_status(&h.service, Duration::from_secs(2), |status| status.draining).await;
+    assert!(draining.drain_remaining_ms > 0);
+    let drain_started = Instant::now();
+
+    // Observe SSE directly: no status polling should be needed for the
+    // countdown to advance while the normal drain is in progress.
+    let mut previous_remaining = None;
+    let mut published_remaining = Vec::new();
+    let event_deadline = Instant::now() + Duration::from_secs(3);
+    while published_remaining.len() < 2 {
+        let json = timeout_at(event_deadline, events.recv())
+            .await
+            .expect("drain progress was not published")
+            .expect("service event stream closed");
+        let snapshot: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let Some(status) = snapshot["routes"]
+            .as_array()
+            .and_then(|routes| routes.iter().find(|route| route["id"] == "custom"))
+        else {
+            continue;
+        };
+        if status["draining"] == true {
+            let remaining = status["drain_remaining_ms"].as_u64().unwrap();
+            if let Some(previous) = previous_remaining {
+                published_remaining = vec![previous, remaining];
+                break;
+            }
+            previous_remaining = Some(remaining);
+        }
+    }
+    assert!(
+        published_remaining[1] < published_remaining[0],
+        "drain countdown did not decrease in successive SSE statuses: {published_remaining:?}"
+    );
+
+    let deadline = drain_started + Duration::from_secs(5);
+    while route_status(&h.service).is_connected {
+        assert!(
+            Instant::now() < deadline,
+            "natural drain did not close the route"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let closed = route_status(&h.service);
+    assert!(
+        !closed.draining,
+        "route remained in drain after natural close"
+    );
+
+    let frames: Vec<_> = h
+        .platform
+        .session(1)
+        .into_iter()
+        .filter(|frame| frame.at >= drain_started)
+        .collect();
+    assert!(
+        frames.len() >= 8,
+        "too few tail frames delivered: {frames:?}"
+    );
+    assert_eq!(
+        frames.last().map(|frame| frame.source),
+        Some(final_source),
+        "the last identifiable source frame was not delivered"
+    );
+
+    let first = frames.first().unwrap();
+    let last = frames.last().unwrap();
+    let source_span = last.source.saturating_sub(first.source);
+    let wall_span = last.at.duration_since(first.at);
+    assert!(
+        source_span >= 700,
+        "drain tail was unexpectedly short: {source_span} ms"
+    );
+    assert!(
+        wall_span >= Duration::from_millis(source_span * 65 / 100)
+            && wall_span <= Duration::from_millis(source_span * 160 / 100),
+        "drain cadence was not approximately 1x: {source_span} ms of media in {wall_span:?}"
+    );
+    for pair in frames.windows(2) {
+        let media_gap = pair[1].source.saturating_sub(pair[0].source);
+        let wall_gap = pair[1].at.duration_since(pair[0].at);
+        if media_gap >= u64::from(FRAME_MS) {
+            assert!(
+                wall_gap >= Duration::from_millis(media_gap / 3),
+                "tail was delivered in a burst: {media_gap} ms of media in {wall_gap:?}"
+            );
+        }
+    }
+    assert!(
+        drain_started.elapsed() < Duration::from_secs(5),
+        "natural drain exceeded its close bound"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn drain_disabled_stops_on_confirmed_obs_end() {
+    let h = Harness::new().await;
+    {
+        let mut controller = h.service.lock_controller();
+        let mut preferences = controller.config().preferences.clone();
+        preferences.drain_on_stop = false;
+        controller.set_preferences(preferences).unwrap();
+    }
+    let mut obs = h.publish(1).await;
+    obs.feed_for(Duration::from_millis(250)).await;
+    obs.stop_cleanly().await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while route_status(&h.service).is_connected {
+        assert!(
+            Instant::now() < deadline,
+            "disabled drain held the route open"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!route_status(&h.service).draining);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn publisher_loss_does_not_start_a_drain() {
+    let h = Harness::new().await;
+    let obs = h.publish(1).await;
+    h.end(obs).await;
+    assert!(!route_status(&h.service).draining);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn obs_reconnect_during_drain_rebuilds_the_saved_delay() {
+    let h = Harness::new().await;
+    let mut obs = h.protected_session(1200).await;
+    obs.stop_cleanly().await;
+    wait_route_status(&h.service, Duration::from_secs(2), |status| status.draining).await;
+    let mut reconnected = h.publish(2).await;
+    assert_eq!(h.resume_target(), Some(1200));
+    let rebuilding = wait_route_status(&h.service, Duration::from_secs(2), |status| {
+        status.resume_build
+    })
+    .await;
+    assert_rebuilding(&rebuilding);
+    let protected = reconnected
+        .feed_until(&h.service, Duration::from_secs(10), &mut vec![], |status| {
+            !status.resume_build && status.effective_mode == "instant_delayed"
+        })
+        .await;
+    assert!(protected.effective_delay_ms + 300 >= 1200);
+    assert!(!protected.draining);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn panic_during_drain_does_not_wait_for_a_live_keyframe() {
+    let h = Harness::new().await;
+    let mut obs = h.protected_session(1200).await;
+    obs.stop_cleanly().await;
+    wait_route_status(&h.service, Duration::from_secs(2), |status| status.draining).await;
+    assert!(h.execute("panic-tail", Action::Panic).success);
+    wait_route_status(&h.service, Duration::from_secs(2), |status| {
+        !status.is_connected
+    })
+    .await;
+    assert!(!route_status(&h.service).draining);
+    assert!(
+        h.resume_target().is_none(),
+        "panic retained the delay intent"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn matching_delete_stream_is_a_confirmed_obs_stop() {
+    let h = Harness::new().await;
+    let mut obs = h.protected_session(1200).await;
+    obs.delete_stream().await;
+    wait_route_status(&h.service, Duration::from_secs(2), |status| status.draining).await;
+    h.shutdown().await;
 }
 
 struct Harness {

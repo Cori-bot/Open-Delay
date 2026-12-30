@@ -1,7 +1,7 @@
 import { groupRoutes, routeStateKey } from './engineLogic';
 import type { Command, Mode, RouteConfig, RouteStatus, Status } from './types';
 
-export type LiveState = 'issue' | 'waiting' | 'mixed' | 'returning' | 'preparing' | 'delayed' | 'live';
+export type LiveState = 'issue' | 'waiting' | 'mixed' | 'draining' | 'returning' | 'preparing' | 'delayed' | 'live';
 
 /**
  * What the group controls act on, read once from the engine status: shared by the
@@ -22,6 +22,8 @@ export type LiveSummary = {
   target: number;
   preparing: boolean;
   disconnected: boolean;
+  draining: boolean;
+  drainRemainingMs: number;
   state: LiveState;
 };
 
@@ -35,8 +37,11 @@ export function summarizeLive(status: Status | null, routes: RouteConfig[]): Liv
   const target = status?.desired_delay_ms ?? 0;
   const preparing = !!status?.transition_in_progress || connected.some(route => routeStateKey(route) === 'preparing');
   const disconnected = !status || !connected.length;
-  const state: LiveState = issue ? 'issue' : disconnected ? 'waiting' : mixed ? 'mixed' : preparing ? (target === 0 ? 'returning' : 'preparing') : actual > 0 ? 'delayed' : 'live';
-  return { grouped, connected, issue, ready, actual, mixed, mode: status?.mode ?? 'instant', target, preparing, disconnected, state };
+  const drainingRoutes = connected.filter(route => route.draining);
+  const draining = drainingRoutes.length > 0;
+  const drainRemainingMs = drainingRoutes.length ? Math.max(...drainingRoutes.map(route => route.drain_remaining_ms ?? 0)) : 0;
+  const state: LiveState = issue ? 'issue' : disconnected ? 'waiting' : draining ? 'draining' : mixed ? 'mixed' : preparing ? (target === 0 ? 'returning' : 'preparing') : actual > 0 ? 'delayed' : 'live';
+  return { grouped, connected, issue, ready, actual, mixed, mode: status?.mode ?? 'instant', target, preparing, disconnected, draining, drainRemainingMs, state };
 }
 
 /** Command for a requested delay in seconds: 0 goes live; in Instant mode a delay longer than the recorded history is prepared first. */
@@ -51,6 +56,7 @@ export function liveStateLabel(live: LiveSummary, t: (fr: string, en: string) =>
     case 'issue': return live.issue?.buffer.degraded ? t('Dégradé', 'Degraded') : routeStateKey(live.issue) === 'recovering' ? t('Reconnexion', 'Reconnecting') : t('Erreur', 'Error');
     case 'waiting': return t('En attente', 'Waiting');
     case 'mixed': return t('États mixtes', 'Mixed states');
+    case 'draining': return t('VIDAGE', 'DRAINING');
     case 'returning': return t('Retour au direct', 'Returning to live');
     case 'preparing': return t('Préparation', 'Preparing');
     case 'delayed': return t('Délai actif', 'Delay active');

@@ -1,6 +1,9 @@
 use crate::{Config, CoreError, Mode, Preferences, Route, MAX_DELAY_MS, MAX_HISTORY_ENTRIES};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Instant,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Command {
@@ -36,6 +39,8 @@ pub enum Action {
     /// Immediate live return that sends no delayed packet while it
     /// waits for the live keyframe (the output freezes instead).
     Panic,
+    /// Stop the delayed output after a confirmed publisher stop.
+    CancelDrain,
 }
 fn default_delay() -> u64 {
     15_000
@@ -118,6 +123,12 @@ pub struct RouteStatus {
     /// True while a delay intent kept across a publisher reconnect is being
     /// rebuilt (the route is never reported live/protected meanwhile).
     pub resume_build: bool,
+    /// True while the retained tail is being played after OBS stopped.
+    #[serde(default)]
+    pub draining: bool,
+    /// Estimated time until the retained tail reaches the end.
+    #[serde(default)]
+    pub drain_remaining_ms: u64,
     /// The upstream URL is plain `rtmp://` (stream key sent in clear text).
     pub cleartext_transport: bool,
     /// OBS bandwidth test mode observed on the publisher connect application.
@@ -192,6 +203,11 @@ pub enum TimelineActionKind {
         delay_ms: u64,
     },
     Stop,
+    Drain {
+        final_source_ms: u64,
+        timeout_ms: u64,
+    },
+    CancelDrain,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -222,6 +238,8 @@ struct Runtime {
     /// The output was stopped for lack of history (once per delay choice; reset when a delay is chosen or applied, or
     /// when `degraded` is lifted).
     stopped: bool,
+    draining: bool,
+    drain_deadline: Option<Instant>,
 }
 #[derive(Debug, Clone)]
 struct Pending {
@@ -381,6 +399,15 @@ impl Controller {
                         None
                     },
                     resume_build,
+                    draining: s.draining,
+                    drain_remaining_ms: s
+                        .drain_deadline
+                        .map(|deadline| {
+                            deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_millis() as u64
+                        })
+                        .unwrap_or(0),
                     cleartext_transport: r.is_cleartext(),
                     bandwidth_test: s.bandwidth_test,
                     state: if s.recovering {
@@ -536,7 +563,7 @@ impl Controller {
             .generation
             .checked_add(1)
             .ok_or_else(|| CoreError::Invalid("Session counter exhausted".into()))?;
-        let resume = Self::intent_of(s, mode);
+        let resume = Self::intent_of(s, mode).or(s.resume);
         *s = Runtime {
             generation,
             connected: true,
@@ -563,7 +590,7 @@ impl Controller {
         let mode = self.config.preferences.mode;
         let s = self.session(id, generation)?;
         let revision = s.revision.saturating_add(1);
-        let resume = Self::intent_of(s, mode);
+        let resume = Self::intent_of(s, mode).or(s.resume);
         *s = Runtime {
             generation,
             revision,
@@ -573,6 +600,39 @@ impl Controller {
         self.actions.retain(|a| a.route_id != id);
         self.sequence += 1;
         Ok(())
+    }
+    /// Enter a bounded drain after an unambiguous publisher stop.
+    pub fn begin_drain(
+        &mut self,
+        id: &str,
+        generation: u64,
+        final_source_ms: u64,
+    ) -> Result<Option<u64>, CoreError> {
+        let mode = self.config.preferences.mode;
+        let enabled = self.config.preferences.drain_on_stop;
+        let s = self.session(id, generation)?;
+        if !enabled || s.draining {
+            return Ok(None);
+        }
+        let remaining = s.effective.max(s.actual_latency);
+        s.draining = true;
+        s.drain_deadline = Some(Instant::now() + std::time::Duration::from_millis(remaining));
+        s.resume = Self::intent_of(s, mode).or(s.resume);
+        s.revision += 1;
+        let revision = s.revision;
+        let _ = s;
+        self.actions.retain(|a| a.route_id != id);
+        self.actions.push(TimelineAction {
+            route_id: id.into(),
+            generation,
+            revision,
+            kind: TimelineActionKind::Drain {
+                final_source_ms,
+                timeout_ms: remaining.saturating_add(15_000),
+            },
+        });
+        self.sequence += 1;
+        Ok(Some(remaining.saturating_add(15_000)))
     }
     pub fn set_bandwidth_test(
         &mut self,
@@ -809,8 +869,45 @@ impl Controller {
             self.sequence += 1;
             return self.ok(vec![]);
         }
+        if !matches!(command.action, Action::CancelDrain | Action::Panic)
+            && self.runtime.iter().any(|(id, state)| {
+                state.draining
+                    && command
+                        .route_ids
+                        .as_ref()
+                        .is_none_or(|ids| ids.is_empty() || ids.contains(id))
+            })
+        {
+            return self.refusal("route_draining", "Route is draining after OBS stopped");
+        }
         if let Action::Dump { seconds } = command.action {
             return self.dump(command.route_ids.as_ref(), seconds);
+        }
+        if matches!(command.action, Action::CancelDrain) {
+            let ids = command.route_ids.clone().unwrap_or_else(|| {
+                self.runtime
+                    .iter()
+                    .filter(|(_, s)| s.draining)
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            });
+            let mut results = Vec::new();
+            for id in ids {
+                match self.runtime.get(&id) {
+                    Some(s) if s.draining && s.connected => self.end_drain(&id, false),
+                    Some(_) => results.push(RouteResult {
+                        route_id: id,
+                        success: false,
+                        reason: Some("not_draining".into()),
+                    }),
+                    None => results.push(RouteResult {
+                        route_id: id,
+                        success: false,
+                        reason: Some("unknown_route".into()),
+                    }),
+                }
+            }
+            return self.ok(results);
         }
         if let Action::SetMode { mode } = command.action {
             if self.config.preferences.mode == mode {
@@ -1104,6 +1201,10 @@ impl Controller {
     /// when the output is, or may still be, delayed.
     fn live_with(&mut self, id: &str, freeze: bool) {
         if let Some(s) = self.runtime.get_mut(id) {
+            if s.draining {
+                self.end_drain(id, freeze);
+                return;
+            }
             s.resume = None;
             s.dump_target = None;
             if !s.connected {
@@ -1129,6 +1230,30 @@ impl Controller {
                 revision: s.revision,
                 kind,
             });
+        }
+    }
+    fn end_drain(&mut self, id: &str, clear_resume: bool) {
+        if let Some(s) = self.runtime.get_mut(id) {
+            s.draining = false;
+            s.drain_deadline = None;
+            if clear_resume {
+                s.resume = None;
+                s.desired = 0;
+                s.effective = 0;
+                s.pending = None;
+                s.seeking = false;
+            }
+            s.revision += 1;
+            let generation = s.generation;
+            let revision = s.revision;
+            self.actions.retain(|a| a.route_id != id);
+            self.actions.push(TimelineAction {
+                route_id: id.into(),
+                generation,
+                revision,
+                kind: TimelineActionKind::CancelDrain,
+            });
+            self.sequence += 1;
         }
     }
     /// K6 `dump`: per selected route, skip `seconds` of the delayed output.

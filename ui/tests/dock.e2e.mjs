@@ -26,12 +26,13 @@ try {
   browser = await launchHeadless(chromium, { executablePath: process.env.CHROMIUM_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true, timeout: 15000 });
   for (const lang of ['fr', 'en']) for (const size of sizes) for (const scenario of ['live', 'offline']) {
     const connected = scenario === 'live';
+    let draining = false;
     const page = await browser.newPage({ viewport: size, reducedMotion: 'reduce' });
     const errors = [];
     const commands = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.addInitScript(value => { localStorage.setItem('open-delay.language', value); localStorage.setItem('open-delay.intro-v1', 'seen'); }, lang);
-    const status = () => ({ sequence: 1 + commands.length, version: '0.3.0', mode: 'instant', effective_mode: 'instant_delayed', is_connected: connected, desired_delay_ms: 30000, effective_delay_ms: connected ? 30000 : 0, transition_in_progress: false, overlay_hidden: false, routes: routes.map(route => runtime(route.id, connected)), preferences: { ...preferences, language: lang }, endpoints: { api_base: origin, rtmp_port: 49155 } });
+    const status = () => ({ sequence: 1 + commands.length, version: '0.3.0', mode: 'instant', effective_mode: 'instant_delayed', is_connected: connected, desired_delay_ms: 30000, effective_delay_ms: connected ? 30000 : 0, transition_in_progress: false, overlay_hidden: false, routes: routes.map(route => ({ ...runtime(route.id, connected), draining, drain_remaining_ms: draining ? 4200 : 0 })), preferences: { ...preferences, language: lang }, endpoints: { api_base: origin, rtmp_port: 49155 } });
     await page.route('**/api/v1/**', async request => {
       const url = new URL(request.request().url()); let data;
       if (url.pathname.endsWith('/session')) data = { token: 'isolated-test' };
@@ -126,6 +127,18 @@ try {
         await page.getByRole('button', { name: t('Confirmer : passer en Overlay', 'Confirm: switch to Overlay'), exact: true }).click();
         for (let i = 0; i < 40 && commands.length === before; i++) await page.waitForTimeout(25);
         assert.deepEqual({ ...commands.at(-1), id: undefined }, { id: undefined, action: 'set_mode', mode: 'overlay' }, `${label}: confirmed mode change`);
+      }
+      if (lang === 'fr' && size.width === 600) {
+        draining = true;
+        await page.reload({ waitUntil: 'domcontentloaded' });
+        await page.getByText('VIDAGE · 5 s', { exact: true }).waitFor();
+        assert.equal(await page.getByRole('button', { name: 'Revenir au direct', exact: true }).isDisabled(), true, `${label}: go live is blocked during drain`);
+        assert.equal(await page.getByRole('button', { name: /^15\s?s/ }).isDisabled(), true, `${label}: delay presets are blocked during drain`);
+        const beforeDrainActions = commands.length;
+        await page.getByRole('button', { name: 'Couper immédiatement', exact: true }).click();
+        await page.getByRole('button', { name: 'Panique immédiate', exact: true }).click();
+        for (let i = 0; i < 40 && commands.length < beforeDrainActions + 2; i++) await page.waitForTimeout(25);
+        assert.deepEqual(commands.slice(beforeDrainActions).map(item => item.action), ['cancel_drain', 'panic'], `${label}: Cut and Panic each send on one click`);
       }
     } else {
       // No output connected: nothing can be sent.

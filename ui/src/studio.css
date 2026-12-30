@@ -238,6 +238,9 @@ code, pre { font-family: ui-monospace, Consolas, monospace; }
 .buffer-rail { position: absolute; inset: 10px; transition: transform var(--dur-slow) var(--ease-out-quart); }
 .buffer-marker { position: absolute; top: 50%; left: 0; width: 13px; height: 13px; border: 3px solid #1b1b1d; border-radius: 50%; background: #fff; box-sizing: content-box; transform: translate(-50%, -50%); }
 .delay-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.drain-banner { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-top: 12px; padding: 9px 12px; border: 1px solid #80673e; border-radius: 9px; background: #282319; color: #f0d7a5; font-size: 13px; }
+.drain-banner strong { font-variant-numeric: tabular-nums; letter-spacing: .04em; }
+.drain-banner span { flex: 1; color: #d7c7a6; }
 .presets { flex: 1 1 300px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .presets button { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; min-height: 46px; padding: 6px 12px; border: 1px solid #49494d; border-radius: 8px; background: #262628; color: #f3f3f1; text-align: left; }
 .presets button:hover:not(:disabled) { border-color: #b4b4b8; background: #303033; }
@@ -421,9 +424,9 @@ code, pre { font-family: ui-monospace, Consolas, monospace; }
 @media (forced-colors: active) {
   body, .app-shell, .app-main, .sidebar { background: Canvas; color: CanvasText; }
   .sidebar { border-right: 1px solid CanvasText; }
-  .sidebar-bottom, .stage-heading, .cut-controls, .dialog-head, .dialog-footer, .overlay-apply-bar, .overlay-legacy, .faq-item, .diagnostic-list > div, .hotkey-row, .toggle-row + .toggle-row, .panel details { border-color: CanvasText; }
+  .sidebar-bottom, .stage-heading, .cut-controls, .drain-banner, .dialog-head, .dialog-footer, .overlay-apply-bar, .overlay-legacy, .faq-item, .diagnostic-list > div, .hotkey-row, .toggle-row + .toggle-row, .panel details { border-color: CanvasText; }
 
-  .panel, .delay-stage, .destination-card, .preparation, .quick-start, .onboarding-signal, .error-banner, .dialog, .notification, .route-card, .copy-field, .copy-feedback, .info-note, .log-view, .overlay-settings-shell, .overlay-preview, .overlay-live-tests, .overlay-feedback, .overlay-source-url code, .deck-preview, .deck-preview-device, .deck-action-detail, .faq-search, .faq-list, .welcome-node, .welcome-tile, .welcome-frame, .welcome-cut-actions span, .setup-progress-marker, .mode-switch, .subtabs, .stepper, .language-switch, .cut-length, .overlay-preview-modes, .overlay-preview-segment, .preview-toolbar [role="group"], .select-popup, .route-warnings-popup, .tip[data-open="true"] {
+  .panel, .delay-stage, .drain-banner, .destination-card, .preparation, .quick-start, .onboarding-signal, .error-banner, .dialog, .notification, .route-card, .copy-field, .copy-feedback, .info-note, .log-view, .overlay-settings-shell, .overlay-preview, .overlay-live-tests, .overlay-feedback, .overlay-source-url code, .deck-preview, .deck-preview-device, .deck-action-detail, .faq-search, .faq-list, .welcome-node, .welcome-tile, .welcome-frame, .welcome-cut-actions span, .setup-progress-marker, .mode-switch, .subtabs, .stepper, .language-switch, .cut-length, .overlay-preview-modes, .overlay-preview-segment, .preview-toolbar [role="group"], .select-popup, .route-warnings-popup, .tip[data-open="true"] {
     border: 1px solid CanvasText;
     background: Canvas;
     color: CanvasText;

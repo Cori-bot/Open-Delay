@@ -26,6 +26,14 @@ describe('summarizeLive', () => {
     expect(degraded.state).toBe('issue');
     expect(liveStateLabel(degraded, t)).toBe('Dégradé');
   });
+  it('prioritizes draining and exposes the remaining countdown for grouped routes', () => {
+    const live = summarizeLive(status([route('a', 30000, { draining: true, drain_remaining_ms: 4200 })]), [config('a')]);
+    expect(live.state).toBe('draining');
+    expect(live.draining).toBe(true);
+    expect(live.drainRemainingMs).toBe(4200);
+    expect(liveStateLabel(live, t)).toBe('VIDAGE');
+    expect(summarizeLive(status([route('a', 30000, { draining: true })]), [config('a', false)]).draining).toBe(false);
+  });
 });
 
 describe('delayCommand', () => {

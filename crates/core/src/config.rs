@@ -51,6 +51,8 @@ pub struct Preferences {
     pub lan_ingest: bool,
     pub startup: bool,
     pub quit_on_close: bool,
+    /// Play retained output to the end after OBS confirms a clean stop.
+    pub drain_on_stop: bool,
     pub onboarding_complete: bool,
     pub hotkeys: Hotkeys,
     pub alerts: AlertsPreferences,
@@ -90,6 +92,7 @@ impl Default for Preferences {
             lan_ingest: false,
             startup: false,
             quit_on_close: false,
+            drain_on_stop: true,
             onboarding_complete: false,
             hotkeys: Hotkeys::default(),
             alerts: AlertsPreferences::default(),

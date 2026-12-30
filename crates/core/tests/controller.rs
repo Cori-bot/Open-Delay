@@ -260,6 +260,61 @@ fn config_roundtrip_drops_unknown_secret_fields() {
 }
 
 #[test]
+fn drain_is_default_compatible_protects_media_and_cancel_is_terminal() {
+    let cancel: Command = serde_json::from_value(serde_json::json!({
+        "id": "cancel", "action": "cancel_drain"
+    }))
+    .unwrap();
+    assert!(matches!(cancel.action, Action::CancelDrain));
+    let mut config = Config::initial();
+    assert!(config.preferences.drain_on_stop);
+    let mut old = serde_json::to_value(&config).unwrap();
+    old["preferences"]
+        .as_object_mut()
+        .unwrap()
+        .remove("drain_on_stop");
+    assert!(
+        serde_json::from_value::<Config>(old)
+            .unwrap()
+            .preferences
+            .drain_on_stop
+    );
+
+    let mut c = Controller::new(config.clone()).unwrap();
+    let generation = c.connect("twitch").unwrap();
+    progress(&mut c, generation, 30_000, 0);
+    c.execute(command("delay", Action::SetDelay { delay_ms: 10_000 }));
+    let seek = c.drain_actions().pop().unwrap();
+    c.applied("twitch", generation, seek.revision, 20_000)
+        .unwrap();
+    let timeout = c
+        .begin_drain("twitch", generation, 30_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(timeout, 25_000);
+    assert!(c.snapshot().routes[0].draining);
+    assert!(c.snapshot().routes[0].drain_remaining_ms > 0);
+    assert_eq!(
+        c.execute(command("blocked", Action::GoLive))
+            .reason
+            .as_deref(),
+        Some("route_draining")
+    );
+    assert!(c.execute(command("cancel", Action::CancelDrain)).success);
+    assert!(matches!(
+        c.drain_actions().pop().unwrap().kind,
+        TimelineActionKind::CancelDrain
+    ));
+    assert!(!c.snapshot().routes[0].draining);
+    assert!(c.resume_intent("twitch").is_some());
+
+    config.preferences.drain_on_stop = false;
+    let mut c = Controller::new(config).unwrap();
+    let generation = c.connect("twitch").unwrap();
+    assert_eq!(c.begin_drain("twitch", generation, 0).unwrap(), None);
+}
+
+#[test]
 fn automatic_ports_are_valid_but_same_explicit_port_is_not() {
     let mut config = Config::initial();
     assert_eq!(config.preferences.api_port, 0);

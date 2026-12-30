@@ -24,6 +24,7 @@ export function isPreferences(value: unknown): value is Preferences {
     && number(value.buffer_ms) && value.buffer_ms >= 1000 && value.buffer_ms <= 600000
     && number(value.disk_bytes) && number(value.cache_bytes) && port(value.api_port) && port(value.rtmp_port)
     && ['lan_ingest', 'startup', 'quit_on_close', 'onboarding_complete'].every(key => typeof value[key] === 'boolean')
+    && optionalBoolean(value.drain_on_stop)
     && ['start_delay', 'go_live', 'toggle_overlay', 'custom_delay'].every(key => keys[key] === null || text(keys[key]) && keys[key].length <= 80)
     && (keys.mode === undefined || keys.mode === 'standard' || keys.mode === 'low_level')
     && number(keys.custom_delay_ms) && keys.custom_delay_ms >= 1000 && keys.custom_delay_ms <= 600000
@@ -36,7 +37,7 @@ export function isPreferences(value: unknown): value is Preferences {
 export function parsePreferences(value: unknown): Preferences {
   if (!isPreferences(value)) return invalid('preferences');
   // Engines and backups created before hotkey capture modes omit this field.
-  return { ...value, hotkeys: { ...value.hotkeys, mode: value.hotkeys.mode ?? 'standard' } };
+  return { ...value, drain_on_stop: value.drain_on_stop ?? true, hotkeys: { ...value.hotkeys, mode: value.hotkeys.mode ?? 'standard' } };
 }
 
 function isRouteConfig(value: unknown): value is RouteConfig {
@@ -69,7 +70,8 @@ function isRouteStatus(value: unknown): value is RouteStatus {
     && typeof value.buffer.ready === 'boolean' && typeof value.buffer.degraded === 'boolean' && optionalText(value.error)
     // K4 fields are optional so an older engine stays readable, but must be well-typed when present.
     && optionalBoolean(value.enabled) && optionalBoolean(value.include_in_group) && optionalText(value.name)
-    && optionalText(value.platform) && optionalText(value.recovery) && optionalBoolean(value.bandwidth_test) && (value.revision === undefined || number(value.revision))
+    && optionalText(value.platform) && optionalText(value.recovery) && optionalBoolean(value.bandwidth_test) && optionalBoolean(value.draining)
+    && (value.drain_remaining_ms === undefined || number(value.drain_remaining_ms)) && (value.revision === undefined || number(value.revision))
     && isRouteWarnings(value.warnings);
 }
 export function parseServerDiscovery(value: unknown): ServerDiscovery {

@@ -30,6 +30,12 @@ describe('local protocol validation', () => {
     expect(() => parseStatus({ ...snapshot, endpoints: { api_base: 'https://remote.example', rtmp_port: 49155 } })).toThrow();
     expect(parseStatus({ ...snapshot, endpoints: { api_base: 'http://127.0.0.1:49154', rtmp_port: 49155 } }).sequence).toBe(1);
   });
+  it('defaults drain on stop for older preference payloads and validates its type', () => {
+    const { drain_on_stop: _drain, ...legacy } = defaultPreferences;
+    expect(parsePreferences(legacy).drain_on_stop).toBe(true);
+    expect(parsePreferences({ ...defaultPreferences, drain_on_stop: false }).drain_on_stop).toBe(false);
+    expect(() => parsePreferences({ ...defaultPreferences, drain_on_stop: 'true' })).toThrow();
+  });
   it('defaults the hotkey capture mode for legacy preferences and rejects unknown modes', () => {
     const { mode: _mode, ...legacyHotkeys } = defaultPreferences.hotkeys;
     expect(parsePreferences({ ...defaultPreferences, hotkeys: legacyHotkeys }).hotkeys.mode).toBe('standard');
@@ -47,6 +53,8 @@ describe('local protocol validation', () => {
     expect(() => parseStatus({ ...snapshot, routes: [{ ...enriched, bandwidth_test: 'yes' }] })).toThrow();
     expect(parsed.recovery).toBe('idle');
     expect(parseStatus({ ...snapshot, routes: [route] }).routes[0].enabled).toBeUndefined();
+    expect(parseStatus({ ...snapshot, routes: [{ ...route, draining: true, drain_remaining_ms: 4200 }] }).routes[0].drain_remaining_ms).toBe(4200);
+    expect(() => parseStatus({ ...snapshot, routes: [{ ...route, draining: true, drain_remaining_ms: -1 }] })).toThrow();
     expect(() => parseStatus({ ...snapshot, routes: [{ ...enriched, include_in_group: 'yes' }] })).toThrow();
     expect(() => parseStatus({ ...snapshot, routes: [{ ...enriched, revision: -1 }] })).toThrow();
     expect(parseStatus({ ...snapshot, routes: [], routes_revision: 'a1', preferences_revision: 'b2' }).routes_revision).toBe('a1');

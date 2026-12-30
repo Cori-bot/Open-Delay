@@ -617,7 +617,7 @@ impl StreamTracker {
                     false,
                 );
             }
-            Action::SetMode { .. } | Action::ToggleOverlay => {}
+            Action::SetMode { .. } | Action::ToggleOverlay | Action::CancelDrain => {}
         }
     }
 

@@ -85,6 +85,7 @@ Returned by `GET /status`, every SSE event, the `status` of `commands` answers (
 | `error`, `error_kind` | Last message (English) and its nature: `transport` or `capacity` |
 | `recovery_reason` | `publisher_reconnect` while the delay is rebuilt after an OBS reconnect, `upstream_retry` during retries toward the platform |
 | `resume_build` | True while the delay kept across an OBS reconnect is rebuilt (the route is never shown live or protected meanwhile) |
+| `draining`, `drain_remaining_ms` | `draining` is true while a confirmed OBS stop plays the retained tail at 1×; `drain_remaining_ms` is the estimated tail length, bounded by the drain timeout |
 | `cleartext_transport` | Destination server is `rtmp://`: the stream key travels in clear text |
 | `bandwidth_test` | OBS publisher used `?bandwidthtest=true` in its RTMP `publish` name; the publish name is relayed intact and never logged. A flag supplied only in `connect.app` is refused as ambiguous. |
 | `warnings` | Diagnostics of the received stream (see [Stream diagnostics](#stream-diagnostics)) |
@@ -105,10 +106,13 @@ Returned by `GET /status`, every SSE event, the `status` of `commands` answers (
 | `toggle_overlay` | none | Hides or shows the overlay (`overlay_hidden`); global, no media effect |
 | `dump` | `seconds` (1-600) | See below |
 | `panic` | none | See below |
+| `cancel_drain` | none | Immediately stop a route currently draining after a confirmed OBS stop; no implicit return to live |
 
 Delays are integers from 0 to 600000 ms; zero always returns to live.
 
-Global refusals (`reason`, empty `results`): `invalid_command_id`, `command_id_conflict` (same `id`, different content), `invalid_delay`, `invalid_dump`, `stream_disconnected` (no targeted route), `invalid_routes` (more than 32 selectors). If at least one route refuses: `success:false`, `reason:"partial_failure"`. Per-route refusals (`results[].reason`): `unknown_route`, `stream_disconnected`, `recovering`, `buffer_degraded`, `byte_budget` or `entry_budget` (the delay does not fit in the shared history), `activation_failed`, plus those specific to `dump`.
+Global refusals (`reason`, empty `results`): `invalid_command_id`, `command_id_conflict` (same `id`, different content), `invalid_delay`, `invalid_dump`, `stream_disconnected` (no targeted route), `invalid_routes` (more than 32 selectors). If at least one route refuses: `success:false`, `reason:"partial_failure"`. Per-route refusals (`results[].reason`): `unknown_route`, `stream_disconnected`, `recovering`, `buffer_degraded`, `route_draining`, `byte_budget` or `entry_budget` (the delay does not fit in the shared history), `activation_failed`, plus those specific to `dump`.
+
+`preferences.drain_on_stop` defaults to `true`, including when loading older configuration files. A confirmed `FCUnpublish` for the active publish name, `deleteStream` with the active stream id, or `closeStream` on the active RTMP message stream ends publisher input and plays retained output to the last stored packet at 1×. The drain has a deadline of the estimated tail length plus 15 s. EOF, framing errors, timeouts, upstream failures and other ambiguous disconnects do not drain. `panic` and `cancel_drain` stop an active drain immediately. While draining, other media commands are refused with `route_draining`; a later OBS connection rebuilds its saved delay intent.
 
 Without an explicit selection, media commands target connected routes included in the group (and, for `go_live`, `panic` and a 0 delay, also disconnected group routes that keep a resume intent). Each route result is verified separately: HTTP 200 does not imply `success:true`. A retry with the same id and content replays nothing; an id reused for another action is refused. The cache holds the last 1024 commands and is per launch: do not automatically replay an ambiguous command after a restart.
 

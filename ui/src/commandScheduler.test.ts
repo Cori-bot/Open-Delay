@@ -18,6 +18,7 @@ describe('command scheduler', () => {
     expect(isLiveCommand({ action: 'set_delay', delay_ms: 15000 })).toBe(false);
     expect(isLiveCommand({ action: 'toggle_overlay' })).toBe(false);
     expect(isLiveCommand({ action: 'panic' })).toBe(true);
+    expect(isLiveCommand({ action: 'cancel_drain' })).toBe(true);
     expect(isLiveCommand({ action: 'dump', seconds: 5 })).toBe(false);
   });
   it('dispatches ordinary commands in click order', async () => {

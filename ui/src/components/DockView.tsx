@@ -27,13 +27,14 @@ const FULL_APP = '/?page=dashboard&full=1';
  */
 export function DockView() {
   // Shortcuts never cut or panic in one press here: they arm the button like a first click.
+  const drainingHotkeys = useRef(false);
   const cut = useRef<CutHandle>(null);
   const engine = useEngine({ interceptHotkey: command => {
-    if (command.action !== 'dump' && command.action !== 'panic') return false;
-    cut.current?.request(command.action);
-    return true;
+    if (command.action === 'dump' || command.action === 'panic') { cut.current?.request(command.action); return true; }
+    return drainingHotkeys.current;
   } });
   const { status, busy, run } = engine;
+  drainingHotkeys.current = !!status?.routes.some(route => route.is_connected && route.draining);
   const [lang, setLang] = useState<Language>(() => { try { return localStorage.getItem('open-delay.language') === 'en' ? 'en' : 'fr'; } catch { return 'fr'; } });
   useEffect(() => {
     const saved = engine.preferences?.language;
@@ -74,11 +75,12 @@ export function DockView() {
   const outputs = engine.routes.filter(route => route.enabled);
   const stateLabels = { degraded: t('Dégradé', 'Degraded'), recovering: t('Reconnexion', 'Reconnecting'), error: t('Erreur', 'Error'), waiting: t('En attente', 'Waiting'), preparing: t('Préparation', 'Preparing'), returning: t('Retour au direct', 'Returning live'), delayed: t('Délai actif', 'Delay active'), live: t('Direct', 'Live') };
   const live = summarizeLive(status, engine.routes);
-  const { connected, issue, ready, actual, mixed, mode, target, preparing, disconnected, state } = live;
+  const { connected, issue, ready, actual, mixed, mode, target, preparing, disconnected, state, draining, drainRemainingMs } = live;
   const unreachable = !status && !!engine.error;
-  const tone = issue ? 'warning' : disconnected ? '' : 'online';
+  const tone = issue || draining ? 'warning' : disconnected ? '' : 'online';
   const chosen = (value: number) => isChosenDelay({ value, actual, mixed, preparing, disconnected, issue: !!issue });
   const caption = unreachable ? t('Open-Delay injoignable', 'Open-Delay unreachable')
+    : draining ? t(`VIDAGE · ${Math.ceil(drainRemainingMs / 1000)} s`, `DRAINING · ${Math.ceil(drainRemainingMs / 1000)} s`)
     : issue ? t('Vérifiez vos sorties', 'Check your outputs')
     : disconnected ? t('Aucune sortie connectée', 'No connected output')
     : mixed ? t('Délai minimum des sorties', 'Minimum output delay')
@@ -97,14 +99,14 @@ export function DockView() {
     <section className="dock-readout" aria-label={t('Délai', 'Delay')}>
       <p className={`dock-delay ${tone} ${disconnected ? 'empty' : ''}`}><b>{disconnected ? '—' : <RollingNumber value={String(Math.floor(actual / 1000))}/>}</b>{!disconnected && <small>s</small>}</p>
       <p className="dock-caption">{caption}</p>
-      {preparing && target > 0 && <Meter className="dock-progress" label={t('Progression de la préparation', 'Preparation progress')} max={Math.max(1, target)} value={Math.min(ready, target)}/>}
+      {preparing && target > 0 && !draining && <Meter className="dock-progress" label={t('Progression de la préparation', 'Preparation progress')} max={Math.max(1, target)} value={Math.min(ready, target)}/>}
     </section>
     <div className="dock-presets" role="group" aria-label={t('Préréglages de délai', 'Delay presets')}>
-      {presets.map(value => <button key={value} type="button" aria-pressed={chosen(value)} className={chosen(value) ? 'chosen' : ''} disabled={disconnected || busy} onClick={() => void run(delayCommand(value, live))}>{value}<small>s</small></button>)}
+      {presets.map(value => <button key={value} type="button" aria-pressed={chosen(value)} className={chosen(value) ? 'chosen' : ''} disabled={disconnected || busy || draining} onClick={() => void run(delayCommand(value, live))}>{value}<small>s</small></button>)}
     </div>
     <div className="dock-actions">
-      <button type="button" className={`button secondary dock-live ${state === 'live' ? 'chosen' : ''}`} aria-pressed={state === 'live'} aria-label={t('Revenir au direct', 'Go live')} disabled={disconnected} onClick={() => { cut.current?.disarm(); void run({ action: 'go_live' }); }}><Icon name="routes" size={15}/><span className="dock-live-long">{t('Revenir au direct', 'Go live')}</span><span className="dock-live-short">{t('Direct', 'Live')}</span></button>
-      <CutControls compact handle={cut} key={engine.preferences?.hotkeys.dump_seconds ?? 5} connected={connected} run={run} initialSeconds={engine.preferences?.hotkeys.dump_seconds ?? 5} mode={mode} t={t}/>
+      <button type="button" className={`button secondary dock-live ${state === 'live' ? 'chosen' : ''}`} aria-pressed={state === 'live'} aria-label={t('Revenir au direct', 'Go live')} disabled={disconnected || draining} onClick={() => { cut.current?.disarm(); void run({ action: 'go_live' }); }}><Icon name="routes" size={15}/><span className="dock-live-long">{t('Revenir au direct', 'Go live')}</span><span className="dock-live-short">{t('Direct', 'Live')}</span></button>
+      <CutControls compact handle={cut} key={engine.preferences?.hotkeys.dump_seconds ?? 5} connected={connected} run={run} initialSeconds={engine.preferences?.hotkeys.dump_seconds ?? 5} mode={mode} t={t} draining={draining} drainRemainingMs={drainRemainingMs}/>
     </div>
     {outputs.length >= 2 && <ul className="dock-outputs" aria-label={t('Sorties', 'Outputs')}>
       {outputs.map(route => {
@@ -117,7 +119,7 @@ export function DockView() {
       })}
     </ul>}
     <div className="dock-foot">
-      <ModeSwitch group="dock-mode" className="dock-mode" iconSize={14} status={status} busy={busy} run={run} t={t}/>
+      <ModeSwitch group="dock-mode" className="dock-mode" iconSize={14} status={status} busy={busy} blocked={draining} run={run} t={t}/>
     </div>
   </div></div></MotionConfig>;
 }
