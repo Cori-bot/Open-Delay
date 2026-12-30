@@ -19,6 +19,37 @@ const lan = list => ({ enabled: true, configured: true, restart_required: false,
 const scenarios = [{ name: 'base', routes: twoRoutes, pages: ['dashboard', 'routes', 'overlay', 'streamdeck', 'setup', 'help', 'settings'] }, { name: '32 sorties', routes: manyRoutes, lan: true, pages: ['dashboard', 'routes', 'setup'] }, { name: 'sans sortie', routes: [], pages: ['dashboard', 'routes', 'setup'] }, { name: 'OBS arrêté', routes: twoRoutes, offline: true, pages: ['dashboard'] }];
 const runtime = id => ({ id, is_connected: true, generation: 1, transport_state: 'connected', effective_mode: 'instant_delayed', desired_delay_ms: 30000, effective_delay_ms: 30000, buffer: { fill_ms: 60000, target_ms: 60000, ready: true, degraded: false, size_bytes: 5000000 }, bytes_received: 10000000, bytes_sent: 9000000, error: null, warnings: id === 'youtube' ? [{ code: 'keyframe_interval', severity: 'error', detail: 'Keyframe interval up to 6000 ms' }] : [] });
 const metrics = { process: { cpu_percent: 0.3, cpu_window_ms: 10000, logical_cores: 8, working_set_bytes: 14680064 }, history: { used_bytes: 1288490189, capacity_bytes: 2147483648, write_queue_bytes: 0, write_queue_limit_bytes: 67108864 } };
+const summaryKinds = ['started', 'delay_changed', 'go_live', 'dump', 'panic', 'drain', 'disconnect', 'degraded', 'recovering', 'recovered', 'ended'];
+const makeSummary = active => ({
+  schema_version: 1,
+  started_at: '2026-12-30T11:00:00Z',
+  ended_at: active ? '' : '2026-12-30T11:20:00Z',
+  duration_ms: 1200000,
+  active,
+  peak_delay_ms: 30000,
+  dump_count: 2,
+  panic_count: 1,
+  incident_count: 3,
+  routes: [
+    { id: 'twitch', name: 'Twitch', platform: 'twitch', connected_ms: 1185000, bytes_received: 104857600, bytes_sent: 102760448, peak_delay_ms: 30000, incidents: 1, ended_with_error: false },
+    { id: 'youtube', name: 'YouTube', platform: 'youtube', connected_ms: 1120000, bytes_received: 94371840, bytes_sent: 91226112, peak_delay_ms: 30000, incidents: 2, ended_with_error: !active },
+  ],
+  timeline: Array.from({ length: 20 }, (_, index) => {
+    const kind = summaryKinds[index % summaryKinds.length];
+    const offset_ms = index * 60000;
+    return {
+      at: `2026-12-30T11:${String(index).padStart(2, '0')}:00Z`,
+      offset_ms,
+      kind,
+      ...(index % 2 ? { route_id: 'youtube', route_name: 'YouTube' } : { route_id: 'twitch', route_name: 'Twitch' }),
+      ...(kind === 'delay_changed' ? { delay_ms: 30000 } : {}),
+      ...(kind === 'dump' ? { seconds: 5 } : {}),
+      ...(index % 3 === 0 ? { detail: `Detail event ${index + 1}` } : {}),
+    };
+  }),
+});
+const summaryResponse = { active: makeSummary(true), last: makeSummary(false) };
+const supportReportResponse = { generated_at: '2026-12-30T12:00:00Z', report: 'Open-Delay Support Report\nVersion: 0.3.0\nRoutes: 2' };
 const sizes = [{ width: 1100, height: 820 }, { width: 960, height: 640 }];
 const failures = [];
 const report = [];
@@ -46,6 +77,8 @@ try {
       else if (url.pathname.endsWith('/metrics')) data = metrics;
       else if (url.pathname.endsWith('/preferences')) data = { ...prefs, language: lang };
       else if (url.pathname.endsWith('/lan')) data = lan(routes);
+      else if (url.pathname.endsWith('/summary')) data = summaryResponse;
+      else if (url.pathname.endsWith('/support-report')) data = supportReportResponse;
       else if (url.pathname.endsWith('/diagnostics')) data = { entries: Array.from({ length: 80 }, (_, index) => ({ at: `2026-11-28T20:${String(index % 60).padStart(2, '0')}:00Z`, level: 'info', message: `Route youtube: event ${index}` })) };
       else data = { entries: [] };
       await request.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(data) });
@@ -86,6 +119,9 @@ try {
           const name = (await tab.innerText()).replace(/\s+/g, ' ').trim();
           await tab.click();
           await page.waitForFunction(element => element.getAttribute('aria-selected') === 'true', await tab.elementHandle());
+          if (current === 'help' && /Dernier stream|Last stream/.test(name)) {
+            await page.locator('.summary-panel .summary-kpis').waitFor();
+          }
           if (current === 'help' && /Journaux|Logs/.test(name)) {
             await page.getByRole('button', { name: lang === 'fr' ? 'Charger les journaux' : 'Load logs', exact: true }).click();
             await page.locator('.log-view').waitFor();

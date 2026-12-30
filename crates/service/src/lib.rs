@@ -2,8 +2,10 @@
 pub mod api;
 pub mod diagnostics;
 pub mod engine;
+pub mod logging;
 pub mod metrics;
 pub mod overlay;
+pub mod summary;
 pub mod twitch;
 
 use fs2::FileExt;
@@ -29,29 +31,34 @@ pub struct DiagnosticEntry {
 
 type Diagnostics = Mutex<std::collections::VecDeque<DiagnosticEntry>>;
 
-/// Appends one bounded journal entry (`Service::record`), usable where no
-/// `Service` exists any more (shutdown) or not yet (history set-up).
-fn push_diagnostic(diagnostics: &Diagnostics, level: &str, message: &str) {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        % 86400;
+// Appends one bounded, redacted journal entry (`Service::record`) and queues it
+// for persistent file logging; usable where no `Service` exists any more.
+fn push_diagnostic_with_logger(
+    diagnostics: &Diagnostics,
+    logger: &logging::FileLogger,
+    level: &str,
+    message: &str,
+) {
+    let at = logging::utc_now_iso();
+    let clean_level: String = level
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(12)
+        .collect();
+    let clean_message = logger.redact(message);
     let entry = DiagnosticEntry {
-        at: format!(
-            "{:02}:{:02}:{:02} UTC",
-            seconds / 3600,
-            (seconds / 60) % 60,
-            seconds % 60
-        ),
-        level: level.chars().take(12).collect(),
-        message: message.chars().take(512).collect(),
+        at: at.clone(),
+        level: clean_level.clone(),
+        message: clean_message.clone(),
     };
-    let mut logs = diagnostics.lock().unwrap_or_else(PoisonError::into_inner);
-    if logs.len() >= 256 {
-        logs.pop_front();
+    {
+        let mut logs = diagnostics.lock().unwrap_or_else(PoisonError::into_inner);
+        if logs.len() >= 256 {
+            logs.pop_front();
+        }
+        logs.push_back(entry);
     }
-    logs.push_back(entry);
+    logger.enqueue(&at, &clean_level, &clean_message);
 }
 
 fn mebibytes(bytes: u64) -> String {
@@ -84,6 +91,10 @@ pub struct Service {
     pub secrets: Arc<dyn open_delay_core::SecretStore>,
     /// Whether `config.json` keeps `preferences.lan_secret` (false when stored in `secrets`).
     pub persist_lan_secret_in_config: bool,
+    // Persistent rotated file logger (redacts secrets asynchronously off the hot path).
+    pub logger: Arc<logging::FileLogger>,
+    // Bounded stream summary tracker persisted to `last-stream.json`.
+    pub summary: Arc<summary::StreamTracker>,
 }
 
 /// Pages of the desktop window that `POST /api/v1/focus` can open.
@@ -304,16 +315,32 @@ impl RunningService {
                 self.service.record("error", &message);
             }
         }
+        // Finalize and persist any active stream summary before closing the logger.
+        if let Some(completed) = self.service.summary.finalize_if_active() {
+            let summary = self.service.summary.clone();
+            let saved = tokio::task::spawn_blocking(move || summary.save_summary(&completed)).await;
+            match saved {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => self.service.record(
+                    "warning",
+                    &format!("Cannot save final stream summary: {error}"),
+                ),
+                Err(_) => self
+                    .service
+                    .record("warning", "Stream summary save panicked while stopping"),
+            }
+        }
         // The last history owner is dropped off the runtime workers and
         // waited for (bounded), so the ring file is gone when `stop` returns.
         let history = self.service.history.clone();
         let diagnostics = self.service.diagnostics.clone();
+        let logger = self.service.logger.clone();
         drop(self.service);
         // Kept in the journal of the stopped engine (the desktop and
         // tests read it) besides stderr.
         let report = |message: &str| {
             eprintln!("{message}");
-            push_diagnostic(&diagnostics, "warning", message);
+            push_diagnostic_with_logger(&diagnostics, &logger, "warning", message);
         };
         match std::sync::Arc::try_unwrap(history) {
             Ok(history) => {
@@ -333,6 +360,10 @@ impl RunningService {
                 std::sync::Arc::strong_count(&history) - 1
             )),
         }
+        let _ = tokio::task::spawn_blocking(move || {
+            logger.flush_and_close(std::time::Duration::from_secs(2));
+        })
+        .await;
         if let Err(error) = std::fs::remove_file(&self.runtime_path) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 eprintln!("Cannot remove local discovery file: {error}");
@@ -600,8 +631,12 @@ impl Service {
     /// Requires a Tokio runtime (API handlers, `tauri::async_runtime`).
     pub async fn execute_and_persist(&self, command: Command) -> CommandResult {
         // SetMode is the only command that changes the persisted configuration.
-        let saves_config = matches!(command.action, Action::SetMode { .. });
+        let action = command.action.clone();
+        let saves_config = matches!(action, Action::SetMode { .. });
         let mut result = self.lock_controller().execute(command);
+        if result.success {
+            self.summary.on_command(&action);
+        }
         self.publish();
         if saves_config && result.success {
             if let Err(error) = self.persist_latest().await {
@@ -953,6 +988,11 @@ impl Service {
                         Ok(()) => {
                             drop(controller);
                             service.lan.revoke_except(&after.preferences.lan_secret);
+                            service.logger.set_secrets(vec![
+                                service.token.as_ref().clone(),
+                                after.preferences.lan_secret.clone(),
+                            ]);
+                            let _ = service.summary.clear_and_remove();
                             service.publish();
                             service.record(
                                 "info",
@@ -1084,11 +1124,13 @@ impl Service {
                 .map_err(Refusal::from)
         })
         .await?;
-        {
+        let current_secret = {
             let controller = self.lock_controller();
-            self.lan
-                .revoke_except(&controller.config().preferences.lan_secret);
-        }
+            controller.config().preferences.lan_secret.clone()
+        };
+        self.lan.revoke_except(&current_secret);
+        self.logger
+            .set_secrets(vec![self.token.as_ref().clone(), current_secret]);
         self.record(
             "info",
             "LAN secret regenerated; LAN publishers were disconnected and must use the new LAN address",
@@ -1145,19 +1187,36 @@ impl Service {
         })
     }
     pub fn record(&self, level: &str, message: &str) {
-        push_diagnostic(&self.diagnostics, level, message);
+        push_diagnostic_with_logger(&self.diagnostics, &self.logger, level, message);
     }
     pub fn publish(&self) {
-        match self
-            .snapshot()
-            .map(|snapshot| serde_json::to_string(&snapshot))
-        {
-            // A send error only means that no SSE client is connected.
-            Some(Ok(json)) => {
-                let _ = self.events.send(json);
+        if let Some((status, snapshot)) = self.snapshot_with_status() {
+            if let Some(completed) = self.summary.observe_status(&status) {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    let summary = self.summary.clone();
+                    let diagnostics = self.diagnostics.clone();
+                    let logger = self.logger.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(error) = summary.save_summary(&completed) {
+                            push_diagnostic_with_logger(
+                                &diagnostics,
+                                &logger,
+                                "warning",
+                                &format!("Cannot save stream summary: {error}"),
+                            );
+                        }
+                    });
+                } else if let Err(error) = self.summary.save_summary(&completed) {
+                    self.record("warning", &format!("Cannot save stream summary: {error}"));
+                }
             }
-            Some(Err(error)) => self.record("error", &format!("Cannot encode status: {error}")),
-            None => {} // `snapshot()` already logged why.
+            match serde_json::to_string(&snapshot) {
+                // A send error only means that no SSE client is connected.
+                Ok(json) => {
+                    let _ = self.events.send(json);
+                }
+                Err(error) => self.record("error", &format!("Cannot encode status: {error}")),
+            }
         }
         self.wake
             .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -1165,6 +1224,9 @@ impl Service {
     /// Status JSON. A poisoned controller is recovered and flagged with
     /// `"degraded": CONTROLLER_POISONED`; `None` only if serialisation fails (logged).
     pub fn snapshot(&self) -> Option<serde_json::Value> {
+        self.snapshot_with_status().map(|(_, value)| value)
+    }
+    fn snapshot_with_status(&self) -> Option<(open_delay_core::Status, serde_json::Value)> {
         let (status, routes_revision, preferences_revision) = {
             let controller = self.lock_controller();
             let config = controller.config();
@@ -1174,7 +1236,7 @@ impl Service {
                 preferences_revision(&config.preferences),
             )
         };
-        let mut value = match serde_json::to_value(status) {
+        let mut value = match serde_json::to_value(&status) {
             Ok(value) => value,
             Err(error) => {
                 self.record("error", &format!("Cannot encode status: {error}"));
@@ -1193,7 +1255,7 @@ impl Service {
         if let Some(warning) = self.configuration_warning() {
             value["configuration_warning"] = serde_json::json!(warning);
         }
-        Some(value)
+        Some((status, value))
     }
 }
 
@@ -1361,11 +1423,21 @@ async fn start_with_config(
     }
     drop(config_gate);
     let diagnostics: Arc<Diagnostics> = Arc::default();
+    let token = Arc::new(uuid::Uuid::new_v4().to_string());
+    let logger = Arc::new(logging::FileLogger::open(data_dir.join("logs")));
+    logger.set_secrets(vec![
+        token.as_ref().clone(),
+        config.preferences.lan_secret.clone(),
+    ]);
+    let (summary_tracker, summary_warning) =
+        summary::StreamTracker::load(data_dir.join("last-stream.json"));
     let mut history = engine::open_history(&data_dir, &config)?;
     let cleanup_log = diagnostics.clone();
+    let cleanup_logger = logger.clone();
     history.on_cleanup_failure(Box::new(move |_, size, error| {
-        push_diagnostic(
+        push_diagnostic_with_logger(
             &cleanup_log,
+            &cleanup_logger,
             "warning",
             &format!(
                 "History ring file could not be removed ({}, {:?}: {error}); it is removed at the next start",
@@ -1381,15 +1453,16 @@ async fn start_with_config(
     let (wake, _) = watch::channel(0);
     let history = engine::History::new(history)?;
     let history_log = diagnostics.clone();
+    let history_logger = logger.clone();
     history.set_reporter(Arc::new(move |level, message| {
-        push_diagnostic(&history_log, level, message)
+        push_diagnostic_with_logger(&history_log, &history_logger, level, message)
     }));
     let (overlay_control, overlay_warning) =
         overlay::OverlayControl::load_recovering(data_dir.join("overlay.json"));
     let service = Service {
         controller: Arc::new(Mutex::new(controller)),
         history: Arc::new(history),
-        token: Arc::new(uuid::Uuid::new_v4().to_string()),
+        token,
         config_path: Arc::new(config_path),
         ui_dir: Arc::new(ui_dir),
         events,
@@ -1405,6 +1478,8 @@ async fn start_with_config(
         desktop: Default::default(),
         secrets,
         persist_lan_secret_in_config,
+        logger,
+        summary: Arc::new(summary_tracker),
     };
     let runtime_path = data_dir.join("runtime.json");
     std::fs::write(
@@ -1422,6 +1497,10 @@ async fn start_with_config(
         service.record("warning", &warning);
     }
     if let Some(warning) = overlay_warning {
+        eprintln!("{warning}");
+        service.record("warning", &warning);
+    }
+    if let Some(warning) = summary_warning {
         eprintln!("{warning}");
         service.record("warning", &warning);
     }

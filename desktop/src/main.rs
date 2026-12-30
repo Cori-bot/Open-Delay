@@ -652,6 +652,7 @@ fn request_quit(app: &tauri::AppHandle) {
 }
 
 fn main() {
+    open_delay_service::logging::install_panic_hook(default_data_dir().join("logs"));
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(

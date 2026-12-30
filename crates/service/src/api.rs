@@ -344,6 +344,8 @@ pub fn router(service: Service) -> Router {
             get(preferences).post(save_preferences),
         )
         .route("/api/v1/diagnostics", get(diagnostics))
+        .route("/api/v1/summary", get(summary))
+        .route("/api/v1/support-report", get(support_report))
         .route("/api/v1/lan", get(lan))
         .route("/api/v1/lan/regenerate", post(regenerate_lan))
         .route("/api/v1/twitch/ingests", post(twitch_ingests))
@@ -1084,6 +1086,22 @@ async fn reset(
     }
 }
 
+async fn summary(State(service): State<Service>) -> Json<crate::summary::SummarySnapshot> {
+    Json(service.summary.snapshot())
+}
+async fn support_report(State(service): State<Service>) -> Response {
+    let generated =
+        tokio::task::spawn_blocking(move || crate::logging::build_support_report(&service)).await;
+    match generated {
+        Ok((generated_at, report)) => {
+            Json(json!({"generated_at": generated_at, "report": report})).into_response()
+        }
+        Err(_) => failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Support report unavailable",
+        ),
+    }
+}
 async fn diagnostics(State(service): State<Service>) -> Response {
     let Some(status) = service.snapshot() else {
         return failure(

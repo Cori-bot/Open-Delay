@@ -34,6 +34,7 @@ import { SegmentIndicator, SubTabs, TabPanel } from './components/SubTabs';
 import { visibleWarnings } from './warnings';
 import { OutputsContext, OutputsPill } from './components/OutputsPill';
 import { Faq } from './components/Faq';
+import { StreamSummary } from './components/StreamSummary';
 import { RollingNumber } from './components/RollingNumber';
 import { Meter } from './components/Meter';
 
@@ -551,7 +552,16 @@ function Settings({ engine, t, tab, setTab, onDirtyChange, updateAvailable, upda
     <div className="save-bar"><span role="status">{notice}</span><button type="button" className="text-button" disabled={saving} onClick={() => { base.current = engine.preferences; setDraft(engine.preferences); setSavedDraft(engine.preferences); setNotice(''); }}>{t('Recharger les réglages', 'Reload settings')}</button><button className="button primary" disabled={saving}>{saving ? t('Enregistrement…', 'Saving…') : t('Enregistrer les réglages', 'Save settings')}<Icon name="check" size={16}/></button></div>
   </form>}</TabPanel></>;
 }
-const helpTabs = ['status', 'faq', 'logs'] as const;
+const helpTabs = ['status', 'summary', 'faq', 'logs'] as const;
+// Fallback dialog used when direct clipboard write fails for the support report.
+function SupportReportDialog({ report, t, close }: { report: string; t: Translate; close: () => void }) {
+  const area = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    area.current?.focus();
+    area.current?.select();
+  }, [report]);
+  return <Dialog closeLabel={t('Fermer', 'Close')} title={t('Rapport de support', 'Support report')} close={close} footer={<div className="dialog-actions"><button type="button" className="button primary" onClick={close}>{t('Fermer', 'Close')}</button></div>}><p className="muted">{t('La copie automatique a échoué. Sélectionnez et copiez ce rapport manuellement.', 'Automatic copy failed. Select and copy this report manually.')}</p><textarea ref={area} readOnly className="support-report-fallback" aria-label={t('Rapport de support', 'Support report')} value={report} onFocus={event => event.currentTarget.select()}/></Dialog>;
+}
 /** "il y a 4 s" / "4 s ago" from the time the last engine status arrived. */
 function since(at: number, now: number, t: Translate) {
   const seconds = Math.max(0, Math.round((now - at) / 1000));
@@ -576,13 +586,41 @@ function EngineState({ engine, t }: { engine: Engine; t: Translate }) {
 }
 function Help({ engine, t, lang, tab, setTab, navigate }: { engine: Engine; t: Translate; lang: Language; tab?: string; setTab: (tab: string) => void; navigate: Navigate }) {
   const current = pick(helpTabs, tab);
-  const [entries, setEntries] = useState<{ at: string; level: string; message: string }[] | null>(null); const [error, setError] = useState('');
-  return <><Title title={t('Aide et diagnostic', 'Help and diagnostics')}><SubTabs prefix="help" label={t('Sections de l’aide', 'Help sections')} value={current} onChange={setTab} tabs={[{ id: 'status', label: t('État', 'Status') }, { id: 'faq', label: t('Questions', 'Questions') }, { id: 'logs', label: t('Journaux', 'Logs') }]}/></Title>
+  const [entries, setEntries] = useState<{ at: string; level: string; message: string }[] | null>(null);
+  const [error, setError] = useState('');
+  const [reportBusy, setReportBusy] = useState(false);
+  const [reportStatus, setReportStatus] = useState('');
+  const [manualReport, setManualReport] = useState<string | null>(null);
+  const copySupportReport = async () => {
+    if (reportBusy) return;
+    setError('');
+    setReportStatus('');
+    setReportBusy(true);
+    try {
+      const result = await api.supportReport();
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+        await navigator.clipboard.writeText(result.report);
+        notify.success(t('Rapport de support copié', 'Support report copied'));
+        setReportStatus(t('Rapport copié.', 'Report copied.'));
+      } catch {
+        setManualReport(result.report);
+      }
+    } catch (cause) {
+      const problem = describeError(cause);
+      setError(t(problem.fr, problem.en));
+    } finally {
+      setReportBusy(false);
+    }
+  };
+  return <><Title title={t('Aide et diagnostic', 'Help and diagnostics')}><SubTabs prefix="help" label={t('Sections de l’aide', 'Help sections')} value={current} onChange={setTab} tabs={[{ id: 'status', label: t('État', 'Status') }, { id: 'summary', label: t('Dernier stream', 'Last stream') }, { id: 'faq', label: t('Questions', 'Questions') }, { id: 'logs', label: t('Journaux', 'Logs') }]}/></Title>
     <TabPanel prefix="help" value={current}>
       {current === 'status' && <div className="two-columns"><EngineState engine={engine} t={t}/><Panel title={t('Compatibilité média', 'Media compatibility')}><p>{t('Commencez par H.264 / AAC. Utilisez un intervalle de keyframe de 2 secondes et testez sans B-frames si une bascule pose problème.', 'Start with H.264 / AAC. Use a 2-second keyframe interval and test without B-frames if a switch causes problems.')}</p><details className="media-details"><summary>{t('Formats relayés et limites', 'Relayed formats and limits')}</summary><p>{t('Relayés sans transcodage : H.264/AAC, Enhanced RTMP (HEVC, AV1, VP9 ; Opus, FLAC, AC-3, E-AC-3, MP3) et multipiste. Vérifiés sur un banc synthétique, pas encore avec un vrai OBS en Enhanced Broadcasting : testez avant un stream public.', 'Relayed without transcoding: H.264/AAC, Enhanced RTMP (HEVC, AV1, VP9; Opus, FLAC, AC-3, E-AC-3, MP3) and multitrack. Verified on a synthetic test bench, not yet with a real OBS using Enhanced Broadcasting: test before a public stream.')}</p><p>{t('Format vertical (sortie verticale d’Aitum, par exemple) : pas encore qualifié. Testez-le avant de le diffuser.', 'Vertical layout (Aitum’s vertical output, for example): not qualified yet. Test it before going public.')}</p></details></Panel></div>}
+      {current === 'summary' && <StreamSummary t={t} lang={lang} activeStream={!!engine.status?.is_connected}/>}
       {current === 'faq' && <Faq t={t} lang={lang} navigate={navigate}/>}
-      {current === 'logs' && <Panel className="logs-panel" title={t('Journaux récents', 'Recent logs')}><div className="log-actions"><button className="button secondary" onClick={() => { setError(''); void api.diagnostics().then(value => setEntries(value.entries)).catch(cause => { const problem = describeError(cause); setError(t(problem.fr, problem.en)); }); }}>{entries ? t('Actualiser', 'Refresh') : t('Charger les journaux', 'Load logs')}</button><span className="muted">{t('Sans clé de stream.', 'No stream keys included.')}</span></div>{error && <p role="alert" className="field-error">{error}</p>}{entries && <pre className="log-view">{entries.length ? entries.map(entry => `${entry.at} [${entry.level}] ${entry.message}`).join('\n') : t('Aucun événement récent.', 'No recent events.')}</pre>}</Panel>}
+      {current === 'logs' && <Panel className="logs-panel" title={t('Journaux récents', 'Recent logs')}><div className="log-actions"><button className="button secondary" onClick={() => { setError(''); void api.diagnostics().then(value => setEntries(value.entries)).catch(cause => { const problem = describeError(cause); setError(t(problem.fr, problem.en)); }); }}>{entries ? t('Actualiser', 'Refresh') : t('Charger les journaux', 'Load logs')}</button><button type="button" className="button secondary" disabled={reportBusy} aria-busy={reportBusy || undefined} onClick={() => void copySupportReport()}>{t('Copier le rapport de support', 'Copy support report')}</button><span className="muted">{t('Sans clé de stream.', 'No stream keys included.')}</span>{reportStatus && <span role="status" className="muted">{reportStatus}</span>}</div>{error && <p role="alert" className="field-error">{error}</p>}{entries && <pre className="log-view">{entries.length ? entries.map(entry => `${entry.at} [${entry.level}] ${entry.message}`).join('\n') : t('Aucun événement récent.', 'No recent events.')}</pre>}</Panel>}
     </TabPanel>
+    {manualReport !== null && <SupportReportDialog report={manualReport} t={t} close={() => setManualReport(null)}/>}
   </>;
 }
 function Onboarding({ engine, t, close }: { engine: Engine; t: Translate; close: () => void }) {

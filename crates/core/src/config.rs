@@ -493,7 +493,7 @@ impl Config {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -554,7 +554,7 @@ fn is_readable_words(text: &str) -> bool {
 
 /// Heuristic for SEC7: a path segment that is long and random-looking, or uses
 /// a well-known key prefix, is almost certainly a pasted stream key.
-fn looks_like_stream_key(segment: &str) -> bool {
+pub fn looks_like_stream_key(segment: &str) -> bool {
     let lower = segment.to_ascii_lowercase();
     let known_prefix = ["live_", "sk_", "fb-", "stream-", "key_", "upload_"]
         .iter()

@@ -55,6 +55,8 @@ fn local_service(dir: &std::path::Path) -> Service {
         desktop: Default::default(),
         secrets: Arc::new(open_delay_core::MemorySecretStore::default()),
         persist_lan_secret_in_config: true,
+        logger: Arc::new(open_delay_service::logging::FileLogger::disabled()),
+        summary: Arc::new(open_delay_service::summary::StreamTracker::in_memory()),
     }
 }
 fn request(path: &str) -> axum::http::request::Builder {
@@ -3270,4 +3272,315 @@ async fn reset_clears_secrets_restores_defaults_and_refuses_active_stream() {
     );
     let event = published.try_recv().expect("SSE event published on reset");
     assert!(!event.contains(&new_secret) && !event.contains("lan_secret"));
+}
+
+#[tokio::test]
+async fn persistent_log_file_redacts_secrets_and_flushes_on_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::initial();
+    config.preferences.api_port = 0;
+    config.preferences.rtmp_port = 0;
+    config.preferences.disk_bytes = 1024 * 1024;
+    let lan_secret = config.preferences.lan_secret.clone();
+    let running = start(
+        config,
+        dir.path().join("config.json"),
+        dir.path().into(),
+        dir.path().into(),
+    )
+    .await
+    .unwrap();
+    let token = running.service.token.as_ref().clone();
+    let stream_key = "live_987654321_AbCdEfGhIjKlMnOpQrStUv";
+    running.service.record(
+        "warning",
+        &format!(
+            "Failed upstream rtmp://alice:hunter2@ingest.example.com/app/{stream_key}?bandwidthtest=true token={token} lan={lan_secret}"
+        ),
+    );
+    running.stop().await;
+
+    let log_path = dir.path().join("logs").join("open-delay.log");
+    let content = std::fs::read_to_string(&log_path).expect("log file flushed on stop");
+    assert!(content.contains("Local engine started"));
+    assert!(content.contains("Failed upstream"));
+    assert!(content.contains("[REDACTED]"));
+    for forbidden in [
+        "alice",
+        "hunter2",
+        stream_key,
+        "bandwidthtest",
+        token.as_str(),
+        lan_secret.as_str(),
+    ] {
+        assert!(
+            !content.contains(forbidden),
+            "leaked {forbidden} in:\n{content}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn summary_endpoint_tracks_stream_persists_reloads_and_clears_on_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::initial();
+    config.preferences.api_port = 0;
+    config.preferences.rtmp_port = 0;
+    config.preferences.disk_bytes = 1024 * 1024;
+    let running = start(
+        config.clone(),
+        dir.path().join("config.json"),
+        dir.path().into(),
+        dir.path().into(),
+    )
+    .await
+    .unwrap();
+    let app = api::router(running.service.clone());
+    let token = running.service.token.as_ref().clone();
+    let api_host = format!("127.0.0.1:{}", running.api_addr.port());
+    let req = |path: &str| Request::builder().uri(path).header("Host", &api_host);
+
+    // Unauthenticated call returns 401.
+    let unauth = app
+        .clone()
+        .oneshot(req("/api/v1/summary").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Initially empty.
+    let initial = app
+        .clone()
+        .oneshot(
+            req("/api/v1/summary")
+                .header("X-OpenDelay-Token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial.status(), StatusCode::OK);
+    let initial_json: serde_json::Value =
+        serde_json::from_slice(&initial.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(initial_json["active"].is_null());
+    assert!(initial_json["last"].is_null());
+
+    // Connect -> progress -> delay -> apply -> dump -> panic -> disconnect.
+    let generation = running.service.lock_controller().connect("twitch").unwrap();
+    running
+        .service
+        .lock_controller()
+        .progress(
+            "twitch",
+            generation,
+            open_delay_core::MediaProgress {
+                latest_source_ms: 20_000,
+                oldest_source_ms: 0,
+                bytes_received: 2_000,
+                bytes_sent: 1_500,
+                stored_bytes: 500,
+            },
+        )
+        .unwrap();
+    running.service.publish();
+    let delay_res = running
+        .service
+        .execute_and_persist(open_delay_core::Command {
+            id: "s-delay".into(),
+            route_ids: None,
+            action: open_delay_core::Action::SetDelay { delay_ms: 10_000 },
+        })
+        .await;
+    assert!(delay_res.success);
+    {
+        let mut controller = running.service.lock_controller();
+        for action in controller.drain_actions() {
+            controller
+                .applied(&action.route_id, action.generation, action.revision, 10_000)
+                .unwrap();
+        }
+    }
+    let dump_res = running
+        .service
+        .execute_and_persist(open_delay_core::Command {
+            id: "s-dump".into(),
+            route_ids: None,
+            action: open_delay_core::Action::Dump { seconds: 5 },
+        })
+        .await;
+    assert!(dump_res.success);
+    let panic_res = running
+        .service
+        .execute_and_persist(open_delay_core::Command {
+            id: "s-panic".into(),
+            route_ids: None,
+            action: open_delay_core::Action::Panic,
+        })
+        .await;
+    assert!(panic_res.success);
+
+    let live = app
+        .clone()
+        .oneshot(
+            req("/api/v1/summary")
+                .header("X-OpenDelay-Token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live.status(), StatusCode::OK);
+    let live_json: serde_json::Value =
+        serde_json::from_slice(&live.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(live_json["active"]["active"], true);
+    assert_eq!(live_json["active"]["dump_count"], 1);
+    assert_eq!(live_json["active"]["panic_count"], 1);
+    assert_eq!(live_json["active"]["peak_delay_ms"], 10_000);
+
+    running
+        .service
+        .lock_controller()
+        .disconnect("twitch", generation)
+        .unwrap();
+    running.service.publish();
+
+    let summary_path = dir.path().join("last-stream.json");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !summary_path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "last-stream.json was not written after disconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let disk_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+    assert_eq!(disk_json["schema_version"], 1);
+    assert_eq!(disk_json["active"], false);
+    assert_eq!(disk_json["dump_count"], 1);
+    assert_eq!(disk_json["panic_count"], 1);
+    running.stop().await;
+
+    // Reload after restart.
+    let restarted = start(
+        config,
+        dir.path().join("config.json"),
+        dir.path().into(),
+        dir.path().into(),
+    )
+    .await
+    .unwrap();
+    let restarted_app = api::router(restarted.service.clone());
+    let restarted_token = restarted.service.token.as_ref().clone();
+    let restarted_host = format!("127.0.0.1:{}", restarted.api_addr.port());
+    let restarted_req = |path: &str| Request::builder().uri(path).header("Host", &restarted_host);
+    let reloaded = restarted_app
+        .clone()
+        .oneshot(
+            restarted_req("/api/v1/summary")
+                .header("X-OpenDelay-Token", &restarted_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reloaded.status(), StatusCode::OK);
+    let reloaded_json: serde_json::Value =
+        serde_json::from_slice(&reloaded.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(reloaded_json["active"].is_null());
+    assert_eq!(reloaded_json["last"]["dump_count"], 1);
+    assert_eq!(reloaded_json["last"]["panic_count"], 1);
+    assert_eq!(reloaded_json["last"]["active"], false);
+
+    // Reset clears both memory and last-stream.json.
+    let reset = restarted_app
+        .clone()
+        .oneshot(
+            restarted_req("/api/v1/reset")
+                .method("POST")
+                .header("X-OpenDelay-Token", &restarted_token)
+                .header("Content-Type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reset.status(), StatusCode::OK);
+    assert!(!summary_path.exists());
+    let after_reset = restarted_app
+        .oneshot(
+            restarted_req("/api/v1/summary")
+                .header("X-OpenDelay-Token", &restarted_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let after_reset_json: serde_json::Value =
+        serde_json::from_slice(&after_reset.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(after_reset_json["active"].is_null());
+    assert!(after_reset_json["last"].is_null());
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn support_report_requires_auth_and_redacts_all_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let token = service.token.as_ref().clone();
+    let lan_secret = lan_secret_of(&service);
+    let stream_key = "live_555666777_ZxCvBnMaSdFgHjKlQwEr";
+
+    // Bypass route validation to ensure even legacy/corrupted route URLs are redacted.
+    service.record(
+        "warning",
+        &format!(
+            "Upstream failed rtmp://broadcaster:supersecret@ingest.example.com/live/{stream_key}?bandwidthtest=true token={token} lan={lan_secret}"
+        ),
+    );
+    let unauth = app
+        .clone()
+        .oneshot(
+            request("/api/v1/support-report")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let response = app
+        .oneshot(
+            authenticated("/api/v1/support-report")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let generated_at = body["generated_at"].as_str().expect("generated_at string");
+    assert!(generated_at.ends_with('Z') && generated_at.len() == 20);
+    let report = body["report"].as_str().expect("report string");
+    assert!(report.starts_with("Open-Delay Support Report\n"));
+    assert!(report.contains("[Metrics]"));
+    assert!(report.contains("[Routes]"));
+    assert!(report.contains("[Stream Summary]"));
+    assert!(report.contains("[Diagnostics]"));
+    for forbidden in [
+        token.as_str(),
+        lan_secret.as_str(),
+        stream_key,
+        "broadcaster",
+        "supersecret",
+        "bandwidthtest",
+    ] {
+        assert!(
+            !report.contains(forbidden),
+            "leaked {forbidden} in:\n{report}"
+        );
+    }
 }

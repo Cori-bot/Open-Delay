@@ -3642,6 +3642,8 @@ mod tests {
             desktop: Default::default(),
             secrets: Arc::new(open_delay_core::MemorySecretStore::default()),
             persist_lan_secret_in_config: true,
+            logger: Arc::new(crate::logging::FileLogger::disabled()),
+            summary: Arc::new(crate::summary::StreamTracker::in_memory()),
         };
         let original_cancel = CancellationToken::new();
         let (commands, _) = command_channel();
@@ -4827,6 +4829,8 @@ mod tests {
             desktop: Default::default(),
             secrets: Arc::new(open_delay_core::MemorySecretStore::default()),
             persist_lan_secret_in_config: true,
+            logger: Arc::new(crate::logging::FileLogger::disabled()),
+            summary: Arc::new(crate::summary::StreamTracker::in_memory()),
         }
     }
 

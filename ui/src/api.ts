@@ -105,7 +105,193 @@ export const api = {
   exportBackup: (signal?: AbortSignal) => request('/backup/export', parseBackupExport, undefined, signal),
   importBackup: (payload: unknown) => request('/backup/import', parseBackupImport, payload, undefined, 'POST'),
   resetAll: () => request('/reset', parseResetResult, {}, undefined, 'POST'),
+  summary: (signal?: AbortSignal) => request('/summary', parseSummary, undefined, signal),
+  supportReport: (signal?: AbortSignal) => request('/support-report', parseSupportReport, undefined, signal),
 };
+export type TimelineEventKind = 'started' | 'ended' | 'delay_changed' | 'go_live' | 'dump' | 'panic' | 'drain' | 'disconnect' | 'degraded' | 'recovering' | 'recovered';
+export type TimelineEvent = {
+  at: string;
+  offset_ms: number;
+  kind: TimelineEventKind;
+  route_id?: string;
+  route_name?: string;
+  delay_ms?: number;
+  seconds?: number;
+  detail?: string;
+};
+export type RouteSummary = {
+  id: string;
+  name: string;
+  platform: string;
+  connected_ms: number;
+  bytes_received: number;
+  bytes_sent: number;
+  peak_delay_ms: number;
+  incidents: number;
+  ended_with_error: boolean;
+};
+export type StreamSummary = {
+  schema_version: 1;
+  started_at: string;
+  ended_at: string;
+  duration_ms: number;
+  active: boolean;
+  peak_delay_ms: number;
+  dump_count: number;
+  panic_count: number;
+  incident_count: number;
+  routes: RouteSummary[];
+  timeline: TimelineEvent[];
+};
+export type SummaryResponse = {
+  active: StreamSummary | null;
+  last: StreamSummary | null;
+};
+export type SupportReportResponse = {
+  generated_at: string;
+  report: string;
+};
+const timelineEventKinds = new Set<TimelineEventKind>([
+  'started',
+  'ended',
+  'delay_changed',
+  'go_live',
+  'dump',
+  'panic',
+  'drain',
+  'disconnect',
+  'degraded',
+  'recovering',
+  'recovered',
+]);
+const MAX_SUMMARY_ROUTES = 64;
+const MAX_SUMMARY_EVENTS = 2000;
+const MAX_SUPPORT_REPORT_LENGTH = 524288;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+function isNonNegativeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+function isBoundedString(value: unknown, max: number, min = 0): value is string {
+  return typeof value === 'string' && value.length >= min && value.length <= max;
+}
+function parseOptionalString(value: unknown, max: number, label: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isBoundedString(value, max)) throw new Error(label);
+  return value;
+}
+function parseOptionalInt(value: unknown, label: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isNonNegativeInt(value)) throw new Error(label);
+  return value;
+}
+function parseRouteSummary(value: unknown): RouteSummary {
+  if (!isRecord(value)) throw new Error('Invalid summary response');
+  if (
+    !isBoundedString(value.id, 128)
+    || !isBoundedString(value.name, 128)
+    || !isBoundedString(value.platform, 128)
+    || !isNonNegativeInt(value.connected_ms)
+    || !isNonNegativeInt(value.bytes_received)
+    || !isNonNegativeInt(value.bytes_sent)
+    || !isNonNegativeInt(value.peak_delay_ms)
+    || !isNonNegativeInt(value.incidents)
+    || typeof value.ended_with_error !== 'boolean'
+  ) {
+    throw new Error('Invalid summary response');
+  }
+  return {
+    id: value.id,
+    name: value.name,
+    platform: value.platform,
+    connected_ms: value.connected_ms,
+    bytes_received: value.bytes_received,
+    bytes_sent: value.bytes_sent,
+    peak_delay_ms: value.peak_delay_ms,
+    incidents: value.incidents,
+    ended_with_error: value.ended_with_error,
+  };
+}
+function parseTimelineEvent(value: unknown): TimelineEvent {
+  if (!isRecord(value)) throw new Error('Invalid summary response');
+  if (
+    !isBoundedString(value.at, 64, 1)
+    || !isNonNegativeInt(value.offset_ms)
+    || typeof value.kind !== 'string'
+    || !timelineEventKinds.has(value.kind as TimelineEventKind)
+  ) {
+    throw new Error('Invalid summary response');
+  }
+  const route_id = parseOptionalString(value.route_id, 128, 'Invalid summary response');
+  const route_name = parseOptionalString(value.route_name, 128, 'Invalid summary response');
+  const delay_ms = parseOptionalInt(value.delay_ms, 'Invalid summary response');
+  const seconds = parseOptionalInt(value.seconds, 'Invalid summary response');
+  const detail = parseOptionalString(value.detail, 512, 'Invalid summary response');
+  return {
+    at: value.at,
+    offset_ms: value.offset_ms,
+    kind: value.kind as TimelineEventKind,
+    ...(route_id !== undefined ? { route_id } : {}),
+    ...(route_name !== undefined ? { route_name } : {}),
+    ...(delay_ms !== undefined ? { delay_ms } : {}),
+    ...(seconds !== undefined ? { seconds } : {}),
+    ...(detail !== undefined ? { detail } : {}),
+  };
+}
+function parseStreamSummary(value: unknown): StreamSummary {
+  if (!isRecord(value)) throw new Error('Invalid summary response');
+  if (
+    value.schema_version !== 1
+    || !isBoundedString(value.started_at, 64, 1)
+    || !isBoundedString(value.ended_at, 64)
+    || !isNonNegativeInt(value.duration_ms)
+    || typeof value.active !== 'boolean'
+    || !isNonNegativeInt(value.peak_delay_ms)
+    || !isNonNegativeInt(value.dump_count)
+    || !isNonNegativeInt(value.panic_count)
+    || !isNonNegativeInt(value.incident_count)
+    || !Array.isArray(value.routes)
+    || value.routes.length > MAX_SUMMARY_ROUTES
+    || !Array.isArray(value.timeline)
+    || value.timeline.length > MAX_SUMMARY_EVENTS
+  ) {
+    throw new Error('Invalid summary response');
+  }
+  return {
+    schema_version: 1,
+    started_at: value.started_at,
+    ended_at: value.ended_at,
+    duration_ms: value.duration_ms,
+    active: value.active,
+    peak_delay_ms: value.peak_delay_ms,
+    dump_count: value.dump_count,
+    panic_count: value.panic_count,
+    incident_count: value.incident_count,
+    routes: value.routes.map(parseRouteSummary),
+    timeline: value.timeline.map(parseTimelineEvent),
+  };
+}
+// Validates GET /api/v1/summary strictly so malformed engine payloads fail fast.
+export function parseSummary(value: unknown): SummaryResponse {
+  if (!isRecord(value) || !('active' in value) || !('last' in value)) {
+    throw new Error('Invalid summary response');
+  }
+  const active = value.active === null ? null : parseStreamSummary(value.active);
+  const last = value.last === null ? null : parseStreamSummary(value.last);
+  return { active, last };
+}
+// Validates GET /api/v1/support-report strictly and caps report size.
+export function parseSupportReport(value: unknown): SupportReportResponse {
+  if (
+    !isRecord(value)
+    || !isBoundedString(value.generated_at, 64, 1)
+    || !isBoundedString(value.report, MAX_SUPPORT_REPORT_LENGTH)
+  ) {
+    throw new Error('Invalid support report response');
+  }
+  return { generated_at: value.generated_at, report: value.report };
+}
 export type BackupPayload = {
   schema_version: 1;
   app: 'Open-Delay';

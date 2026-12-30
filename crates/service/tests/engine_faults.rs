@@ -80,6 +80,8 @@ fn service_with(
         desktop: Default::default(),
         secrets: Arc::new(open_delay_core::MemorySecretStore::default()),
         persist_lan_secret_in_config: true,
+        logger: Arc::new(open_delay_service::logging::FileLogger::disabled()),
+        summary: Arc::new(open_delay_service::summary::StreamTracker::in_memory()),
     }
 }
 

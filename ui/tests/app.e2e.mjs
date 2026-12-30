@@ -12,6 +12,44 @@ let configuredRoutes = [route];
 const runtime = {id:'youtube',is_connected:true,generation:1,transport_state:'connected',effective_mode:'instant_delayed',desired_delay_ms:30000,effective_delay_ms:30000,buffer:{fill_ms:60000,target_ms:60000,ready:true,degraded:false,size_bytes:5000000},bytes_received:10000000,bytes_sent:9000000,error:null,warnings:[{code:'keyframe_interval',severity:'error',detail:'Keyframe interval up to 6000 ms',params:{interval_ms:6000,recommended_ms:2000,max_ms:4000,irregular:false}},{code:'bitrate_spike',severity:'warning',detail:'Spike',params:{peak_kbps:9000,declared_kbps:6000}}]};
 const twitchIngests = {source:'https://ingest.twitch.tv/ingests',cached:false,ingests:[{name:'Default',url_template:'rtmps://ingest.global-contribute.live-video.net/app/{stream_key}',rtmps_url:'rtmps://ingest.global-contribute.live-video.net/app',priority:0,default:false},{name:'Europe (Paris)',url_template:'rtmps://euw30.contribute.live-video.net/app/{stream_key}',rtmps_url:'rtmps://euw30.contribute.live-video.net/app',priority:1,default:false}]};
 const metrics = {process:{cpu_percent:0.3,cpu_window_ms:10000,logical_cores:8,working_set_bytes:14680064},history:{used_bytes:1288490189,capacity_bytes:2147483648,write_queue_bytes:0,write_queue_limit_bytes:67108864}};
+const summaryMock = {
+  active: {
+    schema_version: 1,
+    started_at: '2026-12-30T11:30:00Z',
+    ended_at: '',
+    duration_ms: 180000,
+    active: true,
+    peak_delay_ms: 30000,
+    dump_count: 1,
+    panic_count: 0,
+    incident_count: 1,
+    routes: [{ id: 'youtube', name: 'YouTube', platform: 'youtube', connected_ms: 180000, bytes_received: 10485760, bytes_sent: 10240000, peak_delay_ms: 30000, incidents: 1, ended_with_error: false }],
+    timeline: [
+      { at: '2026-12-30T11:30:00Z', offset_ms: 0, kind: 'started' },
+      { at: '2026-12-30T11:31:00Z', offset_ms: 60000, kind: 'delay_changed', delay_ms: 30000 },
+      { at: '2026-12-30T11:32:00Z', offset_ms: 120000, kind: 'dump', seconds: 5, route_id: 'youtube', route_name: 'YouTube' },
+      { at: '2026-12-30T11:32:30Z', offset_ms: 150000, kind: 'degraded', route_id: 'youtube', route_name: 'YouTube', detail: 'Bitrate spike' },
+    ],
+  },
+  last: {
+    schema_version: 1,
+    started_at: '2026-12-30T10:00:00Z',
+    ended_at: '2026-12-30T10:30:00Z',
+    duration_ms: 1800000,
+    active: false,
+    peak_delay_ms: 60000,
+    dump_count: 0,
+    panic_count: 1,
+    incident_count: 0,
+    routes: [{ id: 'youtube', name: 'YouTube', platform: 'youtube', connected_ms: 1800000, bytes_received: 52428800, bytes_sent: 52428800, peak_delay_ms: 60000, incidents: 0, ended_with_error: false }],
+    timeline: [
+      { at: '2026-12-30T10:00:00Z', offset_ms: 0, kind: 'started' },
+      { at: '2026-12-30T10:15:00Z', offset_ms: 900000, kind: 'panic' },
+      { at: '2026-12-30T10:30:00Z', offset_ms: 1800000, kind: 'ended' },
+    ],
+  },
+};
+const supportReportMock = { generated_at: '2026-12-30T12:00:00Z', report: 'Open-Delay Support Report\nVersion: 0.1.0\nStatus: ok' };
 const status = {sequence:1,version:'0.1.0',mode:'instant',effective_mode:'instant_delayed',is_connected:true,desired_delay_ms:30000,effective_delay_ms:30000,transition_in_progress:false,overlay_hidden:false,routes:[runtime],preferences,endpoints:{api_base:'http://127.0.0.1:49154',rtmp_port:49155}};
 try {
   await server.listen(); const address=server.httpServer.address(); const origin=`http://127.0.0.1:${address.port}`;
@@ -52,6 +90,8 @@ try {
       else if(url.pathname.endsWith('/routes')) { routeReads++; data={routes:configuredRoutes}; }
       else if(url.pathname.endsWith('/twitch/ingests')) { twitchReads++; data=twitchIngests; }
       else if(url.pathname.endsWith('/metrics')) { if (metricsFail) return routeRequest.fulfill({status:500,contentType:'application/json',body:'{}'}); data=metrics; }
+      else if(url.pathname.endsWith('/summary')) data=summaryMock;
+      else if(url.pathname.endsWith('/support-report')) data=supportReportMock;
       else if(url.pathname.includes('/lan')) { lanReads++; data={}; }
       else if(url.pathname.endsWith('/preferences')) {
         if (routeRequest.request().method() === 'POST') {
@@ -166,6 +206,53 @@ try {
         await page.locator('.faq-themes button', {hasText: 'Stream Deck'}).click();
         assert.equal(await page.locator('.faq-item').count(), 1, 'topic filter');
         await page.getByRole('button', {name: new RegExp(lang === 'fr' ? '^Toutes les questions' : '^All questions')}).click();
+        // Summary tab: KPIs, route list, timeline and segmented active/last switch.
+        await page.getByRole('tab', {name: lang === 'fr' ? 'Dernier stream' : 'Last stream', exact: true}).click();
+        await page.locator('.summary-panel .summary-kpis').waitFor({state: 'visible', timeout: 3000});
+        assert.equal(await page.locator('.summary-kpi').count(), 4, `${lang}/${width}: four summary KPIs`);
+        assert.ok(await page.locator('.summary-route-item').count() >= 1, `${lang}/${width}: summary route list`);
+        assert.ok(await page.locator('.summary-event').count() >= 3, `${lang}/${width}: summary timeline`);
+        const summaryOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+        assert.ok(summaryOverflow <= 1, `${lang}/${width}/help-summary: horizontal overflow ${summaryOverflow}px`);
+        if (width === 1100) {
+          await page.locator('.summary-switch button', {hasText: lang === 'fr' ? 'Dernier stream' : 'Last stream'}).click();
+          assert.match(await page.locator('.summary-panel').innerText(), /30:00/);
+        }
+        // Logs tab: copy support report button and clipboard fallback dialog.
+        await page.getByRole('tab', {name: lang === 'fr' ? 'Journaux' : 'Logs', exact: true}).click();
+        const copyReportButton = page.getByRole('button', {name: lang === 'fr' ? 'Copier le rapport de support' : 'Copy support report', exact: true});
+        await copyReportButton.waitFor({state: 'visible', timeout: 3000});
+        if (width === 1100) {
+          await page.evaluate(() => {
+            window.__savedClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+            window.__copiedReport = '';
+            Object.defineProperty(navigator, 'clipboard', {
+              configurable: true,
+              value: { writeText: async text => { window.__copiedReport = text; } },
+            });
+          });
+          await copyReportButton.click();
+          await page.locator('.log-actions [role="status"]').getByText(lang === 'fr' ? 'Rapport copié.' : 'Report copied.', {exact: true}).waitFor({timeout: 3000});
+          assert.equal(await page.evaluate(() => window.__copiedReport), supportReportMock.report);
+          await page.evaluate(() => {
+            Object.defineProperty(navigator, 'clipboard', {
+              configurable: true,
+              value: { writeText: async () => { throw new Error('denied'); } },
+            });
+          });
+          await copyReportButton.click();
+          const fallback = page.locator('textarea.support-report-fallback');
+          await fallback.waitFor({state: 'visible', timeout: 3000});
+          assert.equal(await fallback.inputValue(), supportReportMock.report);
+          await page.keyboard.press('Escape');
+          await fallback.waitFor({state: 'detached', timeout: 3000});
+          await page.evaluate(() => {
+            if (window.__savedClipboard) Object.defineProperty(navigator, 'clipboard', window.__savedClipboard);
+            else delete navigator.clipboard;
+            delete window.__savedClipboard;
+            delete window.__copiedReport;
+          });
+        }
       }
       if (lang === 'en' && width === 320 && current === 'dashboard') {
         const presets = await page.locator('.presets button').evaluateAll(buttons => buttons.map(button => {

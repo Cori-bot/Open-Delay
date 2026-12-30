@@ -168,4 +168,107 @@ describe('engine API', () => {
     expect(fetcher.mock.calls[1][1].headers['X-OpenDelay-Token']).toBe('test-token');
     expect(fetcher.mock.calls[1][1].body).toBe('{}');
   });
+  it('loads and validates stream summaries with GET and the session token header', async () => {
+    const summary = {
+      schema_version: 1,
+      started_at: '2026-12-30T11:00:00Z',
+      ended_at: '2026-12-30T11:15:00Z',
+      duration_ms: 900000,
+      active: false,
+      peak_delay_ms: 30000,
+      dump_count: 1,
+      panic_count: 0,
+      incident_count: 2,
+      routes: [
+        {
+          id: 'twitch',
+          name: 'Twitch',
+          platform: 'twitch',
+          connected_ms: 895000,
+          bytes_received: 52428800,
+          bytes_sent: 51380224,
+          peak_delay_ms: 30000,
+          incidents: 1,
+          ended_with_error: false,
+        },
+      ],
+      timeline: [
+        { at: '2026-12-30T11:00:00Z', offset_ms: 0, kind: 'started' },
+        { at: '2026-12-30T11:02:00Z', offset_ms: 120000, kind: 'delay_changed', delay_ms: 30000 },
+        { at: '2026-12-30T11:05:00Z', offset_ms: 300000, kind: 'dump', seconds: 5, detail: 'Manual cut' },
+      ],
+    };
+    const payload = { active: null, last: summary };
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'test-token' })).mockResolvedValueOnce(response(payload));
+    vi.stubGlobal('fetch', fetcher);
+    const { api } = await import('./api');
+    expect(await api.summary()).toEqual(payload);
+    expect(fetcher.mock.calls[1][0]).toBe('http://127.0.0.1:49871/api/v1/summary');
+    expect(fetcher.mock.calls[1][1].method).toBe('GET');
+    expect(fetcher.mock.calls[1][1].headers['X-OpenDelay-Token']).toBe('test-token');
+  });
+  it('rejects malformed stream summary payloads', async () => {
+    const invalidEvent = {
+      active: null,
+      last: {
+        schema_version: 1,
+        started_at: '2026-12-30T11:00:00Z',
+        ended_at: '2026-12-30T11:10:00Z',
+        duration_ms: 600000,
+        active: false,
+        peak_delay_ms: 30000,
+        dump_count: 0,
+        panic_count: 0,
+        incident_count: 0,
+        routes: [],
+        timeline: [{ at: '2026-12-30T11:00:00Z', offset_ms: 0, kind: 'unknown_kind' }],
+      },
+    };
+    const invalidSchema = {
+      active: null,
+      last: {
+        ...invalidEvent.last,
+        schema_version: 2,
+        timeline: [],
+      },
+    };
+    const negativeMetric = {
+      active: null,
+      last: {
+        ...invalidEvent.last,
+        duration_ms: -1,
+        timeline: [],
+      },
+    };
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response({ token: 'test-token' }))
+      .mockResolvedValueOnce(response(invalidEvent))
+      .mockResolvedValueOnce(response(invalidSchema))
+      .mockResolvedValueOnce(response(negativeMetric));
+    vi.stubGlobal('fetch', fetcher);
+    const { api } = await import('./api');
+    await expect(api.summary()).rejects.toThrow('Invalid summary response');
+    await expect(api.summary()).rejects.toThrow('Invalid summary response');
+    await expect(api.summary()).rejects.toThrow('Invalid summary response');
+  });
+  it('loads and validates the support report with GET and the session token header', async () => {
+    const payload = { generated_at: '2026-12-30T12:00:00Z', report: 'Open-Delay diagnostic report' };
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'test-token' })).mockResolvedValueOnce(response(payload));
+    vi.stubGlobal('fetch', fetcher);
+    const { api } = await import('./api');
+    expect(await api.supportReport()).toEqual(payload);
+    expect(fetcher.mock.calls[1][0]).toBe('http://127.0.0.1:49871/api/v1/support-report');
+    expect(fetcher.mock.calls[1][1].method).toBe('GET');
+    expect(fetcher.mock.calls[1][1].headers['X-OpenDelay-Token']).toBe('test-token');
+  });
+  it('rejects malformed support report payloads', async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response({ token: 'test-token' }))
+      .mockResolvedValueOnce(response({ generated_at: '', report: 'missing timestamp' }))
+      .mockResolvedValueOnce(response({ generated_at: '2026-12-30T12:00:00Z', report: 42 }));
+    vi.stubGlobal('fetch', fetcher);
+    const { api } = await import('./api');
+    await expect(api.supportReport()).rejects.toThrow('Invalid support report response');
+    await expect(api.supportReport()).rejects.toThrow('Invalid support report response');
+  });
 });

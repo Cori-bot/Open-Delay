@@ -21,6 +21,7 @@ struct Args {
 async fn main() -> Result<(), Error> {
     let args = Args::parse();
     let data = args.data_dir.unwrap_or_else(default_data_dir);
+    open_delay_service::logging::install_panic_hook(data.join("logs"));
     let config_path = args.config.unwrap_or_else(|| data.join("config.json"));
     let ui = args.ui_dir.unwrap_or_else(|| PathBuf::from("ui/dist"));
     let running = start_from_disk(config_path, data, ui, args.api_port, args.rtmp_port).await?;
