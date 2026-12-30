@@ -151,6 +151,8 @@ try {
         assert.equal(await mirrorKey.inputValue(), '', `${lang}/${width}: returning to the original destination does not restore the typed key`);
         await mirrorKey.fill('temporary-mirror-key');
         await mirrorCard.getByRole('button', { name: lang === 'fr' ? 'Supprimer la clé' : 'Remove key', exact: true }).click();
+        // The key is cleared only after the asynchronous DELETE succeeds.
+        await mirrorCard.locator('.mirror-key-label input:placeholder-shown').waitFor({ timeout: 3000 });
         assert.equal(await mirrorKey.inputValue(), '', `${lang}/${width}: deleting the stored key clears the typed replacement`);
         assert.equal(mirrorKeyDeletes, 1, `${lang}/${width}: stored key deletion reaches the API`);
         await page.keyboard.press('Escape');
