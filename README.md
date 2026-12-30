@@ -16,6 +16,8 @@
 [Quick start](#quick-start) ·
 [Guides](docs/guides/obs-studio.md) ·
 [API](docs/API.md) ·
+[Privacy](PRIVACY.md) ·
+[Manual checks (FR)](walkthrough.md) ·
 [Contributing](CONTRIBUTING.md) ·
 [Français](README.fr.md)
 
@@ -31,13 +33,14 @@ Open-Delay sits between your encoder (OBS Studio, Streamlabs) and Twitch, YouTub
 |---|---|
 | **Two delay modes** | *Instant*: history is prepared in advance and the delay switches on immediately. *Overlay*: the live stream keeps going while the delay builds behind an overlay. |
 | **Dump and Panic** | *Dump* removes the next N seconds of the delayed output, which are never broadcast. *Panic* returns to live without emitting a single delayed packet. |
-| **Multi-route** | One independent route per OBS output (Twitch, YouTube, Kick, TikTok, Restream, custom RTMP). A failing route never affects the others. |
+| **Routes and mirrors** | Independent OBS routes, each with its own primary destination and up to seven isolated mirrors. A failing destination does not affect the others. |
 | **Protected reconnects** | If the encoder reconnects while a delay is active, the delay is rebuilt. No silent fallback to live. |
 | **Codecs, untouched** | H.264/AAC, plus Enhanced RTMP: HEVC, AV1, VP9, Opus, FLAC, AC-3, E-AC-3, MP3, multitrack. |
-| **OBS settings check** | Live warnings per route (keyframe interval, B-frames, codec, resolution, bitrate) against dated platform limits. |
+| **OBS setup and diagnostics** | Read-only discovery of OBS services and active profile server, on-click public RTMP(S) latency probes, bandwidth-test flag detection, and live warnings for keyframes, codecs, resolution, frame rate and bitrate. |
 | **OBS on another PC** | Optional LAN input, protected by a per-machine secret in the RTMP URL. |
 | **Integrations** | OBS dock, browser-source overlay with editor, global hotkeys, Stream Deck plugin. |
-| **Private by design** | Your stream key stays in OBS. The only outgoing request of the engine is the Twitch server list, on click. |
+| **Privacy controls** | The primary stream key stays in OBS. Mirror keys use Windows Credential Manager by default or RAM for the current engine session. Server discovery is local; Twitch lookup and public server probes run only on request. |
+| **Recovery and diagnostics** | Drain buffered output after a confirmed OBS stop, optional incident alerts, rotating redacted logs, support report and last-stream summary. |
 | **Bilingual** | Interface in English and French. |
 
 ## Download
@@ -59,7 +62,7 @@ Step by step: [OBS Studio](docs/guides/obs-studio.md), [Streamlabs Desktop](docs
 - **OBS dock**: add `http://127.0.0.1:<port>/dock` in *Docks → Custom Browser Docks*. Compact view with presets, Live, Cut and Panic.
 - **Overlay**: add the URL ending in `/overlay?managed=true` as a 1920×1080 Browser Source to show the delay state to your audience. Optional.
 - **Stream Deck**: six actions (Set Delay, Go Live, Toggle Delay, Status, Dump, Panic). Needs Stream Deck 7.1+. See [integrations/streamdeck](integrations/streamdeck/README.md).
-- **Global hotkeys**: Dump and Panic from any window (desktop app, Settings → Shortcuts).
+- **Global hotkeys**: configure six actions in Settings → Shortcuts. Optional low-level Windows hooks can help in some full-screen games; elevated apps and anti-cheat may still block them. F13–F24 can be assigned alone.
 - **Local API**: versioned HTTP API with SSE events, see [docs/API.md](docs/API.md).
 
 ## FAQ
@@ -68,13 +71,17 @@ Step by step: [OBS Studio](docs/guides/obs-studio.md), [Streamlabs Desktop](docs
 
 **Is it proven with real platforms and real OBS?** The relay is tested with a synthetic FFmpeg bench. Twitch Enhanced Broadcasting, long sessions on live platforms, Streamlabs, Aitum Vertical and a physical Stream Deck are not yet qualified. Test privately before a public stream.
 
-**Can I delay several platforms?** Yes, with one OBS output per route. Open-Delay does not duplicate one input to several destinations.
+**Can I send one OBS output to several platforms?** Yes. Each route has one primary destination and up to seven mirrors. Each mirror has an independent connection and queue; its failure does not stop the route or other mirrors. Mirror keys are stored in Windows Credential Manager by default, or in memory for the current engine session. The OBS primary key remains in OBS.
 
 **What if the delay cannot be sustained?** The output stops with an explicit error. It never silently returns to live.
 
 **Known limit.** An open-GOP HEVC stream is not decodable right after a cut. Use H.264 or a closed-GOP HEVC encoder.
 
-**Where is my data?** In `%LOCALAPPDATA%/Open-Delay/`. `config.json` holds settings and server URLs, never a stream key. Media history is temporary and deleted on exit.
+**Where is my data?** Settings, server URLs, rotating logs, and the last-stream summary are under `%LOCALAPPDATA%/Open-Delay/`. `config.json` contains no stream keys. Mirror keys use Windows Credential Manager by default; session-only mirror keys are held in memory. Delayed media history is temporary and removed on clean exit. Settings → Data exports preferences, destinations and overlay without keys or LAN secrets; reset clears Open-Delay settings and mirror credentials.
+
+**Does server discovery contact the Internet?** OBS profile and service catalogue discovery is local. Twitch's ingest list is fetched only when requested. A latency probe opens bounded TCP/TLS and RTMP handshake connections to the selected public server URLs; it does not authenticate, publish, or measure stream bandwidth. The OBS `?bandwidthtest=true` publish flag is detected and relayed unchanged; it does not itself run a bandwidth benchmark.
+
+**What does Drain do?** With the default enabled, a confirmed OBS stop drains the retained tail to the destination at 1×, with a bounded deadline. Ambiguous disconnects do not drain. Panic can still stop a drain immediately.
 
 ## Architecture
 
@@ -95,7 +102,7 @@ flowchart LR
 |---|---|
 | `crates/rtmp` | RTMP handshake, chunking, AMF0 |
 | `crates/core` | Delay state machine, commands, configuration, disk history ring |
-| `crates/service` | Media transport, scheduling, local HTTP API |
+| `crates/service` | Media transport, scheduling, local HTTP API, diagnostics and isolated mirror fan-out |
 | `desktop` | Tauri 2 shell: tray, hotkeys, updater |
 | `ui` | React + Vite: app, OBS dock, overlay |
 | `integrations/streamdeck` | Stream Deck plugin |

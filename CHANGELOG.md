@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Windows Credential Manager-backed mirror credentials (default) with a session-only RAM option; up to seven isolated mirrors per route.
+- Configurable local incident sounds and live notifications, with per-route/kind coalescing.
+- Optional Windows low-level global hotkeys and F13–F24 bindings.
+- Read-only local OBS service/profile discovery, bounded public RTMP(S) latency probes, bandwidth-test flag detection, confirmed-stop drain, persistent redacted rotating logs, support report and last-stream summary.
+- Validated settings backup, restore and reset; backups exclude LAN and stream credentials.
+- Route and preferences revisions for client conflict detection, plus expanded failure, E2E and dependency audit checks.
+- Hardened updater signature enforcement and uninstall cleanup, added privacy/source-archive governance and expanded CI coverage.
 - Windows High Contrast (`forced-colors: active`) accessibility styles across the workspace shell, live console, dialogs, tooltips, active states, focus rings, meters, buffer track, toggles, and OBS dock (`ui/src/studio.css`, `ui/src/components/DockView.css`).
 - [PRIVACY.md](PRIVACY.md) documenting local-only operation, stream-key handling, the complete outbound network request inventory, `%LOCALAPPDATA%\Open-Delay\` storage, and optional LAN ingest boundaries.
 - `CHANGELOG.md` tracking project releases and unreleased changes.
@@ -15,6 +22,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 
+- Mirror keys are isolated from route configuration and API responses; Credential Manager is the default store and session-only storage is available.
+- Server probes are bounded, restricted to public DNS results and approved ports, and pin the resolved address for each connection.
 - Configured the Tauri updater to enforce signed version metadata (`plugins.updater.requireSignedVersion: true`) with a regression test in `scripts/test_release_metadata.py`.
 - Extended NSIS uninstall cleanup with autostart removal and an expanded allowlist for Open-Delay files in `%LOCALAPPDATA%\Open-Delay\`.
 - Included `PRIVACY.md`, `CHANGELOG.md`, and `.cargo/audit.toml` in the public source archive allowlist (`scripts/package_source.py`).

@@ -50,6 +50,9 @@ Engine errors are JSON `{success:false, message}` (plus `reason` when there is o
 | POST | `/api/v1/twitch/ingests` | token | Twitch ingest servers; network access occurs only on this explicit POST |
 | POST | `/api/v1/servers/discover` | token | `{platform, online}`; local OBS services catalogue, validated active profile server and built-in suggestions. Reads OBS `user.ini` before `global.ini`, only from `[Basic]`, preferring safe `ProfileDir` over `Profile`. OBS `Auto` has no specific active URL. `active_url` is `null` when no matching valid profile server is available; a valid active server absent from the catalogue is included in `servers`. `online:true` for Twitch explicitly fetches its ingest list; no other discovery performs network I/O. OBS stream keys are never returned |
 | POST | `/api/v1/servers/probe` | token | `{urls:[string]}` with 0–16 public RTMP(S) server URLs; answer `{results:[{url,rtt_ms}], recommended_url}`. At most six concurrent probes, two 2 s attempts each, public DNS answers pinned to the socket, only ports 80/443/1935/2096, and only RTMP handshake (no RTMP connect or publish) |
+| GET | `/api/v1/backup/export` | token | Local JSON backup of preferences, routes and overlay. Stream keys, mirror keys and `lan_secret` are omitted |
+| POST | `/api/v1/backup/import` | token | Validates and applies a backup; refused while streaming. Mirror keys are not restored and must be entered again |
+| GET | `/api/v1/support-report` | token | Local plain-text report with version, system/engine state, last-stream summary and bounded redacted log tail; no upload |
 | GET | `/api/v1/metrics` | token | Measured resources `{process, history}`, each `null` if not measured |
 | GET | `/api/v1/overlay-status` | public | Redacted state: no route, key, preference or upstream URL |
 | GET/POST | `/api/v1/overlay-control` | token | Managed overlay configuration |
@@ -115,6 +118,14 @@ Global refusals (`reason`, empty `results`): `invalid_command_id`, `command_id_c
 
 `preferences.drain_on_stop` defaults to `true`, including when loading older configuration files. A confirmed `FCUnpublish` for the active publish name, `deleteStream` with the active stream id, or `closeStream` on the active RTMP message stream ends publisher input and plays retained output to the last stored packet at 1×. The drain has a deadline of the estimated tail length plus 15 s. EOF, framing errors, timeouts, upstream failures and other ambiguous disconnects do not drain. `panic` and `cancel_drain` stop an active drain immediately. While draining, other media commands are refused with `route_draining`; a later OBS connection rebuilds its saved delay intent.
 
+## Backup, logs and support report
+
+`GET /api/v1/backup/export` returns a versioned JSON snapshot containing preferences, route metadata (including mirror definitions and key-storage choice), and overlay configuration. It excludes the LAN secret and all primary/mirror stream keys. Import validates the complete snapshot, refuses while any stream is active, and requires mirror keys to be entered again. If removal of old mirror credentials fails, the import is refused; a credential may have been partially removed and then be unavailable. Reset similarly clears settings and mirror credentials locally.
+
+Persistent engine logs are written under `%LOCALAPPDATA%/Open-Delay/logs/`, rotated at 2 MiB with up to 3 old files. Values are sanitized and known secrets redacted before logging. `GET /api/v1/diagnostics` includes bounded redacted log entries. `GET /api/v1/support-report` composes a local text report from version, OS/engine status, last-stream summary and a bounded log tail; the endpoint does not transmit it.
+
+`last-stream.json` stores a bounded operational summary of the latest session for local display and reports. The media history ring remains separate, temporary disk storage and is deleted on clean shutdown (abandoned rings are cleaned on startup when possible).
+
 Without an explicit selection, media commands target connected routes included in the group (and, for `go_live`, `panic` and a 0 delay, also disconnected group routes that keep a resume intent). Each route result is verified separately: HTTP 200 does not imply `success:true`. A retry with the same id and content replays nothing; an id reused for another action is refused. The cache holds the last 1024 commands and is per launch: do not automatically replay an ambiguous command after a restart.
 
 ### `dump` and `panic` (`capabilities.dump` / `capabilities.panic`)
@@ -130,6 +141,8 @@ Without an explicit selection, media commands target connected routes included i
 Preferences: `hotkeys.dump`, `hotkeys.panic` (optional global desktop shortcuts) and `hotkeys.dump_seconds` (1-600, default 5: length cut by the shortcut and offered by the Cut button).
 
 `hotkeys.mode` defaults to `standard` when omitted. On Windows, select `low_level` to try shortcuts in full-screen games. Elevated windows and anti-cheat software can still prevent detection. F13 through F24 can be assigned without modifiers. Each combination must be unique across actions.
+
+`preferences.alerts` contains `sound_on_hotkey` (default `false`), `sound_on_incident` (default `true`) and `notify_on_incident` (default `true`). Incident sounds and Windows notifications are local desktop behavior; they are not sent by the service to a remote endpoint. Alert preferences are included in configuration backups.
 
 ## Routes
 

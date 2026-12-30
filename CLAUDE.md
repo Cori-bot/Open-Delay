@@ -8,7 +8,7 @@ Guidance for AI coding agents working on Open-Delay (Windows stream delay: Rust 
 |---|---|
 | `crates/rtmp` | RTMP handshake, chunks, AMF0 (no session logic) |
 | `crates/core` | Delay state machine, commands, config, disk history ring |
-| `crates/service` | Engine: ingest, upstream relay, scheduling, local HTTP API (`/api/v1`), diagnostics |
+| `crates/service` | Engine: ingest, upstream relay and isolated mirrors, scheduling, local HTTP API (`/api/v1`), logs and diagnostics |
 | `desktop` | Tauri 2 shell: tray, global hotkeys, updater, engine lifecycle |
 | `ui` | React + Vite: app, OBS dock (`/dock`), overlay (`/overlay`) |
 | `integrations/streamdeck` | Stream Deck plugin (Node 24 runtime) |
@@ -49,10 +49,11 @@ Type check only: `cd ui && npx tsc --noEmit -p .`. Engine alone: `cargo run -p o
 
 - UI text is bilingual: every user-facing string goes through `t('fr', 'en')`. Never add a one-language string.
 - The HTTP API is versioned under `/api/v1`. Authenticated routes need the session token in `X-OpenDelay-Token`; `health`, `session` and `overlay-status` are public. Document changes in `docs/API.md`.
-- Stream keys are never stored, logged or sent to the API. Routes hold only a server URL; the key stays in OBS. Keep it that way in logs, errors and tests.
+- The primary OBS stream key stays in OBS and is never stored, logged or sent to the API. Mirror keys are the explicit exception: Windows Credential Manager by default, or session-only memory. Never include any key in logs, errors, route/status/backup responses or tests.
 - Media is relayed without transcoding. Delay state is reported from measured output (`effective_delay_ms`), never from the requested target.
 - A route error must not be swallowed or affect other routes. No silent fallback to live when a delay cannot be sustained.
-- The engine makes no outgoing request except the Twitch ingest list, on explicit user action.
+- No background network requests. Explicit Twitch discovery fetches Twitch's ingest list; explicit server probes make bounded pinned TCP/TLS and RTMP-handshake connections to public selected URLs. OBS catalogue/profile discovery is local. Normal enabled destination relays are the configured stream traffic.
+- Drain is enabled by default only for confirmed OBS stop signals; ambiguous disconnects do not drain. Panic can stop an active drain immediately; other media commands are refused while draining.
 - Keep changes surgical. Add a test with any protocol, timeline, capacity or concurrency fix. Do not edit lockfiles by hand.
 
 ## Pitfalls
