@@ -78,6 +78,27 @@ describe('engine API', () => {
     const { api } = await import('./api');
     expect(await api.routeList()).toEqual({ routes: [], revision: 'abc' });
   });
+  it('discovers OBS and online servers only through authenticated POSTs and caps probes at 16 URLs', async () => {
+    const discovery = { servers: [{ name: 'Auto', url: 'rtmps://ingest.example/app' }], active_url: 'rtmps://ingest.example/app' };
+    const probe = { results: [{ url: 'rtmps://ingest.example/app', rtt_ms: 21.5 }], recommended_url: 'rtmps://ingest.example/app' };
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'test-token' })).mockResolvedValueOnce(response(discovery)).mockResolvedValueOnce(response(probe));
+    vi.stubGlobal('fetch', fetcher);
+    const { api } = await import('./api');
+    expect(await api.discoverServers('twitch', false)).toEqual(discovery);
+    const urls = Array.from({ length: 20 }, (_, index) => `rtmps://server-${index}.example/app`);
+    expect(await api.probeServers(urls)).toEqual(probe);
+    expect(fetcher.mock.calls[1][0]).toBe('http://127.0.0.1:49871/api/v1/servers/discover');
+    expect(fetcher.mock.calls[1][1].method).toBe('POST');
+    expect(fetcher.mock.calls[1][1].headers['X-OpenDelay-Token']).toBe('test-token');
+    expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ platform: 'twitch', online: false });
+    expect(JSON.parse(fetcher.mock.calls[2][1].body).urls).toEqual(urls.slice(0, 16));
+  });
+  it('rejects malformed or oversized probe responses', async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'test-token' })).mockResolvedValueOnce(response({ results: Array.from({ length: 17 }, () => ({ url: 'rtmps://a.example/app', rtt_ms: 1 })), recommended_url: null }));
+    vi.stubGlobal('fetch', fetcher);
+    const { api } = await import('./api');
+    await expect(api.probeServers([])).rejects.toThrow('Invalid server probe');
+  });
   it('writes preferences conditionally and reapplies the edit after a conflict', async () => {
     const etag = (value: unknown, tag: string) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json', ETag: `"${tag}"` } });
     const elsewhere = { ...defaultPreferences, buffer_ms: 30000 };

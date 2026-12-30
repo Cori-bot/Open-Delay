@@ -47,7 +47,9 @@ Engine errors are JSON `{success:false, message}` (plus `reason` when there is o
 | GET/POST | `/api/v1/preferences` | token | GET returns preferences (no `lan_secret`) with an `ETag`. POST is the full preferences object, conditional with `If-Match` (or a `revision` field); answer `{success, restart_required, revision, preferences}`. A sent `lan_secret` is ignored. Unknown field (also inside `hotkeys`) `400 invalid_body`; refused value `422 invalid_preferences`; port, mode, LAN or budget change while streaming `409 stream_active`; stale revision `409 preferences_conflict`. Loading `config.json` stays tolerant of unknown fields |
 | GET | `/api/v1/lan` | token | LAN input: `{enabled, configured, restart_required, rtmp_port, addresses, routes}`; the only place the LAN secret appears (inside URLs) |
 | POST | `/api/v1/lan/regenerate` | token | New LAN secret, saved; same answer as `GET /api/v1/lan` |
-| POST | `/api/v1/twitch/ingests` | token | Twitch ingest servers; the **only** outgoing request of the API, on this explicit POST |
+| POST | `/api/v1/twitch/ingests` | token | Twitch ingest servers; network access occurs only on this explicit POST |
+| POST | `/api/v1/servers/discover` | token | `{platform, online}`; local OBS services catalogue, validated active profile server and built-in suggestions. Reads OBS `user.ini` before `global.ini`, only from `[Basic]`, preferring safe `ProfileDir` over `Profile`. OBS `Auto` has no specific active URL. `active_url` is `null` when no matching valid profile server is available; a valid active server absent from the catalogue is included in `servers`. `online:true` for Twitch explicitly fetches its ingest list; no other discovery performs network I/O. OBS stream keys are never returned |
+| POST | `/api/v1/servers/probe` | token | `{urls:[string]}` with 0–16 public RTMP(S) server URLs; answer `{results:[{url,rtt_ms}], recommended_url}`. At most six concurrent probes, two 2 s attempts each, public DNS answers pinned to the socket, only ports 80/443/1935/2096, and only RTMP handshake (no RTMP connect or publish) |
 | GET | `/api/v1/metrics` | token | Measured resources `{process, history}`, each `null` if not measured |
 | GET | `/api/v1/overlay-status` | public | Redacted state: no route, key, preference or upstream URL |
 | GET/POST | `/api/v1/overlay-control` | token | Managed overlay configuration |
@@ -84,6 +86,7 @@ Returned by `GET /status`, every SSE event, the `status` of `commands` answers (
 | `recovery_reason` | `publisher_reconnect` while the delay is rebuilt after an OBS reconnect, `upstream_retry` during retries toward the platform |
 | `resume_build` | True while the delay kept across an OBS reconnect is rebuilt (the route is never shown live or protected meanwhile) |
 | `cleartext_transport` | Destination server is `rtmp://`: the stream key travels in clear text |
+| `bandwidth_test` | OBS publisher used `?bandwidthtest=true` in its RTMP `publish` name; the publish name is relayed intact and never logged. A flag supplied only in `connect.app` is refused as ambiguous. |
 | `warnings` | Diagnostics of the received stream (see [Stream diagnostics](#stream-diagnostics)) |
 
 `effective_delay_ms` is the deliberate delay actually applied: it exceeds 0 only once a delayed switch is acknowledged (never the latency of a still-live output during `building_delay`). A target is never an acknowledgement.
@@ -205,7 +208,7 @@ The secret appears in none of `status`, SSE events, `commands`, `preferences` or
 
 ## Twitch servers (`POST /api/v1/twitch/ingests`)
 
-The engine makes no outgoing request at startup, on `status`, on SSE events or in the background. This authenticated POST (body ignored, triggered by the "Choose a Twitch server" button) makes one `GET https://ingest.twitch.tv/ingests`: verified TLS (`webpki-roots`), `User-Agent: Open-Delay`, no cookie, token, key or user data; 6 s in total; answer bounded to 256 KiB (`chunked` or `Content-Length`, `identity` encoding only). The result is cached **in memory** for 5 minutes (`cached:true`); a failure is never cached.
+The engine makes no outgoing request at startup, on `status`, on SSE events or in the background. This authenticated POST (body ignored, triggered by the "Choose a Twitch server" button, or by online Twitch discovery) makes one `GET https://ingest.twitch.tv/ingests`: verified TLS (`webpki-roots`), `User-Agent: Open-Delay`, no cookie, token, key or user data; 6 s in total; answer bounded to 256 KiB (`chunked` or `Content-Length`, `identity` encoding only). The result is cached **in memory** for 5 minutes (`cached:true`); a failure is never cached. The explicit server probe makes only pinned TCP/TLS and RTMP handshake connections as documented above.
 
 ```json
 {"source":"https://ingest.twitch.tv/ingests","cached":false,"ingests":[

@@ -1047,8 +1047,10 @@ fn route_warnings_publish_only_on_change_and_vanish_on_disconnect() {
 fn route_status_without_warnings_deserializes_as_empty() {
     let mut value = serde_json::to_value(&controller(Mode::Instant).snapshot().routes[0]).unwrap();
     value.as_object_mut().unwrap().remove("warnings");
+    value.as_object_mut().unwrap().remove("bandwidth_test");
     let status: RouteStatus = serde_json::from_value(value).unwrap();
     assert!(status.warnings.is_empty());
+    assert!(!status.bandwidth_test);
 }
 
 /// Route "twitch" of an instant/overlay controller with `delay` applied

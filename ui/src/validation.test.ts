@@ -39,10 +39,12 @@ describe('local protocol validation', () => {
   it('reads the enriched route status and tolerates engines that omit it', () => {
     const route = { id: 'twitch', is_connected: true, generation: 1, transport_state: 'connected', effective_mode: 'live', desired_delay_ms: 0, effective_delay_ms: 0, buffer: { fill_ms: 0, target_ms: 0, ready: false, degraded: false, size_bytes: 0 }, bytes_received: 0, bytes_sent: 0, error: null };
     const snapshot = { sequence: 1, mode: 'instant', effective_mode: 'live', is_connected: true, desired_delay_ms: 0, effective_delay_ms: 0, transition_in_progress: false, overlay_hidden: false, preferences: defaultPreferences };
-    const enriched = { ...route, enabled: true, include_in_group: false, name: 'Twitch', platform: 'twitch', revision: 3, recovery: 'idle' };
+    const enriched = { ...route, enabled: true, include_in_group: false, name: 'Twitch', platform: 'twitch', revision: 3, recovery: 'idle', bandwidth_test: true };
     const parsed = parseStatus({ ...snapshot, routes: [enriched] }).routes[0];
     expect(parsed.include_in_group).toBe(false);
     expect(parsed.enabled).toBe(true);
+    expect(parsed.bandwidth_test).toBe(true);
+    expect(() => parseStatus({ ...snapshot, routes: [{ ...enriched, bandwidth_test: 'yes' }] })).toThrow();
     expect(parsed.recovery).toBe('idle');
     expect(parseStatus({ ...snapshot, routes: [route] }).routes[0].enabled).toBeUndefined();
     expect(() => parseStatus({ ...snapshot, routes: [{ ...enriched, include_in_group: 'yes' }] })).toThrow();

@@ -1,7 +1,7 @@
-import type { Command, Preferences, RouteConfig, Status } from './types';
+import type { Command, Preferences, RouteConfig, ServerDiscovery, ServerProbe, Status } from './types';
 import { invoke } from '@tauri-apps/api/core';
 import { timeoutSignal } from './abort';
-import { parseStatus, parseRoutes, parseRouteList, parsePreferences, parseCommandResult, parseSavedPreferences, parseDiagnostics, parseLan } from './validation';
+import { parseStatus, parseRoutes, parseRouteList, parsePreferences, parseCommandResult, parseSavedPreferences, parseDiagnostics, parseLan, parseServerDiscovery, parseServerProbe } from './validation';
 import { parseOverlayControl } from './overlayControl';
 import { parseMetrics, parseTwitchIngests } from './resources';
 import type { OverlayState } from './overlayControl';
@@ -103,6 +103,10 @@ export const api = {
   regenerateLan: () => request('/lan/regenerate', parseLan, {}),
   /** C-7: the engine asks Twitch for its servers; only on an explicit click. */
   twitchIngests: (signal?: AbortSignal) => request('/twitch/ingests', parseTwitchIngests, {}, signal),
+  /** Reads the local OBS profile or asks Twitch for ingest servers, only on explicit click. */
+  discoverServers: (platform: string, online: boolean, signal?: AbortSignal): Promise<ServerDiscovery> => request('/servers/discover', parseServerDiscovery, { platform, online }, signal),
+  /** Probes at most 16 server URLs, only on explicit click. */
+  probeServers: (urls: string[], signal?: AbortSignal): Promise<ServerProbe> => request('/servers/probe', parseServerProbe, { urls: urls.slice(0, 16) }, signal),
   metrics: (signal?: AbortSignal) => request('/metrics', parseMetrics, undefined, signal),
   /** G: whether a desktop window is attached to the engine (the dock then brings it forward). */
   focusAvailable: (signal?: AbortSignal) => request('/focus', value => flag(value, 'available'), undefined, signal),

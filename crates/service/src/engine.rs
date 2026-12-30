@@ -921,6 +921,8 @@ async fn publisher(
     };
     let mut writer = ChunkWriter::new(write_half);
     let mut route = None;
+    let mut app_bandwidth_test = false;
+    let mut bandwidth_test = false;
     let mut published = None;
     let mut stream_created = false;
     let mut enhanced = EnhancedCaps::default();
@@ -954,6 +956,12 @@ async fn publisher(
                     .and_then(|v| v.get("app"))
                     .and_then(Value::as_str)
                     .ok_or(Fault("Publisher connect requires an application path"))?;
+                app_bandwidth_test = url::form_urlencoded::parse(
+                    app.split_once('?')
+                        .map_or("", |(_, query)| query)
+                        .as_bytes(),
+                )
+                .any(|(key, value)| key == "bandwidthtest" && value == "true");
                 let requested = app.split('?').next().unwrap_or(app).trim_matches('/');
                 let authorized = {
                     let controller = service.lock_controller();
@@ -1091,6 +1099,25 @@ async fn publisher(
                 if key.is_empty() || key.len() > 4096 {
                     return Err(Fault("Invalid publish name length"));
                 }
+                bandwidth_test = url::form_urlencoded::parse(
+                    key.split_once('?')
+                        .map_or("", |(_, query)| query)
+                        .as_bytes(),
+                )
+                .any(|(name, value)| name == "bandwidthtest" && value == "true");
+                if app_bandwidth_test && !bandwidth_test {
+                    write(
+                        &mut writer,
+                        &rtmp::on_status(
+                            message.stream_id,
+                            "NetStream.Publish.BadName",
+                            "Bandwidth test must be present in the publish name",
+                        )
+                        .map_err(|_| Fault("Command encoding failed"))?,
+                    )
+                    .await?;
+                    return Err(Fault("Ambiguous bandwidth-test indicator"));
+                }
                 published = Some((key.to_owned(), message.stream_id));
             }
             "deleteStream" | "closeStream" => return Ok(()),
@@ -1153,6 +1180,10 @@ async fn publisher(
         .await?;
         return Err(Fault("A different publisher already owns this route"));
     };
+    service
+        .lock_controller()
+        .set_bandwidth_test(&route.id, generation, bandwidth_test)
+        .map_err(|_| Fault("Route admission failed"))?;
     *admitted = true;
     // An admitted LAN publisher no longer counts against its address
     // (a refused one does until its refusal is written).

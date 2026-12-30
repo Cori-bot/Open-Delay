@@ -1,4 +1,4 @@
-import type { CommandResult, LanInfo, Preferences, RouteConfig, RouteStatus, Status } from './types';
+import type { CommandResult, LanInfo, Preferences, RouteConfig, RouteStatus, ServerDiscovery, ServerProbe, Status } from './types';
 
 type RecordValue = Record<string, unknown>;
 const object = (value: unknown): value is RecordValue => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -69,8 +69,21 @@ function isRouteStatus(value: unknown): value is RouteStatus {
     && typeof value.buffer.ready === 'boolean' && typeof value.buffer.degraded === 'boolean' && optionalText(value.error)
     // K4 fields are optional so an older engine stays readable, but must be well-typed when present.
     && optionalBoolean(value.enabled) && optionalBoolean(value.include_in_group) && optionalText(value.name)
-    && optionalText(value.platform) && optionalText(value.recovery) && (value.revision === undefined || number(value.revision))
+    && optionalText(value.platform) && optionalText(value.recovery) && optionalBoolean(value.bandwidth_test) && (value.revision === undefined || number(value.revision))
     && isRouteWarnings(value.warnings);
+}
+export function parseServerDiscovery(value: unknown): ServerDiscovery {
+  if (!object(value) || !Array.isArray(value.servers) || value.servers.length > 128
+    || !value.servers.every(server => object(server) && text(server.name) && server.name.length <= 256 && text(server.url) && server.url.length <= 2048)
+    || !(value.active_url === null || text(value.active_url) && value.active_url.length <= 2048)) return invalid('server discovery');
+  return value as ServerDiscovery;
+}
+export function parseServerProbe(value: unknown): ServerProbe {
+  if (!object(value) || !Array.isArray(value.results) || value.results.length > 16
+    || !value.results.every(result => object(result) && text(result.url) && result.url.length <= 2048
+      && (result.rtt_ms === null || typeof result.rtt_ms === 'number' && Number.isFinite(result.rtt_ms) && result.rtt_ms >= 0))
+    || !(value.recommended_url === null || text(value.recommended_url) && value.recommended_url.length <= 2048)) return invalid('server probe');
+  return value as ServerProbe;
 }
 function isEndpoints(value: unknown): boolean {
   if (!object(value) || !text(value.api_base) || !port(value.rtmp_port) || value.rtmp_port === 0) return false;

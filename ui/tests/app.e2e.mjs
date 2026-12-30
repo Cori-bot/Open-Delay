@@ -9,8 +9,7 @@ const pages = ['dashboard','routes','overlay','streamdeck','setup','help','setti
 const preferences = { language:'fr', mode:'instant', buffer_ms:60000, disk_bytes:2147483648, cache_bytes:67108864, api_port:49154, rtmp_port:49155, lan_ingest:false, startup:false, quit_on_close:false, onboarding_complete:true, hotkeys:{start_delay:null,go_live:null,toggle_overlay:null,custom_delay:null,custom_delay_ms:60000}, alerts:{sound_on_hotkey:false,sound_on_incident:true,notify_on_incident:true} };
 const route = {id:'youtube',name:'YouTube',platform:'youtube',local_app:'youtube',upstream_url:'rtmp://a.rtmp.youtube.com/live2',enabled:true,include_in_group:true};
 let configuredRoutes = [route];
-const runtime = {id:'youtube',is_connected:true,generation:1,transport_state:'connected',effective_mode:'instant_delayed',desired_delay_ms:30000,effective_delay_ms:30000,buffer:{fill_ms:60000,target_ms:60000,ready:true,degraded:false,size_bytes:5000000},bytes_received:10000000,bytes_sent:9000000,error:null,warnings:[{code:'keyframe_interval',severity:'error',detail:'Keyframe interval up to 6000 ms',params:{interval_ms:6000,recommended_ms:2000,max_ms:4000,irregular:false}},{code:'bitrate_spike',severity:'warning',detail:'Spike',params:{peak_kbps:9000,declared_kbps:6000}}]};
-const twitchIngests = {source:'https://ingest.twitch.tv/ingests',cached:false,ingests:[{name:'Default',url_template:'rtmps://ingest.global-contribute.live-video.net/app/{stream_key}',rtmps_url:'rtmps://ingest.global-contribute.live-video.net/app',priority:0,default:false},{name:'Europe (Paris)',url_template:'rtmps://euw30.contribute.live-video.net/app/{stream_key}',rtmps_url:'rtmps://euw30.contribute.live-video.net/app',priority:1,default:false}]};
+const runtime = {id:'youtube',is_connected:true,generation:1,transport_state:'connected',effective_mode:'instant_delayed',desired_delay_ms:30000,effective_delay_ms:30000,bandwidth_test:true,buffer:{fill_ms:60000,target_ms:60000,ready:true,degraded:false,size_bytes:5000000},bytes_received:10000000,bytes_sent:9000000,error:null,warnings:[{code:'keyframe_interval',severity:'error',detail:'Keyframe interval up to 6000 ms',params:{interval_ms:6000,recommended_ms:2000,max_ms:4000,irregular:false}},{code:'bitrate_spike',severity:'warning',detail:'Spike',params:{peak_kbps:9000,declared_kbps:6000}}]};
 const metrics = {process:{cpu_percent:0.3,cpu_window_ms:10000,logical_cores:8,working_set_bytes:14680064},history:{used_bytes:1288490189,capacity_bytes:2147483648,write_queue_bytes:0,write_queue_limit_bytes:67108864}};
 const summaryMock = {
   active: {
@@ -69,7 +68,7 @@ try {
     let routeReads = 0;
     let failLanguageSave = false;
     let lanReads = 0;
-    let twitchReads = 0;
+    let onlineDiscoveries = 0;
     const metricsFail = width === 640;
     const warnings = [];
     page.on('pageerror', e=>errors.push(e.message));
@@ -88,7 +87,8 @@ try {
       }
       else if(url.pathname.endsWith('/status')) data={...status,...statusAfterTimeout,preferences:{...preferences,language:lang},endpoints:{...status.endpoints,api_base:origin}};
       else if(url.pathname.endsWith('/routes')) { routeReads++; data={routes:configuredRoutes}; }
-      else if(url.pathname.endsWith('/twitch/ingests')) { twitchReads++; data=twitchIngests; }
+      else if(url.pathname.endsWith('/servers/discover')) { const input=routeRequest.request().postDataJSON(); onlineDiscoveries += input.online ? 1 : 0; data={servers:[{name:'Default',url:'rtmps://ingest.global-contribute.live-video.net/app'},{name:'Europe (Paris)',url:'rtmps://euw30.contribute.live-video.net/app'}],active_url:input.platform==='twitch'?'rtmps://obs-profile.example/app':null}; }
+      else if(url.pathname.endsWith('/servers/probe')) data={results:[{url:'rtmps://ingest.global-contribute.live-video.net/app',rtt_ms:84},{url:'rtmps://euw30.contribute.live-video.net/app',rtt_ms:32}],recommended_url:'rtmps://euw30.contribute.live-video.net/app'};
       else if(url.pathname.endsWith('/metrics')) { if (metricsFail) return routeRequest.fulfill({status:500,contentType:'application/json',body:'{}'}); data=metrics; }
       else if(url.pathname.endsWith('/summary')) data=summaryMock;
       else if(url.pathname.endsWith('/support-report')) data=supportReportMock;
@@ -133,34 +133,52 @@ try {
         }
       }
       if (current === 'routes' && (width === 320 || width === 1440)) {
-        // C-7: Twitch is asked only on the explicit click; choosing a server fills the field.
-        assert.equal(twitchReads, 0, `${lang}/${width}: no Twitch request on page load`);
+        // Step 6: OBS profile and Twitch network requests happen only after explicit clicks.
+        assert.equal(onlineDiscoveries, 0, `${lang}/${width}: no online Twitch request on page load`);
         // Platforms without an output are offered as "Add" chips.
         await page.getByRole('button', { name: lang === 'fr' ? 'Ajouter Twitch' : 'Add Twitch', exact: true }).click();
         const dialog = page.getByRole('dialog');
         const server = dialog.locator('input[placeholder="rtmps://server.example/app"]');
         assert.equal(await server.inputValue(), 'rtmps://ingest.global-contribute.live-video.net/app');
-        assert.equal(twitchReads, 0, `${lang}/${width}: no Twitch request when the form opens`);
-        await dialog.getByRole('button', { name: lang === 'fr' ? 'Choisir un serveur Twitch' : 'Choose a Twitch server', exact: true }).click();
-        const paris = dialog.locator('.twitch-ingest').filter({ hasText: 'Europe (Paris)' });
+        assert.equal(onlineDiscoveries, 0, `${lang}/${width}: no online request when the form opens`);
+        await dialog.getByRole('button', { name: lang === 'fr' ? 'Importer depuis le profil OBS' : 'Import from OBS profile', exact: true }).click();
+        await dialog.getByRole('button', { name: lang === 'fr' ? 'Utiliser ce serveur' : 'Use this server', exact: true }).waitFor();
+        await dialog.getByRole('button', { name: lang === 'fr' ? 'Utiliser ce serveur' : 'Use this server', exact: true }).click();
+        assert.equal(await server.inputValue(), 'rtmps://obs-profile.example/app');
+        assert.equal(onlineDiscoveries, 0, `${lang}/${width}: local profile import does not query Twitch`);
+        await dialog.getByRole('button', { name: lang === 'fr' ? 'Tester les serveurs Twitch' : 'Test Twitch servers', exact: true }).click();
+        const paris = dialog.locator('.destination-server-item').filter({ hasText: 'Europe (Paris)' });
         await paris.waitFor({ state: 'visible', timeout: 3000 });
-        assert.match(await dialog.locator('.twitch-ingest').first().innerText(), lang === 'fr' ? /Recommandé par Twitch/ : /Recommended by Twitch/);
-        await paris.click();
+        assert.match(await paris.innerText(), /32 ms RTT/);
+        assert.match(await paris.innerText(), lang === 'fr' ? /RTT le plus bas/ : /Lowest RTT/);
+        await dialog.getByRole('button', { name: lang === 'fr' ? 'Utiliser le RTT le plus bas' : 'Use lowest RTT', exact: true }).click();
         assert.equal(await server.inputValue(), 'rtmps://euw30.contribute.live-video.net/app');
         assert.equal(await paris.getAttribute('aria-pressed'), 'true');
         await server.fill('rtmps://manual.example/app');
         assert.equal(await paris.getAttribute('aria-pressed'), 'false', 'manual entry stays possible');
-        const list = await dialog.locator('.twitch-ingest-list').boundingBox();
-        assert.ok(list && list.x >= 0 && list.x + list.width <= width + 1, `${lang}/${width}: Twitch list inside viewport`);
-        assert.equal(twitchReads, 1);
+        assert.match(await dialog.locator('.destination-server-picker').innerText(), lang === 'fr' ? /sans vérification du débit ni authentification/ : /no bandwidth or authentication check/);
+        const list = await dialog.locator('.destination-server-list').boundingBox();
+        assert.ok(list && list.x >= 0 && list.x + list.width <= width + 1, `${lang}/${width}: server list inside viewport`);
+        assert.equal(onlineDiscoveries, 1);
         await page.keyboard.press('Escape');
         await dialog.waitFor({ state: 'detached', timeout: 3000 });
+        if (width === 320) {
+          await page.getByRole('button', { name: lang === 'fr' ? 'Ajouter TikTok' : 'Add TikTok', exact: true }).click();
+          await dialog.getByRole('button', { name: lang === 'fr' ? 'Tester les serveurs' : 'Test servers', exact: true }).click();
+          await dialog.getByText(lang === 'fr' ? 'Aucun profil OBS actif détecté. Le catalogue de serveurs reste disponible.' : 'No active OBS profile was detected. The server catalog is still available.', { exact: true }).waitFor();
+          await dialog.locator('.destination-server-item').first().waitFor();
+          assert.equal(await dialog.locator('input[placeholder="rtmps://server.example/app"]').inputValue(), '');
+          assert.equal(onlineDiscoveries, 1, `${lang}: only Twitch discovery can use the online catalog`);
+          await page.keyboard.press('Escape');
+          await dialog.waitFor({ state: 'detached', timeout: 3000 });
+        }
       }      if (current === 'dashboard' || current === 'routes') {
         // C-3: the live OBS diagnostic badge is visible, labelled apart from the delay state.
         const badge = page.locator('.route-warnings-badge').first();
         assert.ok(await badge.isVisible(), `${lang}/${width}/${current}: warning badge`);
         assert.match(await badge.innerText(), lang === 'fr' ? /Réglages OBS/ : /OBS settings/);
         assert.match(await page.locator('.state-pill').first().innerText(), lang === 'fr' ? /DÉLAI ACTIF/ : /DELAY ACTIVE/, `${lang}/${width}/${current}: delay state kept`);
+        if (current === 'routes') assert.match(await page.locator('.bandwidth-test-indicator').first().innerText(), lang === 'fr' ? /Test de débit OBS actif/ : /OBS bandwidth test active/);
         const box = await badge.boundingBox();
         assert.ok(box && box.x >= 0 && box.x + box.width <= width + 1, `${lang}/${width}/${current}: badge inside viewport`);
         if (width === 1440 || width === 320) {
@@ -677,22 +695,28 @@ try {
       await page.goto(`${origin}/?page=dashboard`);
       await page.getByRole('dialog').waitFor();
       await page.getByRole('button',{name:'Continue',exact:true}).click();
-      // The first-run assistant offers the Twitch server list too.
+      // The assistant supports importing the Twitch profile and measuring the best RTT.
       const onboarding = page.getByRole('dialog');
       await onboarding.getByRole('combobox',{name:'Platform',exact:true}).click();
       await page.getByRole('option',{name:'Twitch',exact:true}).click();
-      await onboarding.getByRole('button',{name:'Choose a Twitch server',exact:true}).click();
-      const parisServer = onboarding.locator('.twitch-ingest').filter({hasText:'Europe (Paris)'});
+      await onboarding.getByRole('button',{name:'Import from OBS profile',exact:true}).click();
+      await onboarding.getByRole('button',{name:'Use this server',exact:true}).click();
+      await onboarding.getByRole('button',{name:'Test Twitch servers',exact:true}).click();
+      const parisServer = onboarding.locator('.destination-server-item').filter({hasText:'Europe (Paris)'});
       await parisServer.waitFor({state:'visible',timeout:3000});
-      await parisServer.click();
+      await onboarding.getByRole('button',{name:'Use lowest RTT',exact:true}).click();
       assert.equal(await onboarding.getByRole('textbox',{name:'Server',exact:true}).inputValue(), 'rtmps://euw30.contribute.live-video.net/app');
       await page.setViewportSize({width:320,height:820});
-      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth+1), 'onboarding Twitch list fits 320px');
-      const ingestList = await onboarding.locator('.twitch-ingest-list').boundingBox();
-      assert.ok(ingestList && ingestList.x >= 0 && ingestList.x + ingestList.width <= 321, 'onboarding Twitch list inside a 320px viewport');
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth+1), 'onboarding server list fits 320px');
+      const ingestList = await onboarding.locator('.destination-server-list').boundingBox();
+      assert.ok(ingestList && ingestList.x >= 0 && ingestList.x + ingestList.width <= 321, 'onboarding server list inside a 320px viewport');
       await page.setViewportSize({width,height:820});
       await onboarding.getByRole('combobox',{name:'Platform',exact:true}).click();
       await page.getByRole('option',{name:'YouTube',exact:true}).click();
+      await onboarding.getByRole('button',{name:'Test servers',exact:true}).click();
+      await onboarding.getByText('No active OBS profile was detected. The server catalog is still available.',{exact:true}).waitFor();
+      await onboarding.locator('.destination-server-item').first().waitFor();
+      assert.equal(onlineDiscoveries, 1, 'non-Twitch server discovery stays offline');
       await page.getByRole('button',{name:'Continue',exact:true}).click();
       await page.getByRole('button',{name:'Continue',exact:true}).click();
       await page.getByRole('button',{name:'Skip this step',exact:true}).click();

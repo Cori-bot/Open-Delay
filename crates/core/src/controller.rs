@@ -120,6 +120,9 @@ pub struct RouteStatus {
     pub resume_build: bool,
     /// The upstream URL is plain `rtmp://` (stream key sent in clear text).
     pub cleartext_transport: bool,
+    /// OBS bandwidth test mode observed on the publisher connect application.
+    #[serde(default)]
+    pub bandwidth_test: bool,
     /// Aggregated per-route state: `"recovering"` when retrying, otherwise
     /// `effective_mode`.
     pub state: String,
@@ -196,6 +199,7 @@ struct Runtime {
     generation: u64,
     revision: u64,
     connected: bool,
+    bandwidth_test: bool,
     recovering: bool,
     progress: MediaProgress,
     has_media: bool,
@@ -378,6 +382,7 @@ impl Controller {
                     },
                     resume_build,
                     cleartext_transport: r.is_cleartext(),
+                    bandwidth_test: s.bandwidth_test,
                     state: if s.recovering {
                         "recovering"
                     } else {
@@ -567,6 +572,19 @@ impl Controller {
         };
         self.actions.retain(|a| a.route_id != id);
         self.sequence += 1;
+        Ok(())
+    }
+    pub fn set_bandwidth_test(
+        &mut self,
+        id: &str,
+        generation: u64,
+        enabled: bool,
+    ) -> Result<(), CoreError> {
+        let session = self.session(id, generation)?;
+        if session.bandwidth_test != enabled {
+            session.bandwidth_test = enabled;
+            self.sequence += 1;
+        }
         Ok(())
     }
     pub fn disconnect_with_error(

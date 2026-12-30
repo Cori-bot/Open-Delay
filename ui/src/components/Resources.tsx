@@ -1,51 +1,89 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, ApiError } from '../api';
-import { metricsDelay, metricsParts, twitchErrorText } from '../resources';
-import type { Metrics, TwitchIngest } from '../resources';
+import { api } from '../api';
+import { metricsDelay, metricsParts } from '../resources';
+import type { Metrics } from '../resources';
 import type { Language } from '../types';
 import { AppIcon as Icon } from './AppIcon';
 import './Resources.css';
 
 type Translate = (fr: string, en: string) => string;
 
-/**
- * C-7: list of Twitch servers, asked to Twitch (through the engine) only when
- * the button is pressed. Picking one fills the server field; typing stays possible.
- */
-export function TwitchIngestPicker({ t, value, choose }: { t: Translate; value: string; choose: (url: string) => void }) {
-  const [ingests, setIngests] = useState<TwitchIngest[] | null>(null);
+/** Local OBS profile import and explicit Twitch RTT probe for destination forms. */
+export function DestinationServerPicker({ t, platform, value, choose }: { t: Translate; platform: string; value: string; choose: (url: string) => void }) {
+  const [servers, setServers] = useState<{ name: string; url: string }[] | null>(null);
+  const [activeUrl, setActiveUrl] = useState<string | null>(null);
+  const [rtts, setRtts] = useState<Map<string, number | null> | null>(null);
+  const [recommended, setRecommended] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const pending = useRef<AbortController | null>(null);
+  const selectedUrl = useRef(value);
+  selectedUrl.current = value;
   useEffect(() => () => pending.current?.abort(), []);
-  const load = async () => {
+  useEffect(() => {
+    pending.current?.abort();
+    setBusy(false); setServers(null); setActiveUrl(null); setRtts(null); setRecommended(null); setError('');
+  }, [platform]);
+  const begin = () => {
     pending.current?.abort();
     const controller = new AbortController(); pending.current = controller;
-    setBusy(true); setError('');
-    try {
-      const result = await api.twitchIngests(controller.signal);
-      if (!controller.signal.aborted) setIngests(result.ingests);
-    } catch (cause) {
-      if (controller.signal.aborted) return;
-      const text = cause instanceof ApiError ? twitchErrorText(cause.reason, cause.status) : twitchErrorText(undefined, undefined);
-      setError(t(text.fr, text.en));
-    } finally { if (!controller.signal.aborted) setBusy(false); }
+    setBusy(true); setError(''); setRtts(null); setRecommended(null);
+    return controller;
   };
-  return <div className="twitch-ingests">
-    <button type="button" className="button secondary twitch-ingests-load" disabled={busy} onClick={() => void load()}>
-      <Icon name="refresh" size={15}/>{busy ? t('Demande à Twitch…', 'Asking Twitch…') : ingests ? t('Actualiser la liste Twitch', 'Refresh Twitch list') : t('Choisir un serveur Twitch', 'Choose a Twitch server')}
-    </button>
-    <small>{t('Demandée à Twitch seulement au clic, sans clé ni compte.', 'Asked from Twitch only on click, with no key or account.')}</small>
+  const finish = (controller: AbortController) => { if (!controller.signal.aborted) setBusy(false); };
+  const importProfile = async () => {
+    const selectionAtStart = value;
+    const controller = begin();
+    try {
+      const result = await api.discoverServers(platform, false, controller.signal);
+      if (controller.signal.aborted || selectedUrl.current !== selectionAtStart) return;
+      setServers(result.servers); setActiveUrl(result.active_url);
+      if (!result.active_url) setError(t('Aucun profil OBS actif détecté. Le catalogue de serveurs reste disponible.', 'No active OBS profile was detected. The server catalog is still available.'));
+      else if (!result.servers.length) setError(t('Aucun serveur trouvé dans le profil OBS actif.', 'No server found in the active OBS profile.'));
+    } catch {
+      if (!controller.signal.aborted) setError(t('Impossible de lire le profil OBS. Vérifiez que le moteur est à jour.', 'Could not read the OBS profile. Check that the engine is up to date.'));
+    } finally { finish(controller); }
+  };
+  const probe = async () => {
+    const selectionAtStart = value;
+    const controller = begin();
+    try {
+      const discovery = await api.discoverServers(platform, platform === 'twitch', controller.signal);
+      if (controller.signal.aborted || selectedUrl.current !== selectionAtStart) return;
+      setServers(discovery.servers); setActiveUrl(discovery.active_url);
+      if (!discovery.active_url) setError(t('Aucun profil OBS actif détecté. Le catalogue de serveurs reste disponible.', 'No active OBS profile was detected. The server catalog is still available.'));
+      const urls = [...new Set(discovery.servers.map(server => server.url))].slice(0, 16);
+      if (!urls.length) { setError(t('Aucun serveur à tester.', 'No servers to test.')); return; }
+      const result = await api.probeServers(urls, controller.signal);
+      if (controller.signal.aborted || selectedUrl.current !== selectionAtStart) return;
+      setRtts(new Map(result.results.map(item => [item.url, item.rtt_ms])));
+      setRecommended(result.recommended_url);
+    } catch {
+      if (!controller.signal.aborted) setError(t('Le test des serveurs a échoué. Réessayez.', 'The server test failed. Try again.'));
+    } finally { finish(controller); }
+  };
+  const chooseAuto = () => { if (activeUrl) choose(activeUrl); };
+  return <section className="destination-server-picker" aria-label={t('Outils de serveur', 'Server tools')}>
+    <div className="destination-server-actions">
+      <button type="button" className="button secondary" disabled={busy} onClick={() => void importProfile()}>{busy ? t('Recherche…', 'Looking…') : t('Importer depuis le profil OBS', 'Import from OBS profile')}</button>
+      <button type="button" className="button secondary" disabled={busy} onClick={() => void probe()}>{busy ? t('Test en cours…', 'Testing…') : platform === 'twitch' ? t('Tester les serveurs Twitch', 'Test Twitch servers') : t('Tester les serveurs', 'Test servers')}</button>
+    </div>
+    {activeUrl && <div className="destination-server-auto"><span>{t('Serveur du profil OBS', 'Server from OBS profile')}</span><code>{activeUrl}</code><button type="button" className="text-button" disabled={busy || value === activeUrl} onClick={chooseAuto}>{t('Utiliser ce serveur', 'Use this server')}</button></div>}
     {error && <p role="alert" className="field-error">{error}</p>}
-    {ingests && <div className="twitch-ingest-list" role="group" aria-label={t('Serveurs Twitch', 'Twitch servers')}>
-      {ingests.map((ingest, index) => <button type="button" key={`${ingest.rtmps_url}-${index}`} aria-pressed={value === ingest.rtmps_url} className="twitch-ingest" onClick={() => choose(ingest.rtmps_url)}>
-        <span className="twitch-ingest-name">{ingest.name}{value === ingest.rtmps_url && <Icon name="check" size={14}/>}</span>
-        {(index === 0 || ingest.default) && <span className="twitch-ingest-tag">{t('Recommandé par Twitch', 'Recommended by Twitch')}</span>}
-        <span className="twitch-ingest-url">{ingest.rtmps_url}</span>
-      </button>)}
+    {servers && servers.length > 0 && <div className="destination-server-list" role="group" aria-label={t('Serveurs découverts', 'Discovered servers')}>
+      {servers.map((server, index) => {
+        const rtt = rtts?.get(server.url);
+        const isRecommended = !!recommended && recommended === server.url;
+        return <button type="button" key={`${server.url}-${index}`} aria-pressed={value === server.url} className="destination-server-item" onClick={() => choose(server.url)}>
+          <span className="destination-server-name">{server.name}{value === server.url && <Icon name="check" size={14}/>}</span>
+          <code>{server.url}</code>
+          {rtts && <span className="destination-server-rtt">{rtt === null || rtt === undefined ? t('RTT indisponible', 'RTT unavailable') : `${Math.round(rtt)} ms RTT`}{isRecommended && <b>{t(' · RTT le plus bas', ' · Lowest RTT')}</b>}</span>}
+        </button>;
+      })}
+      {rtts && recommended && servers.some(server => server.url === recommended) && <button type="button" className="button secondary destination-server-recommended" onClick={() => choose(recommended)}>{t('Utiliser le RTT le plus bas', 'Use lowest RTT')}</button>}
     </div>}
-    {ingests && <small>{t('Ordre proposé par Twitch pour votre connexion.', 'Order suggested by Twitch for your connection.')}</small>}
-  </div>;
+    {rtts && <small>{t('Test de connexion RTMP (TCP/TLS et handshake), sans vérification du débit ni authentification. Le RTT ne mesure pas le débit vidéo.', 'RTMP connection test (TCP/TLS and handshake), with no bandwidth or authentication check. RTT does not measure video throughput.')}</small>}
+  </section>;
 }
 
 /**

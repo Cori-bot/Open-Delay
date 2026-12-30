@@ -349,6 +349,8 @@ pub fn router(service: Service) -> Router {
         .route("/api/v1/lan", get(lan))
         .route("/api/v1/lan/regenerate", post(regenerate_lan))
         .route("/api/v1/twitch/ingests", post(twitch_ingests))
+        .route("/api/v1/servers/discover", post(discover_servers))
+        .route("/api/v1/servers/probe", post(probe_servers))
         .route("/api/v1/metrics", get(metrics))
         .route("/api/v1/focus", get(focus_available).post(focus))
         .route("/api/v1/backup/export", get(backup_export))
@@ -366,6 +368,129 @@ pub fn router(service: Service) -> Router {
 
 async fn session(State(service): State<Service>) -> Json<Value> {
     Json(json!({"token": service.token.as_str(), "instance_id": service.instance_id()}))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscoverRequest {
+    platform: String,
+    online: bool,
+}
+
+async fn discover_servers(
+    State(service): State<Service>,
+    body: Result<Json<DiscoverRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match body {
+        Ok(body) => body,
+        Err(error) => return bad_body(error, INVALID_BODY),
+    };
+    if request.platform.len() > 32 || request.platform.trim().is_empty() {
+        return invalid_body("platform must be a non-empty platform id".into());
+    }
+    let profile = active_obs_profile();
+    let data_dir = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
+    let (mut servers, active_url) = crate::servers::discover(
+        &request.platform,
+        profile.as_deref().unwrap_or(""),
+        data_dir.as_deref(),
+    );
+    // Twitch's public list is fetched only by an explicit online discovery request.
+    if request.online && request.platform.eq_ignore_ascii_case("twitch") {
+        if let Ok((ingests, _)) = service.twitch.list().await {
+            for ingest in ingests.iter() {
+                servers.push(crate::servers::Server {
+                    name: ingest.name.clone(),
+                    url: ingest.rtmps_url.clone(),
+                });
+            }
+        }
+    }
+    servers.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut seen_urls = std::collections::HashSet::new();
+    servers.retain(|server| seen_urls.insert(server.url.to_ascii_lowercase()));
+    Json(json!({"servers":servers,"active_url":active_url})).into_response()
+}
+
+fn active_obs_profile() -> Option<String> {
+    let root = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("obs-studio");
+    active_obs_profile_in(&root)
+}
+
+fn active_obs_profile_in(root: &std::path::Path) -> Option<String> {
+    for file in [root.join("user.ini"), root.join("global.ini")] {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let mut in_basic = false;
+        let mut profile_dir = None;
+        let mut profile = None;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                in_basic = line[1..line.len() - 1].trim().eq_ignore_ascii_case("Basic");
+                continue;
+            }
+            if !in_basic {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            if key.trim().eq_ignore_ascii_case("ProfileDir") {
+                profile_dir = safe_profile_path(value);
+            } else if key.trim().eq_ignore_ascii_case("Profile") {
+                profile = safe_profile_path(value);
+            }
+        }
+        if profile_dir.is_some() || profile.is_some() {
+            return profile_dir.or(profile);
+        }
+    }
+    None
+}
+
+fn safe_profile_path(value: &str) -> Option<String> {
+    use std::path::Component;
+    let path = std::path::Path::new(value.trim());
+    let mut components = path.components();
+    if path.as_os_str().is_empty()
+        || components
+            .next()
+            .is_none_or(|part| !matches!(part, Component::Normal(_)))
+        || components.any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(value.trim().to_owned())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServersProbeRequest {
+    urls: Vec<String>,
+}
+async fn probe_servers(
+    State(_service): State<Service>,
+    body: Result<Json<ServersProbeRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match body {
+        Ok(body) => body,
+        Err(error) => return bad_body(error, INVALID_BODY),
+    };
+    if request.urls.len() > 16
+        || request
+            .urls
+            .iter()
+            .any(|url| !crate::servers::valid_public_server_url(url))
+    {
+        return invalid_body(
+            "urls must contain at most 16 validated public RTMP(S) server URLs".into(),
+        );
+    }
+    let (results, recommended_url) = crate::servers::probe(request.urls).await;
+    Json(json!({"results":results,"recommended_url":recommended_url})).into_response()
 }
 async fn status(State(service): State<Service>) -> Response {
     match service.snapshot() {
@@ -1143,7 +1268,40 @@ async fn events(State(service): State<Service>) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::token_matches;
+    use super::{active_obs_profile_in, token_matches};
+
+    #[test]
+    fn obs_profile_reads_user_basic_first_and_prefers_safe_profile_dir() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("user.ini"),
+            "[Other]\nProfile=WrongSection\n[Basic]\nProfile=UserProfile\nProfileDir=UserDir\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("global.ini"),
+            "[Basic]\nProfile=GlobalProfile\n",
+        )
+        .unwrap();
+        assert_eq!(
+            active_obs_profile_in(root.path()).as_deref(),
+            Some("UserDir")
+        );
+    }
+
+    #[test]
+    fn obs_profile_falls_back_to_profile_and_rejects_unsafe_paths() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("user.ini"),
+            "[Basic]\nProfileDir=../escape\nProfile=SafeProfile\n[Other]\nProfile=WrongSection\n",
+        )
+        .unwrap();
+        assert_eq!(
+            active_obs_profile_in(root.path()).as_deref(),
+            Some("SafeProfile")
+        );
+    }
 
     /// The constant-time comparison keeps the exact-match semantics.
     #[test]

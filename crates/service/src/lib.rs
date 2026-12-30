@@ -5,6 +5,7 @@ pub mod engine;
 pub mod logging;
 pub mod metrics;
 pub mod overlay;
+pub mod servers;
 pub mod summary;
 pub mod twitch;
 

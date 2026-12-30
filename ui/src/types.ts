@@ -1,7 +1,11 @@
 export type Language = 'fr' | 'en';
 export type Mode = 'instant' | 'overlay';
 export type RouteConfig = { id: string; name: string; platform: string; local_app: string; upstream_url: string; enabled: boolean; include_in_group: boolean };
-export type RouteStatus = { id: string; name?: string; platform?: string; enabled?: boolean; include_in_group?: boolean; revision?: number; recovery?: string; is_connected: boolean; generation: number; transport_state: string; effective_mode: string; desired_delay_ms: number; effective_delay_ms: number; actual_latency_ms?: number; buffer: { fill_ms: number; target_ms: number; ready: boolean; degraded: boolean; size_bytes: number }; bytes_received: number; bytes_sent: number; error?: string | null; warnings?: RouteWarning[] };
+export type RouteStatus = { id: string; name?: string; platform?: string; enabled?: boolean; include_in_group?: boolean; revision?: number; recovery?: string; bandwidth_test?: boolean; is_connected: boolean; generation: number; transport_state: string; effective_mode: string; desired_delay_ms: number; effective_delay_ms: number; actual_latency_ms?: number; buffer: { fill_ms: number; target_ms: number; ready: boolean; degraded: boolean; size_bytes: number }; bytes_received: number; bytes_sent: number; error?: string | null; warnings?: RouteWarning[] };
+export type DiscoveredServer = { name: string; url: string };
+export type ServerDiscovery = { servers: DiscoveredServer[]; active_url: string | null };
+export type ServerProbeResult = { url: string; rtt_ms: number | null };
+export type ServerProbe = { results: ServerProbeResult[]; recommended_url: string | null };
 /** Live encoder diagnostic of a connected route (C-3/K5); `severity` is `info`, `warning` or `error`. */
 export type RouteWarning = { code: string; severity: string; detail?: string; params?: Record<string, unknown> };
 export type HotkeyMode = 'standard' | 'low_level';

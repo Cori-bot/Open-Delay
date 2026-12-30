@@ -263,6 +263,49 @@ async fn accept_publish(
     }
 }
 
+/// Fake upstream that records the exact RTMP publish name it receives.
+async fn accept_publish_key(listener: &TcpListener) -> (Reader, Writer, String) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    rtmp::server_handshake(&mut socket).await.unwrap();
+    let (read, write_half) = socket.into_split();
+    let mut reader = ChunkReader::new(read);
+    let mut writer = ChunkWriter::new(write_half);
+    loop {
+        let (message, command) = command(&mut reader).await;
+        match command.name.as_str() {
+            "connect" => {
+                send(
+                    &mut writer,
+                    rtmp::connect_result(command.transaction_id).unwrap(),
+                )
+                .await
+            }
+            "createStream" => {
+                send(
+                    &mut writer,
+                    rtmp::create_stream_result(command.transaction_id, 1).unwrap(),
+                )
+                .await
+            }
+            "publish" => {
+                let key = command
+                    .arguments
+                    .get(1)
+                    .and_then(Value::as_str)
+                    .expect("upstream publish name")
+                    .to_owned();
+                send(
+                    &mut writer,
+                    rtmp::on_status(message.stream_id, "NetStream.Publish.Start", "Ready").unwrap(),
+                )
+                .await;
+                return (reader, writer, key);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// An upstream reset during the very first frame must not leave the
 /// output connected but silent forever.
 #[tokio::test]
@@ -1507,7 +1550,15 @@ fn status_code(command: &amf0::Command) -> Option<String> {
 
 /// Full OBS-like publish on `socket`; the error is the refusal status code,
 /// or `closed` when the engine dropped the connection.
-async fn try_publish(mut socket: TcpStream, app: &str) -> Result<Writer, String> {
+async fn try_publish(socket: TcpStream, app: &str) -> Result<Writer, String> {
+    try_publish_named(socket, app, PUBLISH_KEY).await
+}
+
+async fn try_publish_named(
+    mut socket: TcpStream,
+    app: &str,
+    publish_name: &str,
+) -> Result<Writer, String> {
     rtmp::client_handshake(&mut socket)
         .await
         .map_err(|_| "closed".to_string())?;
@@ -1526,7 +1577,7 @@ async fn try_publish(mut socket: TcpStream, app: &str) -> Result<Writer, String>
             1,
             vec![
                 Value::Null,
-                Value::String(PUBLISH_KEY.into()),
+                Value::String(publish_name.into()),
                 Value::String("live".into()),
             ],
         ),
@@ -1598,6 +1649,78 @@ async fn lan_publisher_without_the_secret_is_refused_before_the_route() {
         assert!(!message.contains(&secret), "secret logged: {message}");
         assert!(!message.contains(PUBLISH_KEY), "key logged: {message}");
     }
+    lan.shutdown().await;
+}
+
+/// The bandwidth flag comes from the publish name and reaches the upstream
+/// intact; it stays out of logs and clears when the publisher disconnects.
+#[tokio::test]
+async fn bandwidth_test_comes_from_publish_name_and_is_relayed_without_leaks() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = service(dir.path(), upstream.local_addr().unwrap());
+    service.logger = Arc::new(open_delay_service::logging::FileLogger::open(
+        dir.path().join("logs"),
+    ));
+    let (ingest, server) = start_ingest(&service).await;
+    let accept = tokio::spawn(async move { accept_publish_key(&upstream).await });
+    let mut publisher = try_publish_named(
+        TcpStream::connect(ingest).await.unwrap(),
+        "custom",
+        "local-test-key?bandwidthtest=true",
+    )
+    .await
+    .expect("publisher accepted");
+    send(&mut publisher, video_config()).await;
+    send(&mut publisher, keyframe(0, 0)).await;
+    let (reader, _writer, received_key) = accept.await.unwrap();
+    assert_eq!(received_key, "local-test-key?bandwidthtest=true");
+    let status = wait_connected(&service, true).await;
+    assert!(status.bandwidth_test, "{status:?}");
+    assert!(service
+        .diagnostics
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|entry| &entry.message)
+        .all(|message| {
+            !message.contains("bandwidthtest") && !message.contains("local-test-key")
+        }));
+    drop(publisher);
+    drop(reader);
+    wait_connected(&service, false).await;
+    assert!(!route_status(&service).bandwidth_test);
+    service.shutdown.cancel();
+    timeout(Duration::from_secs(15), server)
+        .await
+        .expect("engine did not stop")
+        .unwrap();
+    service.logger.flush_and_close(Duration::from_secs(2));
+    let log = std::fs::read_to_string(dir.path().join("logs/open-delay.log")).unwrap();
+    assert!(
+        !log.contains("bandwidthtest"),
+        "bandwidth flag logged: {log}"
+    );
+    assert!(!log.contains("local-test-key"), "publish key logged: {log}");
+}
+
+#[tokio::test]
+async fn app_only_bandwidth_test_flag_is_refused_before_route_admission() {
+    let lan = LanIngest::new().await;
+    let refused = try_publish_named(
+        lan.connect_loopback().await,
+        "custom?bandwidthtest=true",
+        PUBLISH_KEY,
+    )
+    .await;
+    assert_eq!(refused.err().as_deref(), Some("NetStream.Publish.BadName"));
+    let status = route_status(&lan.service);
+    assert!(!status.is_connected, "{status:?}");
+    assert!(!status.bandwidth_test, "{status:?}");
+    assert!(lan
+        .diagnostics()
+        .iter()
+        .all(|message| !message.contains("bandwidthtest") && !message.contains(PUBLISH_KEY)));
     lan.shutdown().await;
 }
 
