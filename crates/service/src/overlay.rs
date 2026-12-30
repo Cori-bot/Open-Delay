@@ -202,6 +202,33 @@ impl OverlayControl {
         self.config = Some(config);
         self.revision = self.revision.wrapping_add(1);
     }
+    /// Removes persisted overlay settings and resets visual state to defaults.
+    pub fn reset(&mut self) -> Result<(), String> {
+        if let Err(error) = std::fs::remove_file(&self.path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("Cannot remove overlay settings: {error}"));
+            }
+        }
+        self.config = None;
+        self.revision = self.revision.wrapping_add(1);
+        self.test = None;
+        Ok(())
+    }
+    /// Replaces overlay settings atomically (or removes them when `None`).
+    pub fn replace_config(&mut self, next: Option<OverlayConfig>) -> Result<(), String> {
+        match next {
+            None => self.reset(),
+            Some(config) => {
+                config.validate().map_err(str::to_owned)?;
+                write(&self.path, &config)
+                    .map_err(|error| format!("Cannot save overlay settings: {error}"))?;
+                self.config = Some(config);
+                self.revision = self.revision.wrapping_add(1);
+                self.test = None;
+                Ok(())
+            }
+        }
+    }
     pub fn test(&mut self, request: TestRequest) -> Result<(), &'static str> {
         if request.delay_ms > 600000 {
             return Err("Test delay must be between 0 and 600000 ms");

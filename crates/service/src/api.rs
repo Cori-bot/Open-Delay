@@ -349,6 +349,9 @@ pub fn router(service: Service) -> Router {
         .route("/api/v1/twitch/ingests", post(twitch_ingests))
         .route("/api/v1/metrics", get(metrics))
         .route("/api/v1/focus", get(focus_available).post(focus))
+        .route("/api/v1/backup/export", get(backup_export))
+        .route("/api/v1/backup/import", post(backup_import))
+        .route("/api/v1/reset", post(reset))
         .route("/api/v1/shutdown", post(shutdown))
         .route_service("/dock", index.clone())
         .route_service("/dock/", index.clone())
@@ -860,12 +863,9 @@ async fn save_preferences(
         })
         .await
         .map(|(before, after)| {
-            let (old, new) = (&before.preferences, &after.preferences);
-            let restart = old.api_port != new.api_port
-                || old.rtmp_port != new.rtmp_port
-                || old.lan_ingest != new.lan_ingest
-                || old.disk_bytes != new.disk_bytes
-                || old.cache_bytes != new.cache_bytes;
+            let restart =
+                crate::preferences_require_restart(&before.preferences, &after.preferences);
+            let new = &after.preferences;
             json!({"success":true,"restart_required":restart,"revision":crate::preferences_revision(new),"preferences":crate::public_preferences(new)})
         });
     match result {
@@ -891,6 +891,199 @@ async fn save_preferences(
         other => edit_response(other, Section::Preferences),
     }
 }
+const BACKUP_SCHEMA_VERSION: u32 = 1;
+const BACKUP_APP_NAME: &str = "Open-Delay";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupPayload {
+    schema_version: u32,
+    app: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    version: Option<String>,
+    preferences: Value,
+    routes: Value,
+    #[serde(default)]
+    overlay: Option<Value>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ResetRequest {}
+
+async fn backup_export(State(service): State<Service>) -> Response {
+    let overlay = match access_overlay(&service, |control| Ok(control.snapshot().config)) {
+        Ok(overlay) => overlay,
+        Err((status, message)) => return failure(status, message),
+    };
+    let (preferences, routes) = {
+        let controller = service.lock_controller();
+        let config = controller.config();
+        (
+            crate::public_preferences(&config.preferences),
+            config.routes.clone(),
+        )
+    };
+    Json(json!({
+        "schema_version": BACKUP_SCHEMA_VERSION,
+        "app": BACKUP_APP_NAME,
+        "version": env!("CARGO_PKG_VERSION"),
+        "preferences": preferences,
+        "routes": routes,
+        "overlay": overlay,
+    }))
+    .into_response()
+}
+
+async fn backup_import(
+    State(service): State<Service>,
+    body: Result<Json<BackupPayload>, JsonRejection>,
+) -> Response {
+    let payload = match body {
+        Ok(Json(payload)) => payload,
+        Err(rejection) => return bad_body(rejection, INVALID_BODY),
+    };
+    if service.stream_active() {
+        return refusal(
+            StatusCode::CONFLICT,
+            "stream_active",
+            "A stream is active; cannot import a backup while streaming",
+        );
+    }
+    if payload.schema_version != BACKUP_SCHEMA_VERSION || payload.app != BACKUP_APP_NAME {
+        return refusal(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_backup",
+            "Unsupported backup schema or application identifier",
+        );
+    }
+    let preferences: Preferences =
+        match strict_body(payload.preferences, &["lan_secret"], "preferences") {
+            Ok(parsed) => Preferences {
+                lan_secret: String::new(),
+                ..parsed
+            },
+            Err(detail) => {
+                return refusal(StatusCode::UNPROCESSABLE_ENTITY, "invalid_backup", detail)
+            }
+        };
+    let raw_routes = match payload.routes {
+        Value::Array(items) => items,
+        _ => {
+            return refusal(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_backup",
+                "Backup routes must be an array",
+            )
+        }
+    };
+    let mut routes = Vec::with_capacity(raw_routes.len());
+    for item in raw_routes {
+        let route: Route = match strict_body(item, &[], "route") {
+            Ok(route) => route,
+            Err(detail) => {
+                return refusal(StatusCode::UNPROCESSABLE_ENTITY, "invalid_backup", detail)
+            }
+        };
+        if let Err(error) = Config::validate_route(&route) {
+            return refusal(StatusCode::UNPROCESSABLE_ENTITY, "invalid_backup", error);
+        }
+        routes.push(route);
+    }
+    let overlay = match payload.overlay {
+        None => None,
+        Some(value) => {
+            let parsed: crate::overlay::OverlayConfig = match serde_json::from_value(value) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return refusal(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_backup",
+                        format!("Invalid overlay configuration: {error}"),
+                    )
+                }
+            };
+            if let Err(error) = parsed.validate() {
+                return refusal(StatusCode::UNPROCESSABLE_ENTITY, "invalid_backup", error);
+            }
+            Some(parsed)
+        }
+    };
+    match service.import_backup(preferences, routes, overlay).await {
+        Ok((before, after)) => {
+            let restart =
+                crate::preferences_require_restart(&before.preferences, &after.preferences);
+            Json(json!({
+                "success": true,
+                "restart_required": restart,
+                "preferences": crate::public_preferences(&after.preferences),
+                "routes": after.routes,
+            }))
+            .into_response()
+        }
+        Err(crate::EditError::Rejected(refused)) => {
+            let (code, reason) = match refused.kind {
+                crate::RefusalKind::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_backup"),
+                crate::RefusalKind::Connected => (StatusCode::CONFLICT, "stream_active"),
+                crate::RefusalKind::Conflict => (StatusCode::CONFLICT, "backup_conflict"),
+                crate::RefusalKind::ShuttingDown => {
+                    (StatusCode::SERVICE_UNAVAILABLE, "shutting_down")
+                }
+                _ => (StatusCode::CONFLICT, "rejected"),
+            };
+            refusal(code, reason, refused.message)
+        }
+        Err(crate::EditError::NotSaved(error)) => failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Cannot import backup: {error}"),
+        ),
+    }
+}
+
+async fn reset(
+    State(service): State<Service>,
+    body: Result<Option<Json<ResetRequest>>, JsonRejection>,
+) -> Response {
+    if let Err(rejection) = body {
+        return bad_body(rejection, INVALID_BODY);
+    }
+    if service.stream_active() {
+        return refusal(
+            StatusCode::CONFLICT,
+            "stream_active",
+            "A stream is active; cannot reset while streaming",
+        );
+    }
+    match service.reset_all().await {
+        Ok((before, after, secrets_cleared)) => {
+            let restart =
+                crate::preferences_require_restart(&before.preferences, &after.preferences);
+            Json(json!({
+                "success": true,
+                "restart_required": restart,
+                "secrets_cleared": secrets_cleared,
+            }))
+            .into_response()
+        }
+        Err(crate::EditError::Rejected(refused)) => {
+            let (code, reason) = match refused.kind {
+                crate::RefusalKind::Connected => (StatusCode::CONFLICT, "stream_active"),
+                crate::RefusalKind::Conflict => (StatusCode::CONFLICT, "reset_conflict"),
+                crate::RefusalKind::ShuttingDown => {
+                    (StatusCode::SERVICE_UNAVAILABLE, "shutting_down")
+                }
+                _ => (StatusCode::CONFLICT, "rejected"),
+            };
+            refusal(code, reason, refused.message)
+        }
+        Err(crate::EditError::NotSaved(error)) => failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Cannot reset configuration: {error}"),
+        ),
+    }
+}
+
 async fn diagnostics(State(service): State<Service>) -> Response {
     let Some(status) = service.snapshot() else {
         return failure(

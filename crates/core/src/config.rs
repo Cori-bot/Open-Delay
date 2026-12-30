@@ -313,19 +313,38 @@ impl Config {
     /// Invalid files are moved aside. Read failures leave the path intact.
     /// A missing or invalid LAN secret is regenerated and persisted.
     pub fn load_recovering(path: impl AsRef<Path>) -> LoadOutcome {
+        Self::load_recovering_with_secret(path, true, None)
+    }
+    /// Variant of [`Config::load_recovering`] used when a persistent secret store
+    /// owns `lan_secret`. When `persist_secret` is `false`, a missing secret is
+    /// populated from `fallback_secret` (or freshly generated) without writing a
+    /// plaintext secret to disk.
+    pub fn load_recovering_with_secret(
+        path: impl AsRef<Path>,
+        persist_secret: bool,
+        fallback_secret: Option<&str>,
+    ) -> LoadOutcome {
         let path = path.as_ref();
+        let valid_fallback = fallback_secret.filter(|secret| is_valid_lan_secret(secret));
+        let initial = || {
+            let mut config = Self::initial();
+            if let Some(secret) = valid_fallback {
+                secret.clone_into(&mut config.preferences.lan_secret);
+            }
+            config
+        };
         let parsed = match fs::read(path) {
             Ok(bytes) => serde_json::from_slice::<Self>(&bytes).map_err(CoreError::from),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return LoadOutcome {
-                    config: Self::initial(),
+                    config: initial(),
                     warning: None,
                     can_persist: true,
                 }
             }
             Err(error) => {
                 return LoadOutcome {
-                    config: Self::initial(),
+                    config: initial(),
                     warning: Some(format!(
                         "Configuration could not be read ({error}); defaults are used for this session"
                     )),
@@ -335,14 +354,28 @@ impl Config {
         };
         let mut config = match parsed {
             Ok(config) => config,
-            Err(error) => return Self::quarantine(path, error),
+            Err(error) => {
+                let mut outcome = Self::quarantine(path, error);
+                if let Some(secret) = valid_fallback {
+                    secret.clone_into(&mut outcome.config.preferences.lan_secret);
+                }
+                return outcome;
+            }
         };
         let needs_secret = !is_valid_lan_secret(&config.preferences.lan_secret);
         if needs_secret {
-            config.preferences.regenerate_lan_secret();
+            if let Some(secret) = valid_fallback {
+                secret.clone_into(&mut config.preferences.lan_secret);
+            } else {
+                config.preferences.regenerate_lan_secret();
+            }
         }
         if let Err(error) = config.validate() {
-            return Self::quarantine(path, error);
+            let mut outcome = Self::quarantine(path, error);
+            if let Some(secret) = valid_fallback {
+                secret.clone_into(&mut outcome.config.preferences.lan_secret);
+            }
+            return outcome;
         }
         let disabled = config.disable_key_like_routes();
         let mut warnings = Vec::new();
@@ -352,8 +385,18 @@ impl Config {
                 disabled.join(", ")
             ));
         }
-        if needs_secret || !disabled.is_empty() {
-            if let Err(error) = config.save(path) {
+        let should_write = if persist_secret {
+            needs_secret || !disabled.is_empty()
+        } else {
+            !disabled.is_empty()
+        };
+        if should_write {
+            let saved = if persist_secret {
+                config.save(path)
+            } else {
+                config.save_with_lan_secret_redacted(path)
+            };
+            if let Err(error) = saved {
                 warnings.push(if disabled.is_empty() {
                     format!("{WARN_SECRET_UNSAVED}: {error}")
                 } else {
@@ -438,35 +481,45 @@ impl Config {
     }
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
         self.validate()?;
-        let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        // Unique per save, so a leftover never blocks the next one.
-        let temporary = path.with_extension(format!(
-            "tmp-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        let bytes = serde_json::to_vec_pretty(self)?;
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        let result = (|| -> Result<(), CoreError> {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temporary, path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        write_atomic(path.as_ref(), &serde_json::to_vec_pretty(self)?)
     }
+    /// Validates `self`, then writes the configuration atomically with
+    /// `preferences.lan_secret` cleared so it is omitted from the JSON file.
+    pub fn save_with_lan_secret_redacted(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
+        self.validate()?;
+        let mut redacted = self.clone();
+        redacted.preferences.lan_secret.clear();
+        write_atomic(path.as_ref(), &serde_json::to_vec_pretty(&redacted)?)
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    // Unique per save, so a leftover never blocks the next one.
+    let temporary = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)?;
+    let result = (|| -> Result<(), CoreError> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 /// Markers of the load warnings, so the desktop can give each kind its own code.

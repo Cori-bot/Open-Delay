@@ -78,6 +78,8 @@ fn service_with(
         twitch: Default::default(),
         metrics: Default::default(),
         desktop: Default::default(),
+        secrets: Arc::new(open_delay_core::MemorySecretStore::default()),
+        persist_lan_secret_in_config: true,
     }
 }
 

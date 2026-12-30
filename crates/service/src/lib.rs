@@ -80,6 +80,10 @@ pub struct Service {
     pub metrics: Arc<metrics::ProcessMetrics>,
     /// Desktop window attached to this engine (`POST /api/v1/focus`); empty for a headless engine.
     pub desktop: Arc<DesktopLink>,
+    /// OS-backed credential store on the default data directory, in-memory otherwise.
+    pub secrets: Arc<dyn open_delay_core::SecretStore>,
+    /// Whether `config.json` keeps `preferences.lan_secret` (false when stored in `secrets`).
+    pub persist_lan_secret_in_config: bool,
 }
 
 /// Pages of the desktop window that `POST /api/v1/focus` can open.
@@ -385,6 +389,67 @@ pub fn public_preferences(preferences: &open_delay_core::Preferences) -> serde_j
     value
 }
 
+/// True when any preference that only takes effect at engine startup changed.
+pub fn preferences_require_restart(
+    old: &open_delay_core::Preferences,
+    new: &open_delay_core::Preferences,
+) -> bool {
+    old.api_port != new.api_port
+        || old.rtmp_port != new.rtmp_port
+        || old.lan_ingest != new.lan_ingest
+        || old.disk_bytes != new.disk_bytes
+        || old.cache_bytes != new.cache_bytes
+}
+
+fn save_config_file(
+    path: &std::path::Path,
+    config: &Config,
+    persist_lan_secret: bool,
+) -> Result<(), open_delay_core::CoreError> {
+    if persist_lan_secret {
+        config.save(path)
+    } else {
+        config.save_with_lan_secret_redacted(path)
+    }
+}
+
+fn apply_full_config(
+    controller: &mut Controller,
+    target: &Config,
+    clear_twitch_resume: bool,
+) -> Result<(), Refusal> {
+    let existing_ids: Vec<String> = controller
+        .config()
+        .routes
+        .iter()
+        .map(|route| route.id.clone())
+        .filter(|id| id != "twitch")
+        .collect();
+    for id in existing_ids {
+        controller.remove_route(&id).map_err(Refusal::from)?;
+    }
+    if let Some(twitch) = target.routes.iter().find(|route| route.id == "twitch") {
+        // Disabling once clears any stale resume intent left by a disconnected session.
+        if clear_twitch_resume && controller.resume_intent("twitch").is_some() {
+            let mut disabled = twitch.clone();
+            disabled.enabled = false;
+            controller.upsert_route(disabled).map_err(Refusal::from)?;
+        }
+        controller
+            .upsert_route(twitch.clone())
+            .map_err(Refusal::from)?;
+    }
+    for route in target.routes.iter().filter(|route| route.id != "twitch") {
+        controller
+            .upsert_route(route.clone())
+            .map_err(Refusal::from)?;
+    }
+    controller
+        .update_preferences(target.preferences.clone())
+        .map_err(Refusal::from)?;
+    Ok(())
+}
+
 /// Why the controller refused a configuration edit: lets the API answer a
 /// refused value (`422`) apart from a state conflict (`409`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -553,6 +618,14 @@ impl Service {
         }
         result
     }
+    /// Persists `config` to `config.json`, redacting `lan_secret` when stored in `self.secrets`.
+    pub fn save_config_to_disk(&self, config: &Config) -> Result<(), open_delay_core::CoreError> {
+        save_config_file(
+            self.config_path.as_ref(),
+            config,
+            self.persist_lan_secret_in_config,
+        )
+    }
     /// Writes the controller's *current* configuration. Writers are serialised by the
     /// gate and each re-reads the newest state, so out-of-order completions can never
     /// leave an older configuration on disk.
@@ -567,8 +640,8 @@ impl Service {
                 return Err("The service is shutting down".into());
             }
             let config = service.lock_controller().config().clone();
-            config
-                .save(service.config_path.as_ref())
+            service
+                .save_config_to_disk(&config)
                 .map_err(|e| e.to_string())
         })
         .await
@@ -596,9 +669,22 @@ impl Service {
             let before = draft.config().clone();
             apply(&mut draft).map_err(EditError::Rejected)?;
             let after = draft.config().clone();
-            if let Err(error) = after.save(service.config_path.as_ref()) {
+            let secret_changed = after.preferences.lan_secret != before.preferences.lan_secret;
+            if let Err(error) = service.save_config_to_disk(&after) {
                 service.record("error", &format!("Configuration edit not saved: {error}"));
                 return Err(EditError::NotSaved(error.to_string()));
+            }
+            if secret_changed && !service.persist_lan_secret_in_config {
+                if let Err(error) = service.secrets.set_secret(
+                    open_delay_core::LAN_SECRET_ACCOUNT,
+                    &after.preferences.lan_secret,
+                ) {
+                    service.record(
+                        "error",
+                        &format!("LAN secret could not be saved to secret store: {error}"),
+                    );
+                    return Err(EditError::NotSaved(error.to_string()));
+                }
             }
             let (reason, current) = {
                 let mut controller = service.lock_controller();
@@ -619,9 +705,278 @@ impl Service {
                 };
                 (reason, controller.config().clone())
             };
-            if let Err(error) = current.save(service.config_path.as_ref()) {
+            if secret_changed && !service.persist_lan_secret_in_config {
+                if let Err(error) = service.secrets.set_secret(
+                    open_delay_core::LAN_SECRET_ACCOUNT,
+                    &before.preferences.lan_secret,
+                ) {
+                    service.record(
+                        "error",
+                        &format!("LAN secret rollback failed after rejected edit: {error}"),
+                    );
+                }
+            }
+            if let Err(error) = service.save_config_to_disk(&current) {
                 let error =
                     format!("Edit rejected ({reason}); disk reconciliation failed: {error}");
+                service.record("error", &error);
+                return Err(EditError::NotSaved(error));
+            }
+            Err(EditError::Rejected(reason))
+        })
+        .await
+        .map_err(|e| EditError::NotSaved(format!("configuration writer interrupted: {e}")))?
+    }
+    /// Replaces preferences, routes, and overlay settings from a validated backup while
+    /// keeping the current `lan_secret`. Refuses while a stream is active.
+    pub async fn import_backup(
+        &self,
+        preferences: open_delay_core::Preferences,
+        routes: Vec<open_delay_core::Route>,
+        overlay: Option<overlay::OverlayConfig>,
+    ) -> Result<(Config, Config), EditError> {
+        let overlay_gate = self
+            .overlay
+            .lock()
+            .map_err(|_| EditError::NotSaved("Overlay controls unavailable".into()))?
+            .write_gate();
+        let service = self.clone();
+        // Lock order: config_write_gate, then overlay write gate.
+        let gate = config_write_gate().lock().await;
+        let _overlay_guard = overlay_gate.lock().await;
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            if service.shutdown.is_cancelled() {
+                return Err(EditError::Rejected(Refusal::new(
+                    RefusalKind::ShuttingDown,
+                    "The service is shutting down",
+                )));
+            }
+            let (before, is_connected) = {
+                let controller = service.lock_controller();
+                (
+                    controller.config().clone(),
+                    controller.snapshot().is_connected,
+                )
+            };
+            if is_connected {
+                return Err(EditError::Rejected(Refusal::new(
+                    RefusalKind::Connected,
+                    "A stream is active; cannot import a backup while streaming",
+                )));
+            }
+            let mut next_preferences = preferences;
+            next_preferences
+                .lan_secret
+                .clone_from(&before.preferences.lan_secret);
+            let after = Config {
+                preferences: next_preferences,
+                routes,
+            };
+            after
+                .validate()
+                .map_err(|e| EditError::Rejected(Refusal::from(e)))?;
+            for route in &after.routes {
+                Config::validate_route(route).map_err(|e| EditError::Rejected(Refusal::from(e)))?;
+            }
+            if !after.routes.iter().any(|route| route.id == "twitch") {
+                return Err(EditError::Rejected(Refusal::new(
+                    RefusalKind::Invalid,
+                    "Default Twitch route must be included in backup",
+                )));
+            }
+            if let Some(config) = &overlay {
+                config
+                    .validate()
+                    .map_err(|msg| EditError::Rejected(Refusal::new(RefusalKind::Invalid, msg)))?;
+            }
+            if let Err(error) = service.save_config_to_disk(&after) {
+                service.record("error", &format!("Backup config not saved: {error}"));
+                return Err(EditError::NotSaved(error.to_string()));
+            }
+            let previous_overlay = {
+                let mut control = service
+                    .overlay
+                    .lock()
+                    .map_err(|_| EditError::NotSaved("Overlay controls unavailable".into()))?;
+                let previous = control.snapshot().config;
+                if let Err(error) = control.replace_config(overlay) {
+                    drop(control);
+                    let _ = service.save_config_to_disk(&before);
+                    service.record("error", &format!("Backup overlay not saved: {error}"));
+                    return Err(EditError::NotSaved(error));
+                }
+                previous
+            };
+            let (reason, current) = {
+                let mut controller = service.lock_controller();
+                let reason = if controller.snapshot().is_connected {
+                    Refusal::new(
+                        RefusalKind::Connected,
+                        "A stream is active; cannot import a backup while streaming",
+                    )
+                } else if controller.config() != &before {
+                    Refusal::new(
+                        RefusalKind::Conflict,
+                        "Configuration changed concurrently; reload and retry",
+                    )
+                } else {
+                    match apply_full_config(&mut controller, &after, false) {
+                        Ok(()) => {
+                            drop(controller);
+                            service.publish();
+                            service.record("info", "Configuration backup imported");
+                            return Ok((before, after));
+                        }
+                        Err(reason) => reason,
+                    }
+                };
+                (reason, controller.config().clone())
+            };
+            if let Ok(mut control) = service.overlay.lock() {
+                let _ = control.replace_config(previous_overlay);
+            }
+            if let Err(error) = service.save_config_to_disk(&current) {
+                let error =
+                    format!("Backup rejected ({reason}); disk reconciliation failed: {error}");
+                service.record("error", &error);
+                return Err(EditError::NotSaved(error));
+            }
+            Err(EditError::Rejected(reason))
+        })
+        .await
+        .map_err(|e| EditError::NotSaved(format!("configuration writer interrupted: {e}")))?
+    }
+    /// Resets configuration, overlay settings, and secret store to defaults with a fresh
+    /// LAN secret and revokes active LAN sessions. Refuses while a stream is active.
+    pub async fn reset_all(&self) -> Result<(Config, Config, usize), EditError> {
+        let overlay_gate = self
+            .overlay
+            .lock()
+            .map_err(|_| EditError::NotSaved("Overlay controls unavailable".into()))?
+            .write_gate();
+        let service = self.clone();
+        // Lock order: config_write_gate, then overlay write gate.
+        let gate = config_write_gate().lock().await;
+        let _overlay_guard = overlay_gate.lock().await;
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            if service.shutdown.is_cancelled() {
+                return Err(EditError::Rejected(Refusal::new(
+                    RefusalKind::ShuttingDown,
+                    "The service is shutting down",
+                )));
+            }
+            let (before, is_connected) = {
+                let controller = service.lock_controller();
+                (
+                    controller.config().clone(),
+                    controller.snapshot().is_connected,
+                )
+            };
+            if is_connected {
+                return Err(EditError::Rejected(Refusal::new(
+                    RefusalKind::Connected,
+                    "A stream is active; cannot reset while streaming",
+                )));
+            }
+            let after = Config::initial();
+            let secrets_cleared = service.secrets.clear_all().map_err(|error| {
+                service.record("error", &format!("Cannot clear secret store: {error}"));
+                EditError::NotSaved(error.to_string())
+            })?;
+            let persist_in_config = if service.secrets.is_persistent() {
+                match service.secrets.set_secret(
+                    open_delay_core::LAN_SECRET_ACCOUNT,
+                    &after.preferences.lan_secret,
+                ) {
+                    Ok(()) => service.persist_lan_secret_in_config,
+                    Err(error) => {
+                        service.record(
+                            "warning",
+                            &format!(
+                                "Secret store unavailable during reset ({error}); keeping new LAN secret in config.json"
+                            ),
+                        );
+                        true
+                    }
+                }
+            } else {
+                service.persist_lan_secret_in_config
+            };
+            if let Err(error) =
+                save_config_file(service.config_path.as_ref(), &after, persist_in_config)
+            {
+                service.record("error", &format!("Reset configuration not saved: {error}"));
+                if service.secrets.is_persistent() {
+                    let _ = service.secrets.set_secret(
+                        open_delay_core::LAN_SECRET_ACCOUNT,
+                        &before.preferences.lan_secret,
+                    );
+                }
+                return Err(EditError::NotSaved(error.to_string()));
+            }
+            let previous_overlay = {
+                let mut control = service
+                    .overlay
+                    .lock()
+                    .map_err(|_| EditError::NotSaved("Overlay controls unavailable".into()))?;
+                let previous = control.snapshot().config;
+                if let Err(error) = control.reset() {
+                    drop(control);
+                    let _ = service.save_config_to_disk(&before);
+                    if service.secrets.is_persistent() {
+                        let _ = service.secrets.set_secret(
+                            open_delay_core::LAN_SECRET_ACCOUNT,
+                            &before.preferences.lan_secret,
+                        );
+                    }
+                    service.record("error", &format!("Overlay reset failed: {error}"));
+                    return Err(EditError::NotSaved(error));
+                }
+                previous
+            };
+            let (reason, current) = {
+                let mut controller = service.lock_controller();
+                let reason = if controller.snapshot().is_connected {
+                    Refusal::new(
+                        RefusalKind::Connected,
+                        "A stream is active; cannot reset while streaming",
+                    )
+                } else if controller.config() != &before {
+                    Refusal::new(
+                        RefusalKind::Conflict,
+                        "Configuration changed concurrently; reload and retry",
+                    )
+                } else {
+                    match apply_full_config(&mut controller, &after, true) {
+                        Ok(()) => {
+                            drop(controller);
+                            service.lan.revoke_except(&after.preferences.lan_secret);
+                            service.publish();
+                            service.record(
+                                "info",
+                                "Configuration, overlay, and stored secrets reset to defaults",
+                            );
+                            return Ok((before, after, secrets_cleared));
+                        }
+                        Err(reason) => reason,
+                    }
+                };
+                (reason, controller.config().clone())
+            };
+            if let Ok(mut control) = service.overlay.lock() {
+                let _ = control.replace_config(previous_overlay);
+            }
+            if service.secrets.is_persistent() {
+                let _ = service.secrets.set_secret(
+                    open_delay_core::LAN_SECRET_ACCOUNT,
+                    &current.preferences.lan_secret,
+                );
+            }
+            if let Err(error) = service.save_config_to_disk(&current) {
+                let error =
+                    format!("Reset rejected ({reason}); disk reconciliation failed: {error}");
                 service.record("error", &error);
                 return Err(EditError::NotSaved(error));
             }
@@ -842,6 +1197,29 @@ impl Service {
     }
 }
 
+fn default_secret_store(data_dir: &std::path::Path) -> Arc<dyn open_delay_core::SecretStore> {
+    #[cfg(windows)]
+    if data_dir == default_data_dir() {
+        return Arc::new(open_delay_core::WindowsCredentialStore::default());
+    }
+    let _ = data_dir;
+    Arc::new(open_delay_core::MemorySecretStore::default())
+}
+
+fn file_has_valid_lan_secret(path: &std::path::Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    value
+        .get("preferences")
+        .and_then(|prefs| prefs.get("lan_secret"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(open_delay_core::is_valid_lan_secret)
+}
+
 /// Bind both ports before starting work; a collision never opens another app's page.
 pub async fn start(
     config: Config,
@@ -849,7 +1227,11 @@ pub async fn start(
     data_dir: PathBuf,
     ui_dir: PathBuf,
 ) -> Result<RunningService, Error> {
-    start_with_config(config_path, data_dir, ui_dir, |_| (config, None, true)).await
+    let secrets = default_secret_store(&data_dir);
+    start_with_config(config_path, data_dir, ui_dir, secrets, |_, _, _| {
+        (config, None, true)
+    })
+    .await
 }
 
 /// Loads and recovers configuration only after acquiring the data-directory lock.
@@ -860,17 +1242,37 @@ pub async fn start_from_disk(
     api_port: Option<u16>,
     rtmp_port: Option<u16>,
 ) -> Result<RunningService, Error> {
-    start_with_config(config_path, data_dir, ui_dir, |path| {
-        let outcome = Config::load_recovering(path);
-        let mut config = outcome.config;
-        if let Some(port) = api_port {
-            config.preferences.api_port = port;
-        }
-        if let Some(port) = rtmp_port {
-            config.preferences.rtmp_port = port;
-        }
-        (config, outcome.warning, outcome.can_persist)
-    })
+    let secrets = default_secret_store(&data_dir);
+    start_with_secret_store(config_path, data_dir, ui_dir, api_port, rtmp_port, secrets).await
+}
+
+/// Starts the engine from disk using an explicit `SecretStore` (useful for tests).
+pub async fn start_with_secret_store(
+    config_path: PathBuf,
+    data_dir: PathBuf,
+    ui_dir: PathBuf,
+    api_port: Option<u16>,
+    rtmp_port: Option<u16>,
+    secrets: Arc<dyn open_delay_core::SecretStore>,
+) -> Result<RunningService, Error> {
+    start_with_config(
+        config_path,
+        data_dir,
+        ui_dir,
+        secrets,
+        |path, persist_secret, fallback_secret| {
+            let outcome =
+                Config::load_recovering_with_secret(path, persist_secret, fallback_secret);
+            let mut config = outcome.config;
+            if let Some(port) = api_port {
+                config.preferences.api_port = port;
+            }
+            if let Some(port) = rtmp_port {
+                config.preferences.rtmp_port = port;
+            }
+            (config, outcome.warning, outcome.can_persist)
+        },
+    )
     .await
 }
 
@@ -878,7 +1280,8 @@ async fn start_with_config(
     config_path: PathBuf,
     data_dir: PathBuf,
     ui_dir: PathBuf,
-    load: impl FnOnce(&std::path::Path) -> (Config, Option<String>, bool),
+    secrets: Arc<dyn open_delay_core::SecretStore>,
+    load: impl FnOnce(&std::path::Path, bool, Option<&str>) -> (Config, Option<String>, bool),
 ) -> Result<RunningService, Error> {
     std::fs::create_dir_all(&data_dir)?;
     let instance_lock = std::fs::OpenOptions::new()
@@ -891,8 +1294,54 @@ async fn start_with_config(
         .try_lock_exclusive()
         .map_err(|_| "Open-Delay is already using this data directory")?;
     let config_gate = config_write_gate().lock().await;
-    let (mut config, warning, can_persist) = load(&config_path);
+    let had_file_secret = file_has_valid_lan_secret(&config_path);
+    let mut secret_warning: Option<String> = None;
+    let mut fallback_secret = None;
+    if secrets.is_persistent() && !had_file_secret {
+        match secrets.get_secret(open_delay_core::LAN_SECRET_ACCOUNT) {
+            Ok(Some(secret)) if open_delay_core::is_valid_lan_secret(&secret) => {
+                fallback_secret = Some(secret);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                secret_warning = Some(format!(
+                    "Secret store unavailable ({error}); keeping LAN secret in config.json"
+                ));
+            }
+        }
+    }
+    let load_persist_secret = !secrets.is_persistent() || secret_warning.is_some();
+    let (mut config, warning, can_persist) = load(
+        &config_path,
+        load_persist_secret,
+        fallback_secret.as_deref().map(String::as_str),
+    );
     config.validate()?;
+    let persist_lan_secret_in_config = if !secrets.is_persistent() || secret_warning.is_some() {
+        true
+    } else if !had_file_secret
+        && fallback_secret
+            .as_deref()
+            .is_some_and(|secret| secret.as_str() == config.preferences.lan_secret)
+    {
+        false
+    } else if can_persist {
+        // Either migrate the file's secret or persist the newly generated secret.
+        match secrets.set_secret(
+            open_delay_core::LAN_SECRET_ACCOUNT,
+            &config.preferences.lan_secret,
+        ) {
+            Ok(()) => false,
+            Err(error) => {
+                secret_warning = Some(format!(
+                    "Secret store unavailable ({error}); keeping LAN secret in config.json"
+                ));
+                true
+            }
+        }
+    } else {
+        true
+    };
     let orphans = clean_abandoned_history(&data_dir)?;
     let lan_bound = config.preferences.lan_ingest;
     let api = bind_available(std::net::Ipv4Addr::LOCALHOST, config.preferences.api_port).await?;
@@ -908,7 +1357,7 @@ async fn start_with_config(
     config.preferences.rtmp_port = rtmp_addr.port();
     // An unread (or not moved aside) file stays as it is.
     if can_persist {
-        config.save(&config_path)?;
+        save_config_file(&config_path, &config, persist_lan_secret_in_config)?;
     }
     drop(config_gate);
     let diagnostics: Arc<Diagnostics> = Arc::default();
@@ -954,6 +1403,8 @@ async fn start_with_config(
         twitch: Default::default(),
         metrics: Default::default(),
         desktop: Default::default(),
+        secrets,
+        persist_lan_secret_in_config,
     };
     let runtime_path = data_dir.join("runtime.json");
     std::fs::write(
@@ -965,6 +1416,10 @@ async fn start_with_config(
     if let Some(warning) = warning {
         eprintln!("{CONFIG_WARNING_PREFIX}{warning}");
         service.record("warning", &format!("{CONFIG_WARNING_PREFIX}{warning}"));
+    }
+    if let Some(warning) = secret_warning {
+        eprintln!("{warning}");
+        service.record("warning", &warning);
     }
     if let Some(warning) = overlay_warning {
         eprintln!("{warning}");

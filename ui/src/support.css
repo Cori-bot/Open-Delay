@@ -118,3 +118,20 @@ summary{color:var(--text);font-size:13px;cursor:pointer}summary:hover{color:#fff
 @media(min-width:721px){.route-grid{max-height:max(240px,calc(100dvh - 300px));margin:-4px;padding:4px;overflow-y:auto;scrollbar-gutter:stable}}
 @media(max-width:900px){.setup-grid,.lan-layout{grid-template-columns:minmax(0,1fr)}}
 .settings-form .panel>label:first-child{margin-top:0}
+/* Data tab: compact backup and reset panels. */
+.data-grid .panel{display:flex;flex-direction:column;gap:12px;margin:0}
+.data-grid .panel h2,.data-grid .panel p{margin:0}
+.data-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:auto;padding-top:4px}
+.data-feedback{margin:12px 0 0;font-size:13px;line-height:1.45}
+.data-warning{color:var(--warning)}
+.data-grid+.settings-form{margin-top:16px}
+.data-reset-button{border-color:#5c3c39;color:#ffe3df}
+.data-reset-button:hover:not(:disabled){background:#2e1f1d;border-color:#814e4b}
+.data-confirm-reset{background:#3a2220;color:#ffe3df;border-color:#814e4b}
+.data-confirm-reset:hover:not(:disabled){background:#4a2926;border-color:var(--danger)}
+@media(forced-colors:active){
+  .data-reset-button:not(:disabled){border:1px solid ButtonBorder;background:ButtonFace;color:ButtonText}
+  .data-reset-button:disabled,.data-confirm-reset:disabled{border-color:GrayText;background:Canvas;color:GrayText;opacity:1}
+  .data-confirm-reset:not(:disabled){border:2px solid Highlight;background:Highlight;color:HighlightText}
+  .data-warning{color:CanvasText}
+}

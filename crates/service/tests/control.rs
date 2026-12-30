@@ -3,7 +3,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use http_body_util::BodyExt;
-use open_delay_core::{Config, Controller, DiskHistory};
+use open_delay_core::{Config, Controller, DiskHistory, SecretStore};
 use open_delay_service::{api, start, start_from_disk, EditError, Service};
 use std::{
     path::PathBuf,
@@ -53,6 +53,8 @@ fn local_service(dir: &std::path::Path) -> Service {
         twitch: Default::default(),
         metrics: Default::default(),
         desktop: Default::default(),
+        secrets: Arc::new(open_delay_core::MemorySecretStore::default()),
+        persist_lan_secret_in_config: true,
     }
 }
 fn request(path: &str) -> axum::http::request::Builder {
@@ -2672,4 +2674,600 @@ async fn app_after(
     request: axum::http::Request<Body>,
 ) -> axum::response::Response {
     api::router(service.clone()).oneshot(request).await.unwrap()
+}
+
+struct PersistentMockSecretStore {
+    inner: open_delay_core::MemorySecretStore,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl PersistentMockSecretStore {
+    fn new(fail: bool) -> Self {
+        Self {
+            inner: open_delay_core::MemorySecretStore::default(),
+            fail: std::sync::atomic::AtomicBool::new(fail),
+        }
+    }
+}
+
+impl open_delay_core::SecretStore for PersistentMockSecretStore {
+    fn get_secret(
+        &self,
+        account: &str,
+    ) -> Result<Option<open_delay_core::Zeroizing<String>>, open_delay_core::SecretError> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(open_delay_core::SecretError::Unavailable(
+                "mock vault offline".into(),
+            ));
+        }
+        self.inner.get_secret(account)
+    }
+
+    fn set_secret(&self, account: &str, value: &str) -> Result<(), open_delay_core::SecretError> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(open_delay_core::SecretError::Unavailable(
+                "mock vault offline".into(),
+            ));
+        }
+        self.inner.set_secret(account, value)
+    }
+
+    fn delete_secret(&self, account: &str) -> Result<(), open_delay_core::SecretError> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(open_delay_core::SecretError::Unavailable(
+                "mock vault offline".into(),
+            ));
+        }
+        self.inner.delete_secret(account)
+    }
+
+    fn clear_all(&self) -> Result<usize, open_delay_core::SecretError> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(open_delay_core::SecretError::Unavailable(
+                "mock vault offline".into(),
+            ));
+        }
+        self.inner.clear_all()
+    }
+
+    fn is_persistent(&self) -> bool {
+        true
+    }
+}
+
+fn sample_overlay(theme: &str) -> serde_json::Value {
+    serde_json::json!({
+        "theme": theme,
+        "color": "purple",
+        "position": "top-right",
+        "badgeSize": "s",
+        "popupSize": "m",
+        "radius": 64,
+        "text": "",
+        "badge": true,
+        "popup": true,
+        "icon": true,
+        "circleIcon": false,
+        "iconMatchText": false,
+        "hideLive": false,
+        "instantLive": false,
+        "liveGreen": false,
+        "motion": true,
+        "overrideBadgeText": false,
+        "lang": "fr"
+    })
+}
+
+#[tokio::test]
+async fn persistent_secret_store_migrates_reloads_and_regenerates_without_plaintext() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let mut legacy = test_start_config();
+    let legacy_secret = "abcdef0123456789abcdef0123456789".to_owned();
+    legacy.preferences.lan_secret = legacy_secret.clone();
+    legacy.save(&config_path).unwrap();
+
+    let vault = Arc::new(PersistentMockSecretStore::new(false));
+    let running = open_delay_service::start_with_secret_store(
+        config_path.clone(),
+        dir.path().into(),
+        dir.path().into(),
+        Some(0),
+        Some(0),
+        vault.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(!running.service.persist_lan_secret_in_config);
+    assert_eq!(lan_secret_of(&running.service), legacy_secret);
+    assert_eq!(
+        vault
+            .inner
+            .get_secret(open_delay_core::LAN_SECRET_ACCOUNT)
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        legacy_secret
+    );
+    let saved_raw = std::fs::read_to_string(&config_path).unwrap();
+    assert!(!saved_raw.contains("lan_secret"));
+    assert!(!saved_raw.contains(&legacy_secret));
+    running.stop().await;
+
+    // Reloading reads the secret from the vault without rewriting plaintext to config.json.
+    let restarted = open_delay_service::start_with_secret_store(
+        config_path.clone(),
+        dir.path().into(),
+        dir.path().into(),
+        Some(0),
+        Some(0),
+        vault.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(!restarted.service.persist_lan_secret_in_config);
+    assert_eq!(lan_secret_of(&restarted.service), legacy_secret);
+    let saved_raw = std::fs::read_to_string(&config_path).unwrap();
+    assert!(!saved_raw.contains("lan_secret"));
+    assert!(!saved_raw.contains(&legacy_secret));
+
+    // Regeneration updates the vault and keeps config.json free of lan_secret.
+    let app = api::router(restarted.service.clone());
+    let host = format!("127.0.0.1:{}", restarted.api_addr.port());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/lan/regenerate")
+                .method("POST")
+                .header("Host", host)
+                .header("X-OpenDelay-Token", restarted.service.token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let regenerated = lan_secret_of(&restarted.service);
+    assert_ne!(regenerated, legacy_secret);
+    assert_eq!(
+        vault
+            .inner
+            .get_secret(open_delay_core::LAN_SECRET_ACCOUNT)
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        regenerated
+    );
+    let saved_raw = std::fs::read_to_string(&config_path).unwrap();
+    assert!(!saved_raw.contains("lan_secret"));
+    assert!(!saved_raw.contains(&regenerated));
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn persistent_secret_store_failure_falls_back_to_config_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let vault = Arc::new(PersistentMockSecretStore::new(true));
+    let running = open_delay_service::start_with_secret_store(
+        config_path.clone(),
+        dir.path().into(),
+        dir.path().into(),
+        Some(0),
+        Some(0),
+        vault,
+    )
+    .await
+    .unwrap();
+    assert!(running.service.persist_lan_secret_in_config);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        saved["preferences"]["lan_secret"].as_str(),
+        Some(lan_secret_of(&running.service).as_str())
+    );
+    let logged = messages(&running.service.diagnostics);
+    assert!(
+        logged
+            .iter()
+            .any(|m| m.starts_with("warning") && m.contains("Secret store unavailable")),
+        "{logged:?}"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn backup_export_import_and_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+    let initial_secret = lan_secret_of(&service);
+
+    // Export requires auth.
+    let unauth = app
+        .clone()
+        .oneshot(
+            request("/api/v1/backup/export")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Configure custom preferences, route, and overlay before exporting.
+    let mut prefs = api_preferences(&service.lock_controller().config().preferences);
+    prefs["language"] = "en".into();
+    prefs["buffer_ms"] = 30_000.into();
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        "/api/v1/preferences",
+        JSON,
+        &prefs.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let extra_route = serde_json::json!({
+        "id": "custom_b",
+        "name": "Custom B",
+        "platform": "custom",
+        "local_app": "custom_b",
+        "upstream_url": "rtmps://example.com/app",
+        "enabled": false,
+        "include_in_group": true
+    });
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        "/api/v1/routes",
+        JSON,
+        &extra_route.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        "/api/v1/overlay-control",
+        JSON,
+        &sample_overlay("studio").to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(
+            authenticated("/api/v1/backup/export")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let exported_text = body_text(response).await;
+    assert!(!exported_text.contains("lan_secret"));
+    assert!(!exported_text.contains(&initial_secret));
+    let exported: serde_json::Value = serde_json::from_str(&exported_text).unwrap();
+    assert_eq!(exported["schema_version"], 1);
+    assert_eq!(exported["app"], "Open-Delay");
+    assert_eq!(exported["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(exported["overlay"]["theme"], "studio");
+
+    // Mutate state so we can confirm invalid imports change nothing and valid import restores.
+    let mut changed_prefs = api_preferences(&service.lock_controller().config().preferences);
+    changed_prefs["language"] = "fr".into();
+    changed_prefs["buffer_ms"] = 10_000.into();
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        "/api/v1/preferences",
+        JSON,
+        &changed_prefs.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(&app, "DELETE", "/api/v1/routes/custom_b", None, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        "/api/v1/overlay-control",
+        JSON,
+        &sample_overlay("minimal").to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mutated_config = service.lock_controller().config().clone();
+    let mutated_overlay = service.overlay.lock().unwrap().snapshot().config;
+
+    // Invalid schema version -> 422.
+    let mut bad_schema = exported.clone();
+    bad_schema["schema_version"] = 2.into();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/backup/import",
+        JSON,
+        &bad_schema.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert_eq!(value["reason"], "invalid_backup");
+
+    // Invalid app -> 422.
+    let mut bad_app = exported.clone();
+    bad_app["app"] = "Other".into();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/backup/import",
+        JSON,
+        &bad_app.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert_eq!(value["reason"], "invalid_backup");
+
+    // Invalid SEC7 route -> 422.
+    let mut bad_route = exported.clone();
+    bad_route["routes"][0]["upstream_url"] =
+        "rtmp://example.com/app/live_123456789_AbCdEfGhIjKlMnOpQrStUv".into();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/backup/import",
+        JSON,
+        &bad_route.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert_eq!(value["reason"], "invalid_backup");
+
+    // Invalid overlay -> 422.
+    let mut bad_overlay = exported.clone();
+    bad_overlay["overlay"]["theme"] = "not-a-theme".into();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/backup/import",
+        JSON,
+        &bad_overlay.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert_eq!(value["reason"], "invalid_backup");
+
+    // Invalid preferences -> 422.
+    let mut bad_prefs = exported.clone();
+    bad_prefs["preferences"]["language"] = "zz".into();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/backup/import",
+        JSON,
+        &bad_prefs.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert_eq!(value["reason"], "invalid_backup");
+
+    // Missing twitch route -> 422.
+    let mut no_twitch = exported.clone();
+    no_twitch["routes"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|r| r["id"] != "twitch");
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/backup/import",
+        JSON,
+        &no_twitch.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    assert_eq!(value["reason"], "invalid_backup");
+
+    // Unknown top-level field -> 400.
+    let mut unknown_top = exported.clone();
+    unknown_top["extra"] = true.into();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/backup/import",
+        JSON,
+        &unknown_top.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["reason"], "invalid_body");
+
+    // Verify none of the failed imports modified config or overlay.
+    assert_eq!(service.lock_controller().config(), &mutated_config);
+    assert_eq!(
+        service.overlay.lock().unwrap().snapshot().config,
+        mutated_overlay
+    );
+
+    // Active stream rejects import with 409.
+    let generation = service.lock_controller().connect("twitch").unwrap();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/backup/import",
+        JSON,
+        &exported.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["reason"], "stream_active");
+    assert_eq!(service.lock_controller().config(), &mutated_config);
+    service
+        .lock_controller()
+        .disconnect("twitch", generation)
+        .unwrap();
+
+    // Valid import restores preferences, routes, and overlay while preserving lan_secret.
+    let mut published = service.events.subscribe();
+    let mut with_fake_secret = exported.clone();
+    with_fake_secret["preferences"]["lan_secret"] = "0123456789abcdef0123456789abcdef".into();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/backup/import",
+        JSON,
+        &with_fake_secret.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["success"], true);
+    assert_eq!(value["restart_required"], false);
+    assert_eq!(lan_secret_of(&service), initial_secret);
+    assert_eq!(
+        service.lock_controller().config().preferences.language,
+        "en"
+    );
+    assert_eq!(
+        service.lock_controller().config().preferences.buffer_ms,
+        30_000
+    );
+    assert!(service
+        .lock_controller()
+        .config()
+        .routes
+        .iter()
+        .any(|r| r.id == "custom_b"));
+    assert_eq!(
+        service
+            .overlay
+            .lock()
+            .unwrap()
+            .snapshot()
+            .config
+            .unwrap()
+            .theme,
+        "studio"
+    );
+    let event = published.try_recv().expect("SSE event published on import");
+    assert!(!event.contains(&initial_secret) && !event.contains("lan_secret"));
+
+    // Changing disk_bytes reports restart_required = true.
+    let mut needs_restart = exported;
+    needs_restart["preferences"]["disk_bytes"] = (4 * 1024 * 1024 * 1024_u64).into();
+    let (status, _, value) = send(
+        &app,
+        "POST",
+        "/api/v1/backup/import",
+        JSON,
+        &needs_restart.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["restart_required"], true);
+}
+
+#[tokio::test]
+async fn reset_clears_secrets_restores_defaults_and_refuses_active_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(PersistentMockSecretStore::new(false));
+    let mut service = local_service(dir.path());
+    service.secrets = vault.clone();
+    service.persist_lan_secret_in_config = false;
+    let old_secret = lan_secret_of(&service);
+    open_delay_core::SecretStore::set_secret(
+        vault.as_ref(),
+        open_delay_core::LAN_SECRET_ACCOUNT,
+        &old_secret,
+    )
+    .unwrap();
+    open_delay_core::SecretStore::set_secret(vault.as_ref(), "extra-key", "extra-value").unwrap();
+    let lan_admission = service.lan.admission(&old_secret);
+    let app = api::router(service.clone());
+
+    // Change preferences, add custom route, save overlay.
+    let mut prefs = api_preferences(&service.lock_controller().config().preferences);
+    prefs["language"] = "en".into();
+    prefs["api_port"] = 49999.into();
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        "/api/v1/preferences",
+        JSON,
+        &prefs.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        "/api/v1/overlay-control",
+        JSON,
+        &sample_overlay("studio").to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(dir.path().join("overlay.json").exists());
+
+    // Auth check.
+    let unauth = app
+        .clone()
+        .oneshot(
+            request("/api/v1/reset")
+                .method("POST")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Active stream rejects reset with 409 without touching secrets or overlay.
+    let generation = service.lock_controller().connect("twitch").unwrap();
+    let (status, _, value) = send(&app, "POST", "/api/v1/reset", None, "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["reason"], "stream_active");
+    assert!(dir.path().join("overlay.json").exists());
+    assert!(vault.inner.get_secret("extra-key").unwrap().is_some());
+    assert!(!lan_admission.is_cancelled());
+    service
+        .lock_controller()
+        .disconnect("twitch", generation)
+        .unwrap();
+
+    // Reset succeeds, clears secrets, stores a fresh LAN secret, deletes overlay.json, revokes LAN.
+    let mut published = service.events.subscribe();
+    let (status, _, value) = send(&app, "POST", "/api/v1/reset", JSON, "{}").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["success"], true);
+    assert_eq!(value["restart_required"], true);
+    assert_eq!(value["secrets_cleared"], 2);
+    assert!(vault.inner.get_secret("extra-key").unwrap().is_none());
+    let new_secret = lan_secret_of(&service);
+    assert_ne!(new_secret, old_secret);
+    assert_eq!(
+        vault
+            .inner
+            .get_secret(open_delay_core::LAN_SECRET_ACCOUNT)
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        new_secret
+    );
+    assert!(lan_admission.is_cancelled());
+    assert!(!dir.path().join("overlay.json").exists());
+    assert!(service.overlay.lock().unwrap().snapshot().config.is_none());
+    let saved_raw = std::fs::read_to_string(dir.path().join("config.json")).unwrap();
+    assert!(!saved_raw.contains("lan_secret"));
+    assert!(!saved_raw.contains(&new_secret));
+    let expected = Config::initial();
+    let current = service.lock_controller().config().clone();
+    assert_eq!(current.routes, expected.routes);
+    assert_eq!(
+        open_delay_service::public_preferences(&current.preferences),
+        open_delay_service::public_preferences(&expected.preferences)
+    );
+    let event = published.try_recv().expect("SSE event published on reset");
+    assert!(!event.contains(&new_secret) && !event.contains("lan_secret"));
 }

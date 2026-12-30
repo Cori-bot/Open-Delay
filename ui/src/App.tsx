@@ -1,8 +1,8 @@
 import { Fragment, lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { MotionConfig } from 'motion/react';
 import { listen } from '@tauri-apps/api/event';
-import type { CSSProperties, FormEvent, ReactNode, Ref } from 'react';
-import { api, applyDesktopPreferences, editPreferences, isDesktop, openStreamDeckPluginDownload, retryService, streamDeckReleasesUrl } from './api';
+import type { ChangeEvent, CSSProperties, FormEvent, ReactNode, Ref } from 'react';
+import { api, ApiError, apiErrorReasons, applyDesktopPreferences, editPreferences, isDesktop, openStreamDeckPluginDownload, retryService, streamDeckReleasesUrl } from './api';
 import { useEngine } from './useEngine';
 import { EngineResources, TwitchIngestPicker } from './components/Resources';
 import { useUpdates } from './useUpdates';
@@ -16,6 +16,7 @@ import { SetupProgress } from './components/SetupProgress';
 import { SelectField } from './components/SelectField';
 import { mergeSavedPreferences } from './preferences';
 import { bufferOptions, describeError, isChosenDelay, rebasePreferences, routeStateKey, uniqueRouteIdentity } from './engineLogic';
+import type { Problem } from './engineLogic';
 import { delayCommand, liveStateLabel, summarizeLive } from './liveControl';
 import { AppIcon as Icon } from './components/AppIcon';
 import { CutControls } from './components/CutControls';
@@ -322,23 +323,186 @@ function LanSetup({ engine, t, choice, setChoice, restartPending, setRestartPend
   const urls = lanWanted ? engine.routes.filter(route => route.enabled).map(route => { const list = lan.info?.enabled ? lan.info.routes.find(item => item.id === route.id)?.urls : undefined; return { route, url: list?.length ? list[Math.min(choice, list.length - 1)] : undefined }; }).filter(item => item.url) : [];
   return <div className="lan-layout"><LanPanel t={t} lan={lan} selected={choice} select={setChoice} control={control} notice={notice} off={lanWanted ? undefined : off}/>{urls.length > 0 && <Panel className="lan-routes" title={t('Adresses LAN des destinations', 'Destination LAN addresses')}><p>{t('À coller comme serveur dans l’OBS de l’autre PC. Clé de stream inchangée.', 'Paste as the server in OBS on the other PC. Stream key unchanged.')}</p><div className="lan-route-list">{urls.map(({ route, url }) => <div className="route-lan" key={route.id}><span>{route.name}</span><Copy value={url ?? ''} t={t}/></div>)}</div></Panel>}</div>;
 }
-const settingsTabs = ['general', 'shortcuts', 'network', 'updates'] as const;
+const settingsTabs = ['general', 'shortcuts', 'network', 'data', 'updates'] as const;
 const portKeys = ['rtmp_port', 'api_port'] as const;
 const validPort = (value: number) => Number.isInteger(value) && value >= 0 && value <= 65535;
+const MAX_BACKUP_BYTES = 1048576;
+type BilingualFeedback = { kind: 'status' | 'error'; fr: string; en: string };
+function describeDataError(cause: unknown): Problem {
+  if (cause instanceof ApiError && cause.reason && Object.hasOwn(apiErrorReasons, cause.reason)) {
+    const entry = apiErrorReasons[cause.reason];
+    return { fr: `Requête refusée : ${entry.fr}.`, en: `Request refused: ${entry.en}.`, severity: 2 };
+  }
+  return describeError(cause);
+}
+function downloadJsonFile(filename: string, payload: unknown) {
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+async function syncEngineAfterChange(engine: Engine, restartRequired: boolean, apiPort: number, rtmpPort: number) {
+  const failures = await applyDesktopPreferences();
+  if (restartRequired && isDesktop()) {
+    await retryService(apiPort, rtmpPort);
+    await engine.reconnect();
+  } else {
+    await engine.refresh();
+  }
+  return failures;
+}
+function DataPanel({ engine, t, onApplied }: { engine: Engine; t: Translate; onApplied: (next?: Preferences) => void }) {
+  const streaming = !!engine.status?.is_connected;
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState<'export' | 'import' | 'reset' | null>(null);
+  const [feedback, setFeedback] = useState<BilingualFeedback | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetError, setResetError] = useState<{ fr: string; en: string } | null>(null);
+  const handleExport = async () => {
+    if (busy) return;
+    setBusy('export');
+    setFeedback(null);
+    try {
+      const backup = await api.exportBackup();
+      downloadJsonFile('open-delay-settings.json', backup);
+      setFeedback({ kind: 'status', fr: 'Sauvegarde exportée (open-delay-settings.json).', en: 'Backup exported (open-delay-settings.json).' });
+    } catch (cause) {
+      const problem = describeDataError(cause);
+      setFeedback({ kind: 'error', fr: problem.fr, en: problem.en });
+    } finally {
+      setBusy(null);
+    }
+  };
+  const handleImport = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || busy || streaming) return;
+    if (file.size > MAX_BACKUP_BYTES) {
+      setFeedback({ kind: 'error', fr: 'Fichier trop volumineux (1 Mo max).', en: 'File is too large (1 MB max).' });
+      return;
+    }
+    let payload: unknown;
+    try {
+      payload = JSON.parse(await file.text());
+    } catch {
+      setFeedback({ kind: 'error', fr: 'Fichier JSON invalide.', en: 'Invalid JSON file.' });
+      return;
+    }
+    setBusy('import');
+    setFeedback(null);
+    let applied = false;
+    try {
+      const result = await api.importBackup(payload);
+      applied = true;
+      onApplied(result.preferences);
+      const failures = await syncEngineAfterChange(engine, result.restart_required, result.preferences.api_port, result.preferences.rtmp_port);
+      if (failures.length) {
+        setFeedback({ kind: 'status', fr: failures.map(item => item.fr).join(' · '), en: failures.map(item => item.en).join(' · ') });
+      } else if (result.restart_required && !isDesktop()) {
+        setFeedback({ kind: 'status', fr: 'Sauvegarde importée. Redémarrez le moteur pour appliquer le réseau et le stockage.', en: 'Backup imported. Restart the engine to apply network and storage changes.' });
+      } else {
+        setFeedback({ kind: 'status', fr: 'Sauvegarde importée.', en: 'Backup imported.' });
+      }
+    } catch (cause) {
+      const problem = describeDataError(cause);
+      engine.setError(problem);
+      setFeedback({
+        kind: 'error',
+        fr: applied ? `Sauvegarde importée. Vérifiez son application. (${problem.fr})` : problem.fr,
+        en: applied ? `Backup imported. Check that it was applied. (${problem.en})` : problem.en,
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+  const handleReset = async () => {
+    if (busy || streaming) return;
+    setBusy('reset');
+    setResetError(null);
+    setFeedback(null);
+    let applied = false;
+    try {
+      const result = await api.resetAll();
+      applied = true;
+      onApplied();
+      const failures = await syncEngineAfterChange(engine, result.restart_required, 0, 0);
+      setConfirmReset(false);
+      const count = result.secrets_cleared;
+      const baseFr = count > 0 ? `Open-Delay réinitialisé (${count} secret(s) réseau effacé(s)).` : 'Open-Delay réinitialisé.';
+      const baseEn = count > 0 ? `Open-Delay reset (${count} network secret(s) cleared).` : 'Open-Delay reset.';
+      if (failures.length) {
+        setFeedback({ kind: 'status', fr: `${baseFr} ${failures.map(item => item.fr).join(' · ')}`, en: `${baseEn} ${failures.map(item => item.en).join(' · ')}` });
+      } else if (result.restart_required && !isDesktop()) {
+        setFeedback({ kind: 'status', fr: `${baseFr} Redémarrez le moteur pour appliquer la réinitialisation.`, en: `${baseEn} Restart the engine to apply the reset.` });
+      } else {
+        setFeedback({ kind: 'status', fr: baseFr, en: baseEn });
+      }
+    } catch (cause) {
+      const problem = describeDataError(cause);
+      engine.setError(problem);
+      if (applied) {
+        setConfirmReset(false);
+        setFeedback({ kind: 'error', fr: `Open-Delay réinitialisé. Vérifiez son application. (${problem.fr})`, en: `Open-Delay reset. Check that it was applied. (${problem.en})` });
+      } else {
+        setResetError(problem);
+        setFeedback({ kind: 'error', fr: problem.fr, en: problem.en });
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+  return <>
+    <div className="two-columns data-grid">
+      <Panel title={t('Sauvegarde des réglages', 'Settings backup')}>
+        <p>{t('Exportez ou restaurez vos préférences, vos destinations et votre overlay. Sans clé de stream ni secret réseau.', 'Export or restore your preferences, destinations and overlay. No stream keys or network secrets included.')}</p>
+        <div className="data-actions">
+          <button type="button" className="button primary" disabled={!!busy} onClick={() => void handleExport()}><Icon name="download" size={16}/>{busy === 'export' ? t('Export…', 'Exporting…') : t('Exporter', 'Export')}</button>
+          <button type="button" className="button secondary" disabled={streaming || !!busy} onClick={() => fileInput.current?.click()}>{busy === 'import' ? t('Import…', 'Importing…') : t('Importer', 'Import')}</button>
+          <input ref={fileInput} type="file" accept="application/json,.json" hidden onChange={event => void handleImport(event)}/>
+        </div>
+      </Panel>
+      <Panel title={t('Réinitialisation', 'Reset')}>
+        <p>{t('Supprime les réglages, les destinations, l’overlay et les secrets réseau. Vos clés dans OBS ne sont pas touchées.', 'Clears settings, destinations, overlay and network secrets. Your keys in OBS are untouched.')}</p>
+        <div className="data-actions">
+          <button type="button" className="button secondary data-reset-button" disabled={streaming || !!busy} onClick={() => { setResetError(null); setConfirmReset(true); }}>{t('Réinitialiser Open-Delay', 'Reset Open-Delay')}</button>
+        </div>
+      </Panel>
+    </div>
+    {streaming && <p className="data-feedback data-warning" role="status">{t('Arrêtez le stream pour importer une sauvegarde ou réinitialiser Open-Delay.', 'Stop streaming to import a backup or reset Open-Delay.')}</p>}
+    {feedback && <p className={feedback.kind === 'error' ? 'data-feedback field-error' : 'data-feedback muted'} role={feedback.kind === 'error' ? 'alert' : 'status'}>{t(feedback.fr, feedback.en)}</p>}
+    {confirmReset && <Dialog closeLabel={t('Fermer', 'Close')} title={t('Réinitialiser Open-Delay ?', 'Reset Open-Delay?')} close={() => setConfirmReset(false)} dismissible={busy !== 'reset'} footer={<div className="dialog-actions"><button type="button" className="button quiet" disabled={busy === 'reset'} onClick={() => setConfirmReset(false)}>{t('Annuler', 'Cancel')}</button><button type="button" className="button data-confirm-reset" disabled={busy === 'reset'} onClick={() => void handleReset()}>{busy === 'reset' ? t('Réinitialisation…', 'Resetting…') : t('Réinitialiser', 'Reset')}</button></div>}>
+      <p>{t('Toutes vos préférences, vos destinations, la configuration de l’overlay et les secrets réseau seront supprimés. Les clés de stream enregistrées dans OBS ne sont pas touchées. Cette action est irréversible.', 'All your preferences, destinations, overlay settings and network secrets will be deleted. Stream keys stored in OBS are untouched. This action cannot be undone.')}</p>
+      {resetError && <p role="alert" className="field-error">{t(resetError.fr, resetError.en)}</p>}
+    </Dialog>}
+  </>;
+}
 function Settings({ engine, t, tab, setTab, onDirtyChange, updateAvailable, updatesPanel }: { engine: Engine; t: Translate; tab?: string; setTab: (tab: string) => void; onDirtyChange: (dirty: boolean) => void; updateAvailable: boolean; updatesPanel: ReactNode }) {
   const current = pick(settingsTabs, tab);
-  const heading = <Title title={t('Paramètres', 'Settings')}><SubTabs prefix="settings" label={t('Sections des paramètres', 'Settings sections')} value={current} onChange={setTab} tabs={[{ id: 'general', label: t('Général', 'General') }, { id: 'shortcuts', label: t('Raccourcis', 'Shortcuts') }, { id: 'network', label: t('Réseau et stockage', 'Network & storage') }, { id: 'updates', label: t('Mises à jour', 'Updates'), badge: updateAvailable ? <span className="update-nav-badge">{t('MAJ', 'NEW')}</span> : undefined }]}/></Title>;
+  const heading = <Title title={t('Paramètres', 'Settings')}><SubTabs prefix="settings" label={t('Sections des paramètres', 'Settings sections')} value={current} onChange={setTab} tabs={[{ id: 'general', label: t('Général', 'General') }, { id: 'shortcuts', label: t('Raccourcis', 'Shortcuts') }, { id: 'network', label: t('Réseau et stockage', 'Network & storage') }, { id: 'data', label: t('Données', 'Data') }, { id: 'updates', label: t('Mises à jour', 'Updates'), badge: updateAvailable ? <span className="update-nav-badge">{t('MAJ', 'NEW')}</span> : undefined }]}/></Title>;
   const [draft, setDraft] = useState<Preferences | null>(null);
   const [savedDraft, setSavedDraft] = useState<Preferences | null>(null);
   const editRevision = useRef(0);
+  const replaceDraft = useRef(false);
   const base = useRef<Preferences | null>(null);
   const [saving, setSaving] = useState(false); const [notice, setNotice] = useState('');
   useEffect(() => {
     const current = engine.preferences; if (!current) return;
     // Fields changed elsewhere (language switch, another window) follow the engine unless edited here.
     const previous = base.current; base.current = current;
-    setDraft(old => old && previous ? rebasePreferences(previous, old, current) : current); setSavedDraft(current);
+    if (replaceDraft.current) { replaceDraft.current = false; setDraft(current); }
+    else setDraft(old => old && previous ? rebasePreferences(previous, old, current) : current);
+    setSavedDraft(current);
   }, [engine.preferences]);
+  const applyExternalPreferences = (next?: Preferences) => {
+    setNotice('');
+    if (next) { replaceDraft.current = false; base.current = next; setDraft(next); setSavedDraft(next); }
+    else replaceDraft.current = true;
+  };
   const dirty = !!draft && !!savedDraft && JSON.stringify(draft) !== JSON.stringify(savedDraft);
   useEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
   if (!draft) return <>{heading}<TabPanel prefix="settings" value={current}>{current === 'updates' ? updatesPanel : <Panel><p>{t('Connexion au moteur requise pour lire les réglages.', 'Connect to the engine to load preferences.')}</p></Panel>}</TabPanel></>;
@@ -366,13 +530,7 @@ function Settings({ engine, t, tab, setTab, onDirtyChange, updateAvailable, upda
       base.current = next;
       setSavedDraft(next);
       setDraft(current => mergeSavedPreferences(current, draft, next, revision !== editRevision.current));
-      const failures = await applyDesktopPreferences();
-      if (result.restart_required && isDesktop()) {
-        await retryService(next.api_port, next.rtmp_port);
-        await engine.reconnect();
-      } else {
-        await engine.refresh();
-      }
+      const failures = await syncEngineAfterChange(engine, result.restart_required, next.api_port, next.rtmp_port);
       setNotice(failures.length ? failures.map(item => t(item.fr, item.en)).join(' · ') : result.restart_required && !isDesktop()
         ? t('Réglages enregistrés. Redémarrez le moteur pour appliquer le réseau et le stockage.', 'Settings saved. Restart the engine to apply network and storage changes.')
         : t('Réglages enregistrés.', 'Settings saved.'));
@@ -385,12 +543,13 @@ function Settings({ engine, t, tab, setTab, onDirtyChange, updateAvailable, upda
       setSaving(false);
     }
   };
-  return <>{heading}<TabPanel prefix="settings" value={current}>{current === 'updates' && updatesPanel}<form className="settings-form" onSubmit={event => void save(event)}>
+  const showPreferencesForm = current !== 'updates' && current !== 'data';
+  return <>{heading}<TabPanel prefix="settings" value={current}>{current === 'updates' && updatesPanel}{current === 'data' && <DataPanel engine={engine} t={t} onApplied={applyExternalPreferences}/>}{(showPreferencesForm || dirty || !!notice) && <form className="settings-form" onSubmit={event => void save(event)}>
     {current === 'general' && <Panel><Toggle label={t('Lancer avec Windows', 'Start with Windows')} detail={t('L’application démarre sans lancer de stream.', 'Starting the app never starts a stream.')} checked={draft.startup} change={value => change({ startup: value })}/><Toggle label={t('Quitter à la fermeture de la fenêtre', 'Quit when closing the window')} detail={t('Désactivé : garder le moteur dans la zone de notification.', 'Off: keep the engine running in the system tray.')} checked={draft.quit_on_close} change={value => change({ quit_on_close: value })}/><label>{t('Historique Instant par défaut', 'Default Instant history')}<SelectField label={t('Historique Instant par défaut', 'Default Instant history')} value={draft.buffer_ms} onChange={value => change({ buffer_ms: Number(value) })} options={bufferOptions(draft.buffer_ms)}/></label></Panel>}
     {current === 'shortcuts' && <Panel><p className="muted">{t('Globaux dans l’application de bureau ; dans le dock OBS, seulement quand il a le focus.', 'Global in the desktop app; in the OBS dock, only while it has focus.')}</p><div className="hotkey-grid">{([['start_delay', t('Activer le délai', 'Enable delay')], ['go_live', t('Revenir au direct', 'Go live')], ['toggle_overlay', t('Afficher / masquer l’overlay', 'Show / hide overlay')], ['custom_delay', t('Délai personnalisé', 'Custom delay')], ['dump', t('Couper le différé', 'Cut the delayed output')], ['panic', t('Panique (direct immédiat)', 'Panic (live now)')]] as const).map(([key, label]) => <label className="hotkey-row" key={key}><span>{label}</span><input value={draft.hotkeys[key] ?? ''} placeholder={t('Non attribué', 'Not assigned')} readOnly aria-label={label} onKeyDown={event => { if (event.key === 'Tab') return; event.preventDefault(); if (event.key === 'Escape') return event.currentTarget.blur(); if (['Backspace','Delete'].includes(event.key)) return change({ hotkeys: { ...draft.hotkeys, [key]: null } }); if (['Control','Alt','Shift','Meta'].includes(event.key)) return; if (!(event.ctrlKey || event.altKey || event.metaKey || /^F\d{1,2}$/.test(event.key))) return setNotice(t('Utilisez un modificateur ou une touche F.', 'Use a modifier or a function key.')); const combo = [event.ctrlKey ? 'Ctrl' : '', event.altKey ? 'Alt' : '', event.shiftKey ? 'Shift' : '', event.metaKey ? 'Meta' : '', event.key.length === 1 ? event.key.toUpperCase() : event.key].filter(Boolean).join('+'); if (Object.entries(draft.hotkeys).some(([action, binding]) => action !== key && binding === combo)) return setNotice(t('Ce raccourci est déjà attribué.', 'This shortcut is already assigned.')); change({ hotkeys: { ...draft.hotkeys, [key]: combo } }); }}/><button type="button" className="text-button" onClick={() => change({ hotkeys: { ...draft.hotkeys, [key]: null } })}>{t('Effacer', 'Clear')}</button></label>)}</div><div className="form-columns"><label>{t('Durée du raccourci personnalisé', 'Custom shortcut delay')}<SecondsField min={1} max={600} value={draft.hotkeys.custom_delay_ms / 1000} change={value => change({ hotkeys: { ...draft.hotkeys, custom_delay_ms: value * 1000 } })}/></label><label>{t('Durée coupée par « Couper » et son raccourci', 'Length cut by “Cut” and its shortcut')}<SecondsField min={1} max={600} value={draft.hotkeys.dump_seconds ?? 5} change={value => change({ hotkeys: { ...draft.hotkeys, dump_seconds: value } })}/></label></div></Panel>}
     {current === 'network' && <Panel><label>{t('Budget disque global', 'Global disk budget')}<SelectField label={t('Budget disque global', 'Global disk budget')} disabled={!!engine.status?.is_connected} value={draft.disk_bytes} onChange={value => change({ disk_bytes: Number(value) })} options={[1,2,4,8,16,32].map(value => ({ value: String(value * 1073741824), label: `${value} GiB` }))}/><small>{t('Partagé entre toutes les routes. Modifiable hors streaming.', 'Shared by all routes. Editable while not streaming.')}</small></label><div className="form-columns"><label>{t('Port d’entrée RTMP', 'RTMP input port')}<small>{t('0 = attribution automatique d’un port libre.', '0 = automatically allocate a free port.')}</small><input id="settings-rtmp_port" type="number" min="0" max="65535" aria-invalid={!validPort(draft.rtmp_port) || undefined} disabled={!!engine.status?.is_connected} value={draft.rtmp_port} onChange={event => change({ rtmp_port: Number(event.target.value) })}/></label><label>{t('Port API / dock / overlay', 'API / dock / overlay port')}<small>{t('0 = attribution automatique. Les URLs seront mises à jour.', '0 = automatic allocation. URLs will be updated.')}</small><input id="settings-api_port" type="number" min="0" max="65535" aria-invalid={!validPort(draft.api_port) || undefined} disabled={!!engine.status?.is_connected} value={draft.api_port} onChange={event => change({ api_port: Number(event.target.value) })}/></label></div></Panel>}
-    {(current !== 'updates' || dirty || !!notice) && <div className="save-bar"><span role="status">{notice}</span><button type="button" className="text-button" disabled={saving} onClick={() => { base.current = engine.preferences; setDraft(engine.preferences); setSavedDraft(engine.preferences); setNotice(''); }}>{t('Recharger les réglages', 'Reload settings')}</button><button className="button primary" disabled={saving}>{saving ? t('Enregistrement…', 'Saving…') : t('Enregistrer les réglages', 'Save settings')}<Icon name="check" size={16}/></button></div>}
-  </form></TabPanel></>;
+    <div className="save-bar"><span role="status">{notice}</span><button type="button" className="text-button" disabled={saving} onClick={() => { base.current = engine.preferences; setDraft(engine.preferences); setSavedDraft(engine.preferences); setNotice(''); }}>{t('Recharger les réglages', 'Reload settings')}</button><button className="button primary" disabled={saving}>{saving ? t('Enregistrement…', 'Saving…') : t('Enregistrer les réglages', 'Save settings')}<Icon name="check" size={16}/></button></div>
+  </form>}</TabPanel></>;
 }
 const helpTabs = ['status', 'faq', 'logs'] as const;
 /** "il y a 4 s" / "4 s ago" from the time the last engine status arrived. */

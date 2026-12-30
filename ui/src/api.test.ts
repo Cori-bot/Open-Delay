@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { defaultOverlay } from './overlay';
 import { defaultPreferences } from './types';
 function status(sequence: number) { return { sequence, mode: 'instant', effective_mode: 'live', is_connected: false, desired_delay_ms: 0, effective_delay_ms: 0, transition_in_progress: false, overlay_hidden: false, routes: [], preferences: defaultPreferences }; }
 beforeEach(() => { vi.resetModules(); vi.stubGlobal('window', {}); vi.stubGlobal('location', { origin: 'http://127.0.0.1:49871' }); });
@@ -115,5 +116,56 @@ describe('engine API', () => {
     const { statusEvents } = await import('./api'); const receive = vi.fn();
     await expect(statusEvents(new AbortController().signal, receive)).rejects.toThrow('Invalid status response');
     expect(receive).not.toHaveBeenCalled();
+  });
+  it('exports a settings backup with GET and the session token header', async () => {
+    const route = { id: 'twitch', name: 'Twitch', platform: 'twitch', local_app: 'twitch', upstream_url: 'rtmps://ingest.global-contribute.live-video.net/app', enabled: true, include_in_group: true };
+    const backup = { schema_version: 1, app: 'Open-Delay', version: '0.2.0', preferences: defaultPreferences, routes: [route], overlay: defaultOverlay };
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'test-token' })).mockResolvedValueOnce(response(backup));
+    vi.stubGlobal('fetch', fetcher);
+    const { api } = await import('./api');
+    expect(await api.exportBackup()).toEqual(backup);
+    expect(fetcher.mock.calls[1][0]).toBe('http://127.0.0.1:49871/api/v1/backup/export');
+    expect(fetcher.mock.calls[1][1].method).toBe('GET');
+    expect(fetcher.mock.calls[1][1].headers['X-OpenDelay-Token']).toBe('test-token');
+  });
+  it('rejects malformed backup export payloads', async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'test-token' })).mockResolvedValueOnce(response({ schema_version: 2, app: 'Open-Delay', version: '0.2.0', preferences: defaultPreferences, routes: [], overlay: null }));
+    vi.stubGlobal('fetch', fetcher);
+    const { api } = await import('./api');
+    await expect(api.exportBackup()).rejects.toThrow('Invalid backup response');
+  });
+  it('imports a settings backup with POST, token header and parses the response', async () => {
+    const route = { id: 'youtube', name: 'YouTube', platform: 'youtube', local_app: 'youtube', upstream_url: 'rtmps://a.rtmps.youtube.com:443/live2', enabled: true, include_in_group: true };
+    const payload = { schema_version: 1, app: 'Open-Delay', version: '0.2.0', preferences: defaultPreferences, routes: [route], overlay: null };
+    const result = { success: true, restart_required: true, preferences: defaultPreferences, routes: [route] };
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'test-token' })).mockResolvedValueOnce(response(result));
+    vi.stubGlobal('fetch', fetcher);
+    const { api } = await import('./api');
+    expect(await api.importBackup(payload)).toEqual(result);
+    expect(fetcher.mock.calls[1][0]).toBe('http://127.0.0.1:49871/api/v1/backup/import');
+    expect(fetcher.mock.calls[1][1].method).toBe('POST');
+    expect(fetcher.mock.calls[1][1].headers['X-OpenDelay-Token']).toBe('test-token');
+    expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual(payload);
+  });
+  it('translates invalid_backup 422 responses when importing a backup', async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'test-token' })).mockResolvedValueOnce(response({ reason: 'invalid_backup', message: 'bad schema' }, 422));
+    vi.stubGlobal('fetch', fetcher);
+    const { api } = await import('./api');
+    await expect(api.importBackup({ schema_version: 99 })).rejects.toMatchObject({
+      status: 422,
+      reason: 'invalid_backup',
+      message: 'sauvegarde invalide ou incompatible / invalid or incompatible backup',
+    });
+  });
+  it('resets all data with POST, empty object body and token header', async () => {
+    const result = { success: true, restart_required: true, secrets_cleared: 2 };
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'test-token' })).mockResolvedValueOnce(response(result));
+    vi.stubGlobal('fetch', fetcher);
+    const { api } = await import('./api');
+    expect(await api.resetAll()).toEqual(result);
+    expect(fetcher.mock.calls[1][0]).toBe('http://127.0.0.1:49871/api/v1/reset');
+    expect(fetcher.mock.calls[1][1].method).toBe('POST');
+    expect(fetcher.mock.calls[1][1].headers['X-OpenDelay-Token']).toBe('test-token');
+    expect(fetcher.mock.calls[1][1].body).toBe('{}');
   });
 });

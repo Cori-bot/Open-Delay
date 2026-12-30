@@ -9,6 +9,16 @@ import type { OverlayConfig } from './overlay';
 import { nativeProblems } from './engineLogic';
 import type { Problem } from './engineLogic';
 export class ApiError extends Error { constructor(message: string, public readonly status: number, public readonly reason?: string) { super(message); } }
+export const apiErrorReasons: Record<string, { fr: string; en: string }> = {
+  invalid_backup: { fr: 'sauvegarde invalide ou incompatible', en: 'invalid or incompatible backup' },
+};
+function apiErrorMessage(reason: string | undefined, message: unknown, status: number): string {
+  if (reason && Object.hasOwn(apiErrorReasons, reason)) {
+    const translated = apiErrorReasons[reason];
+    return `${translated.fr} / ${translated.en}`;
+  }
+  return typeof message === 'string' ? message : `HTTP ${status}`;
+}
 let session: Promise<string> | undefined;
 const base = '/api/v1';
 let origin: Promise<string> | undefined;
@@ -65,7 +75,8 @@ async function exchange<T>(path: string, parse: (value: unknown) => T, body?: un
   }
   if (!response.ok) {
     const error = value && typeof value === 'object' ? value as Record<string, unknown> : {};
-    throw new ApiError(typeof error.message === 'string' ? error.message : `HTTP ${response.status}`, response.status, typeof error.reason === 'string' ? error.reason : undefined);
+    const reason = typeof error.reason === 'string' ? error.reason : undefined;
+    throw new ApiError(apiErrorMessage(reason, error.message, response.status), response.status, reason);
   }
   try { return { value: parse(value), etag: response.headers.get('ETag') }; } catch (error) { throw new ApiError(error instanceof Error ? error.message : 'Invalid engine response', 502); }
 }
@@ -91,7 +102,64 @@ export const api = {
   focusAvailable: (signal?: AbortSignal) => request('/focus', value => flag(value, 'available'), undefined, signal),
   /** G: brings the desktop window forward on `page`; an engine without it answers 409 `no_desktop`. */
   focus: (page?: string) => request('/focus', value => flag(value, 'accepted'), page ? { page } : {}),
+  exportBackup: (signal?: AbortSignal) => request('/backup/export', parseBackupExport, undefined, signal),
+  importBackup: (payload: unknown) => request('/backup/import', parseBackupImport, payload, undefined, 'POST'),
+  resetAll: () => request('/reset', parseResetResult, {}, undefined, 'POST'),
 };
+export type BackupPayload = {
+  schema_version: 1;
+  app: 'Open-Delay';
+  version: string;
+  preferences: Preferences;
+  routes: RouteConfig[];
+  overlay: OverlayConfig | null;
+};
+export type BackupImportResult = {
+  success: true;
+  restart_required: boolean;
+  preferences: Preferences;
+  routes: RouteConfig[];
+};
+export type ResetResult = {
+  success: true;
+  restart_required: boolean;
+  secrets_cleared: number;
+};
+function parseBackupRoutes(value: unknown): RouteConfig[] {
+  if (!Array.isArray(value)) throw new Error('Invalid backup routes');
+  return parseRoutes(value);
+}
+function parseBackupExport(value: unknown): BackupPayload {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid backup response');
+  const record = value as Record<string, unknown>;
+  if (record.schema_version !== 1 || record.app !== 'Open-Delay' || typeof record.version !== 'string') throw new Error('Invalid backup response');
+  const preferences = parsePreferences(record.preferences);
+  const routes = parseBackupRoutes(record.routes);
+  // Reuse overlay control parsing so backup validation stays aligned with /overlay-control.
+  const overlay = record.overlay === null
+    ? null
+    : parseOverlayControl({ config: record.overlay, revision: 0, source_recent: false, test: null }).config;
+  return { schema_version: 1, app: 'Open-Delay', version: record.version, preferences, routes, overlay };
+}
+function parseBackupImport(value: unknown): BackupImportResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid backup import response');
+  const record = value as Record<string, unknown>;
+  if (record.success !== true || typeof record.restart_required !== 'boolean') throw new Error('Invalid backup import response');
+  return {
+    success: true,
+    restart_required: record.restart_required,
+    preferences: parsePreferences(record.preferences),
+    routes: parseBackupRoutes(record.routes),
+  };
+}
+function parseResetResult(value: unknown): ResetResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid reset response');
+  const record = value as Record<string, unknown>;
+  if (record.success !== true || typeof record.restart_required !== 'boolean' || typeof record.secrets_cleared !== 'number' || !Number.isSafeInteger(record.secrets_cleared) || record.secrets_cleared < 0) {
+    throw new Error('Invalid reset response');
+  }
+  return { success: true, restart_required: record.restart_required, secrets_cleared: record.secrets_cleared };
+}
 function flag(value: unknown, key: string): boolean {
   if (!value || typeof value !== 'object' || typeof (value as Record<string, unknown>)[key] !== 'boolean') throw new Error(`Invalid ${key} response`);
   return (value as Record<string, boolean>)[key];
