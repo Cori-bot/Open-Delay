@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod alerts;
 mod updates;
 use open_delay_core::{Action, Command, CommandResult, Preferences};
 use open_delay_service::{default_data_dir, RunningService, Service, CONFIG_NOT_SAVED};
@@ -114,6 +115,21 @@ fn open_streamdeck_plugin_download(app: tauri::AppHandle) -> Result<(), NativePr
 }
 
 #[tauri::command]
+fn test_alert_sound(kind: String) -> Result<(), NativeProblem> {
+    let cue = alerts::Cue::parse(&kind).ok_or_else(|| {
+        NativeProblem::new("invalid_alert_kind", format!("Unknown alert kind: {kind}"))
+    })?;
+    if alerts::play_cue(cue) {
+        Ok(())
+    } else {
+        Err(NativeProblem::new(
+            "alert_sound_failed",
+            "Could not play alert sound",
+        ))
+    }
+}
+
+#[tauri::command]
 fn service_info(state: State<'_, DesktopState>) -> Result<ServiceInfo, NativeProblem> {
     state
         .info
@@ -181,6 +197,7 @@ async fn retry_service(
         }
     };
     watch_engine(&app, &running.service);
+    alerts::watch_incidents(&app, &running.service);
     attach_window(&app, &running.service);
     let preferences = running
         .service
@@ -449,7 +466,11 @@ async fn dispatch_native_commands(
             );
             continue;
         }
-        let action = native_action(name, &service.lock_controller().config().preferences);
+        let (action, alerts) = {
+            let controller = service.lock_controller();
+            let prefs = &controller.config().preferences;
+            (native_action(name, prefs), prefs.alerts.clone())
+        };
         let result = service
             .execute_and_persist(Command {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -465,7 +486,12 @@ async fn dispatch_native_commands(
             );
         }
         if let Some(problem) = native_failure(label, &result, service.degraded_reason()) {
+            if alerts.sound_on_incident {
+                let _ = alerts::play_cue(alerts::Cue::Incident);
+            }
             report_native_failure(&app, Some(&service), &problem);
+        } else if result.success && alerts.sound_on_hotkey {
+            let _ = alerts::play_cue(alerts::Cue::Hotkey);
         }
     }
 }
@@ -669,6 +695,7 @@ fn main() {
             retry_service,
             apply_desktop_preferences,
             open_streamdeck_plugin_download,
+            test_alert_sound,
             updates::update_status,
             updates::check_update,
             updates::install_update
@@ -710,6 +737,7 @@ fn main() {
             tauri::async_runtime::spawn(dispatch_native_commands(app.handle().clone(), commands));
             if let Some(service) = watched_engine {
                 watch_engine(app.handle(), &service);
+                alerts::watch_incidents(app.handle(), &service);
                 attach_window(app.handle(), &service);
             }
             let show =
@@ -802,6 +830,7 @@ mod tests {
             "check_update",
             "install_update",
             "open_streamdeck_plugin_download",
+            "test_alert_sound",
         ] {
             let permission = format!("allow-{}", command.replace('_', "-"));
             assert!(

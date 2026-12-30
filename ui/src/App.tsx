@@ -2,13 +2,14 @@ import { Fragment, lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { MotionConfig } from 'motion/react';
 import { listen } from '@tauri-apps/api/event';
 import type { ChangeEvent, CSSProperties, FormEvent, ReactNode, Ref } from 'react';
-import { api, ApiError, apiErrorReasons, applyDesktopPreferences, editPreferences, isDesktop, openStreamDeckPluginDownload, retryService, streamDeckReleasesUrl } from './api';
+import { api, ApiError, apiErrorReasons, applyDesktopPreferences, editPreferences, isDesktop, openStreamDeckPluginDownload, retryService, streamDeckReleasesUrl, testAlertSound } from './api';
+import type { AlertSoundKind } from './api';
 import { useEngine } from './useEngine';
 import { EngineResources, TwitchIngestPicker } from './components/Resources';
 import { useUpdates } from './useUpdates';
 import { UpdatePanel } from './components/UpdatePanel';
-import { platforms } from './types';
-import type { Language, Preferences, RouteConfig, RouteStatus } from './types';
+import { defaultAlerts, platforms } from './types';
+import type { AlertsPreferences, Language, Preferences, RouteConfig, RouteStatus } from './types';
 import { OverlayEditor } from './components/OverlayEditor';
 import { QuickStart } from './components/QuickStart';
 import { StreamDeckPreview } from './components/StreamDeckPreview';
@@ -325,6 +326,8 @@ function LanSetup({ engine, t, choice, setChoice, restartPending, setRestartPend
   return <div className="lan-layout"><LanPanel t={t} lan={lan} selected={choice} select={setChoice} control={control} notice={notice} off={lanWanted ? undefined : off}/>{urls.length > 0 && <Panel className="lan-routes" title={t('Adresses LAN des destinations', 'Destination LAN addresses')}><p>{t('À coller comme serveur dans l’OBS de l’autre PC. Clé de stream inchangée.', 'Paste as the server in OBS on the other PC. Stream key unchanged.')}</p><div className="lan-route-list">{urls.map(({ route, url }) => <div className="route-lan" key={route.id}><span>{route.name}</span><Copy value={url ?? ''} t={t}/></div>)}</div></Panel>}</div>;
 }
 const settingsTabs = ['general', 'shortcuts', 'network', 'data', 'updates'] as const;
+// Returns configured alert preferences or defaults when an older engine omits the field.
+function alertsOf(prefs: Preferences): AlertsPreferences { return prefs.alerts ?? defaultAlerts; }
 const portKeys = ['rtmp_port', 'api_port'] as const;
 const validPort = (value: number) => Number.isInteger(value) && value >= 0 && value <= 65535;
 const MAX_BACKUP_BYTES = 1048576;
@@ -491,6 +494,7 @@ function Settings({ engine, t, tab, setTab, onDirtyChange, updateAvailable, upda
   const replaceDraft = useRef(false);
   const base = useRef<Preferences | null>(null);
   const [saving, setSaving] = useState(false); const [notice, setNotice] = useState('');
+  const [testingAlert, setTestingAlert] = useState<AlertSoundKind | null>(null);
   useEffect(() => {
     const current = engine.preferences; if (!current) return;
     // Fields changed elsewhere (language switch, another window) follow the engine unless edited here.
@@ -545,8 +549,41 @@ function Settings({ engine, t, tab, setTab, onDirtyChange, updateAvailable, upda
     }
   };
   const showPreferencesForm = current !== 'updates' && current !== 'data';
+  const alerts = alertsOf(draft);
+  const changeAlerts = (next: Partial<AlertsPreferences>) => change({ alerts: { ...alerts, ...next } });
+  const previewAlert = async (kind: AlertSoundKind) => {
+    if (testingAlert !== null) return;
+    setTestingAlert(kind);
+    try {
+      await testAlertSound(kind);
+      notify.success(kind === 'hotkey'
+        ? t('Son de raccourci testé.', 'Shortcut sound tested.')
+        : t('Son d’incident testé.', 'Incident sound tested.'));
+    } catch (cause) {
+      engine.setError(describeError(cause));
+    } finally {
+      setTestingAlert(null);
+    }
+  };
   return <>{heading}<TabPanel prefix="settings" value={current}>{current === 'updates' && updatesPanel}{current === 'data' && <DataPanel engine={engine} t={t} onApplied={applyExternalPreferences}/>}{(showPreferencesForm || dirty || !!notice) && <form className="settings-form" onSubmit={event => void save(event)}>
-    {current === 'general' && <Panel><Toggle label={t('Lancer avec Windows', 'Start with Windows')} detail={t('L’application démarre sans lancer de stream.', 'Starting the app never starts a stream.')} checked={draft.startup} change={value => change({ startup: value })}/><Toggle label={t('Quitter à la fermeture de la fenêtre', 'Quit when closing the window')} detail={t('Désactivé : garder le moteur dans la zone de notification.', 'Off: keep the engine running in the system tray.')} checked={draft.quit_on_close} change={value => change({ quit_on_close: value })}/><label>{t('Historique Instant par défaut', 'Default Instant history')}<SelectField label={t('Historique Instant par défaut', 'Default Instant history')} value={draft.buffer_ms} onChange={value => change({ buffer_ms: Number(value) })} options={bufferOptions(draft.buffer_ms)}/></label></Panel>}
+    {current === 'general' && <div className="two-columns general-grid">
+      <Panel title={t('Application', 'Application')}>
+        <Toggle label={t('Lancer avec Windows', 'Start with Windows')} detail={t('L’application démarre sans lancer de stream.', 'Starting the app never starts a stream.')} checked={draft.startup} change={value => change({ startup: value })}/>
+        <Toggle label={t('Quitter à la fermeture de la fenêtre', 'Quit when closing the window')} detail={t('Désactivé : garder le moteur dans la zone de notification.', 'Off: keep the engine running in the system tray.')} checked={draft.quit_on_close} change={value => change({ quit_on_close: value })}/>
+        <label>{t('Historique Instant par défaut', 'Default Instant history')}<SelectField label={t('Historique Instant par défaut', 'Default Instant history')} value={draft.buffer_ms} onChange={value => change({ buffer_ms: Number(value) })} options={bufferOptions(draft.buffer_ms)}/></label>
+      </Panel>
+      <Panel title={t('Alertes et notifications', 'Alerts & notifications')}>
+        <Toggle label={t('Son sur raccourci', 'Sound on shortcut')} detail={t('Bip discret lorsqu’un raccourci global est exécuté.', 'Soft tone when a global shortcut runs.')} checked={alerts.sound_on_hotkey} change={value => changeAlerts({ sound_on_hotkey: value })}/>
+        <Toggle label={t('Son sur incident live', 'Sound on live incident')} detail={t('Alerte sonore en cas de coupure, erreur ou dégradation.', 'Audio alert on disconnect, error or degradation.')} checked={alerts.sound_on_incident} change={value => changeAlerts({ sound_on_incident: value })}/>
+        <Toggle label={t('Notification Windows sur incident', 'Windows notification on incident')} detail={t('Notification système lors d’un incident pendant le stream.', 'System notification when an incident occurs on stream.')} checked={alerts.notify_on_incident} change={value => changeAlerts({ notify_on_incident: value })}/>
+        {isDesktop()
+          ? <div className="alert-test-row">
+              <button type="button" className="button secondary" disabled={testingAlert !== null} onClick={() => void previewAlert('hotkey')}>{t('Tester le son (raccourci)', 'Test shortcut sound')}</button>
+              <button type="button" className="button secondary" disabled={testingAlert !== null} onClick={() => void previewAlert('incident')}>{t('Tester le son (incident)', 'Test incident sound')}</button>
+            </div>
+          : <p className="muted alert-desktop-note">{t('Les sons et notifications système fonctionnent dans l’application Windows.', 'System sounds and notifications work in the Windows desktop app.')}</p>}
+      </Panel>
+    </div>}
     {current === 'shortcuts' && <Panel><p className="muted">{t('Globaux dans l’application de bureau ; dans le dock OBS, seulement quand il a le focus.', 'Global in the desktop app; in the OBS dock, only while it has focus.')}</p><div className="hotkey-grid">{([['start_delay', t('Activer le délai', 'Enable delay')], ['go_live', t('Revenir au direct', 'Go live')], ['toggle_overlay', t('Afficher / masquer l’overlay', 'Show / hide overlay')], ['custom_delay', t('Délai personnalisé', 'Custom delay')], ['dump', t('Couper le différé', 'Cut the delayed output')], ['panic', t('Panique (direct immédiat)', 'Panic (live now)')]] as const).map(([key, label]) => <label className="hotkey-row" key={key}><span>{label}</span><input value={draft.hotkeys[key] ?? ''} placeholder={t('Non attribué', 'Not assigned')} readOnly aria-label={label} onKeyDown={event => { if (event.key === 'Tab') return; event.preventDefault(); if (event.key === 'Escape') return event.currentTarget.blur(); if (['Backspace','Delete'].includes(event.key)) return change({ hotkeys: { ...draft.hotkeys, [key]: null } }); if (['Control','Alt','Shift','Meta'].includes(event.key)) return; if (!(event.ctrlKey || event.altKey || event.metaKey || /^F\d{1,2}$/.test(event.key))) return setNotice(t('Utilisez un modificateur ou une touche F.', 'Use a modifier or a function key.')); const combo = [event.ctrlKey ? 'Ctrl' : '', event.altKey ? 'Alt' : '', event.shiftKey ? 'Shift' : '', event.metaKey ? 'Meta' : '', event.key.length === 1 ? event.key.toUpperCase() : event.key].filter(Boolean).join('+'); if (Object.entries(draft.hotkeys).some(([action, binding]) => action !== key && binding === combo)) return setNotice(t('Ce raccourci est déjà attribué.', 'This shortcut is already assigned.')); change({ hotkeys: { ...draft.hotkeys, [key]: combo } }); }}/><button type="button" className="text-button" onClick={() => change({ hotkeys: { ...draft.hotkeys, [key]: null } })}>{t('Effacer', 'Clear')}</button></label>)}</div><div className="form-columns"><label>{t('Durée du raccourci personnalisé', 'Custom shortcut delay')}<SecondsField min={1} max={600} value={draft.hotkeys.custom_delay_ms / 1000} change={value => change({ hotkeys: { ...draft.hotkeys, custom_delay_ms: value * 1000 } })}/></label><label>{t('Durée coupée par « Couper » et son raccourci', 'Length cut by “Cut” and its shortcut')}<SecondsField min={1} max={600} value={draft.hotkeys.dump_seconds ?? 5} change={value => change({ hotkeys: { ...draft.hotkeys, dump_seconds: value } })}/></label></div></Panel>}
     {current === 'network' && <Panel><label>{t('Budget disque global', 'Global disk budget')}<SelectField label={t('Budget disque global', 'Global disk budget')} disabled={!!engine.status?.is_connected} value={draft.disk_bytes} onChange={value => change({ disk_bytes: Number(value) })} options={[1,2,4,8,16,32].map(value => ({ value: String(value * 1073741824), label: `${value} GiB` }))}/><small>{t('Partagé entre toutes les routes. Modifiable hors streaming.', 'Shared by all routes. Editable while not streaming.')}</small></label><div className="form-columns"><label>{t('Port d’entrée RTMP', 'RTMP input port')}<small>{t('0 = attribution automatique d’un port libre.', '0 = automatically allocate a free port.')}</small><input id="settings-rtmp_port" type="number" min="0" max="65535" aria-invalid={!validPort(draft.rtmp_port) || undefined} disabled={!!engine.status?.is_connected} value={draft.rtmp_port} onChange={event => change({ rtmp_port: Number(event.target.value) })}/></label><label>{t('Port API / dock / overlay', 'API / dock / overlay port')}<small>{t('0 = attribution automatique. Les URLs seront mises à jour.', '0 = automatic allocation. URLs will be updated.')}</small><input id="settings-api_port" type="number" min="0" max="65535" aria-invalid={!validPort(draft.api_port) || undefined} disabled={!!engine.status?.is_connected} value={draft.api_port} onChange={event => change({ api_port: Number(event.target.value) })}/></label></div></Panel>}
     <div className="save-bar"><span role="status">{notice}</span><button type="button" className="text-button" disabled={saving} onClick={() => { base.current = engine.preferences; setDraft(engine.preferences); setSavedDraft(engine.preferences); setNotice(''); }}>{t('Recharger les réglages', 'Reload settings')}</button><button className="button primary" disabled={saving}>{saving ? t('Enregistrement…', 'Saving…') : t('Enregistrer les réglages', 'Save settings')}<Icon name="check" size={16}/></button></div>

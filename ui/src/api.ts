@@ -43,6 +43,12 @@ export async function applyDesktopPreferences(): Promise<Problem[]> {
   if (!isDesktop()) return [];
   return nativeProblems(await invoke<unknown>('apply_desktop_preferences'));
 }
+export type AlertSoundKind = 'hotkey' | 'incident';
+// Plays an alert preview sound through the Tauri shell (desktop mode only).
+export async function testAlertSound(kind: AlertSoundKind): Promise<void> {
+  if (!isDesktop()) throw new ApiError('Alert sound preview requires the desktop app.', 409);
+  await invoke('test_alert_sound', { kind });
+}
 async function token(): Promise<string> {
   session ??= getApiBase().then(apiBase => reach(`${apiBase}${base}/session`, { cache: 'no-store', signal: timeoutSignal(10000) })).then(async response => {
     if (!response.ok) throw new ApiError('Session indisponible / session unavailable', response.status);

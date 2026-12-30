@@ -52,6 +52,7 @@ pub struct Preferences {
     pub quit_on_close: bool,
     pub onboarding_complete: bool,
     pub hotkeys: Hotkeys,
+    pub alerts: AlertsPreferences,
     /// Shared secret LAN publishers must append to the local app
     /// (`{local_app}~{lan_secret}`). A payload without this field deserializes
     /// to an empty string, which `Controller::set_preferences` treats as "keep
@@ -90,6 +91,7 @@ impl Default for Preferences {
             quit_on_close: false,
             onboarding_complete: false,
             hotkeys: Hotkeys::default(),
+            alerts: AlertsPreferences::default(),
             lan_secret: generate_lan_secret(),
         }
     }
@@ -120,6 +122,23 @@ impl Default for Hotkeys {
             dump: None,
             panic: None,
             dump_seconds: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AlertsPreferences {
+    pub sound_on_hotkey: bool,
+    pub sound_on_incident: bool,
+    pub notify_on_incident: bool,
+}
+impl Default for AlertsPreferences {
+    fn default() -> Self {
+        Self {
+            sound_on_hotkey: false,
+            sound_on_incident: true,
+            notify_on_incident: true,
         }
     }
 }
@@ -669,5 +688,42 @@ mod tests {
         assert!(route.is_cleartext());
         route.upstream_url.clear();
         assert!(!route.is_cleartext());
+    }
+
+    #[test]
+    fn alerts_preferences_default_and_roundtrip() {
+        let missing_alerts: Preferences =
+            serde_json::from_str(r#"{"language":"en","buffer_ms":30000}"#).unwrap();
+        assert_eq!(
+            missing_alerts.alerts,
+            AlertsPreferences {
+                sound_on_hotkey: false,
+                sound_on_incident: true,
+                notify_on_incident: true,
+            }
+        );
+
+        let partial: Preferences =
+            serde_json::from_str(r#"{"alerts":{"sound_on_hotkey":true}}"#).unwrap();
+        assert_eq!(
+            partial.alerts,
+            AlertsPreferences {
+                sound_on_hotkey: true,
+                sound_on_incident: true,
+                notify_on_incident: true,
+            }
+        );
+
+        let custom = Preferences {
+            alerts: AlertsPreferences {
+                sound_on_hotkey: true,
+                sound_on_incident: false,
+                notify_on_incident: false,
+            },
+            ..Preferences::default()
+        };
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: Preferences = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.alerts, custom.alerts);
     }
 }

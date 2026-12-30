@@ -13,6 +13,7 @@
     "allow-update-status",
     "allow-check-update",
     "allow-install-update",
-    "allow-open-streamdeck-plugin-download"
+    "allow-open-streamdeck-plugin-download",
+    "allow-test-alert-sound"
   ]
 }

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 // Every page and sub-tab must fit both the default desktop window (1100 × 820) and the
 // minimum one (960 × 640) without vertical scrolling, in French and English.
 const server = await createServer({ server: { host: '127.0.0.1', port: 0, strictPort: false }, logLevel: 'error' });
-const preferences = { language: 'fr', mode: 'instant', buffer_ms: 60000, disk_bytes: 2147483648, cache_bytes: 67108864, api_port: 49154, rtmp_port: 49155, lan_ingest: false, startup: false, quit_on_close: false, onboarding_complete: true, hotkeys: { start_delay: null, go_live: null, toggle_overlay: null, custom_delay: null, custom_delay_ms: 60000, dump: null, panic: null, dump_seconds: 5 } };
+const preferences = { language: 'fr', mode: 'instant', buffer_ms: 60000, disk_bytes: 2147483648, cache_bytes: 67108864, api_port: 49154, rtmp_port: 49155, lan_ingest: false, startup: false, quit_on_close: false, onboarding_complete: true, hotkeys: { start_delay: null, go_live: null, toggle_overlay: null, custom_delay: null, custom_delay_ms: 60000, dump: null, panic: null, dump_seconds: 5 }, alerts: { sound_on_hotkey: false, sound_on_incident: true, notify_on_incident: true } };
 const twoRoutes = [
   { id: 'twitch', name: 'Twitch', platform: 'twitch', local_app: 'twitch', upstream_url: 'rtmps://ingest.global-contribute.live-video.net/app', enabled: true, include_in_group: true },
   { id: 'youtube', name: 'YouTube', platform: 'youtube', local_app: 'youtube', upstream_url: 'rtmp://a.rtmp.youtube.com/live2', enabled: true, include_in_group: true },

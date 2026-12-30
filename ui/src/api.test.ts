@@ -271,4 +271,22 @@ describe('engine API', () => {
     await expect(api.supportReport()).rejects.toThrow('Invalid support report response');
     await expect(api.supportReport()).rejects.toThrow('Invalid support report response');
   });
+  it('invokes test_alert_sound with hotkey and incident in desktop mode', async () => {
+    const invoke = vi.fn(async () => undefined);
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke }));
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+    const { testAlertSound } = await import('./api');
+    await testAlertSound('hotkey');
+    await testAlertSound('incident');
+    expect(invoke.mock.calls).toEqual([
+      ['test_alert_sound', { kind: 'hotkey' }],
+      ['test_alert_sound', { kind: 'incident' }],
+    ]);
+    vi.doUnmock('@tauri-apps/api/core');
+  });
+  it('rejects testAlertSound with ApiError 409 outside desktop mode', async () => {
+    const { ApiError, testAlertSound } = await import('./api');
+    await expect(testAlertSound('hotkey')).rejects.toBeInstanceOf(ApiError);
+    await expect(testAlertSound('incident')).rejects.toMatchObject({ status: 409 });
+  });
 });

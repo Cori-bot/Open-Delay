@@ -17,6 +17,15 @@ describe('local protocol validation', () => {
     expect(parsePreferences({ ...defaultPreferences, hotkeys: older }).hotkeys.dump).toBeUndefined();
     expect(() => parsePreferences({ ...defaultPreferences, hotkeys: { ...defaultPreferences.hotkeys, dump_seconds: 0 } })).toThrow();
     expect(() => parsePreferences({ ...defaultPreferences, hotkeys: { ...defaultPreferences.hotkeys, panic: 7 } })).toThrow();
+    // Alerts preferences are optional (older engines) and strictly validated when present.
+    const { alerts: _alerts, ...withoutAlerts } = defaultPreferences;
+    expect(parsePreferences(withoutAlerts).alerts).toBeUndefined();
+    const customAlerts = { sound_on_hotkey: true, sound_on_incident: false, notify_on_incident: true };
+    expect(parsePreferences({ ...defaultPreferences, alerts: customAlerts }).alerts).toEqual(customAlerts);
+    expect(() => parsePreferences({ ...defaultPreferences, alerts: null })).toThrow();
+    expect(() => parsePreferences({ ...defaultPreferences, alerts: [] })).toThrow();
+    expect(() => parsePreferences({ ...defaultPreferences, alerts: { sound_on_hotkey: true, sound_on_incident: false } })).toThrow();
+    expect(() => parsePreferences({ ...defaultPreferences, alerts: { sound_on_hotkey: 'yes', sound_on_incident: true, notify_on_incident: true } })).toThrow();
     const snapshot = { sequence: 1, mode: 'instant', effective_mode: 'live', is_connected: false, desired_delay_ms: 0, effective_delay_ms: 0, transition_in_progress: false, overlay_hidden: false, routes: [], preferences: defaultPreferences };
     expect(() => parseStatus({ ...snapshot, endpoints: { api_base: 'https://remote.example', rtmp_port: 49155 } })).toThrow();
     expect(parseStatus({ ...snapshot, endpoints: { api_base: 'http://127.0.0.1:49154', rtmp_port: 49155 } }).sequence).toBe(1);

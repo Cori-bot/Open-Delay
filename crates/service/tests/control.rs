@@ -3584,3 +3584,135 @@ async fn support_report_requires_auth_and_redacts_all_secrets() {
         );
     }
 }
+
+#[tokio::test]
+async fn alerts_preferences_roundtrip_defaults_validation_and_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let app = api::router(service.clone());
+
+    let (status, _, initial) = send(&app, "GET", "/api/v1/preferences", None, "").await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    assert_eq!(
+        initial["alerts"],
+        serde_json::json!({
+            "sound_on_hotkey": false,
+            "sound_on_incident": true,
+            "notify_on_incident": true,
+        })
+    );
+
+    // Older payload omitting `alerts` stays accepted and keeps default values.
+    let mut legacy = initial.clone();
+    legacy.as_object_mut().unwrap().remove("alerts");
+    let (status, _, saved_legacy) = send(
+        &app,
+        "POST",
+        "/api/v1/preferences",
+        JSON,
+        &legacy.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved_legacy}");
+    assert_eq!(saved_legacy["preferences"]["alerts"], initial["alerts"]);
+
+    // Unknown field inside `alerts` is refused with 400 invalid_body.
+    let mut unknown = initial.clone();
+    unknown["alerts"]["extra_flag"] = serde_json::json!(true);
+    let (status, _, refused) = send(
+        &app,
+        "POST",
+        "/api/v1/preferences",
+        JSON,
+        &unknown.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["reason"], "invalid_body", "{refused}");
+    assert!(
+        refused["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("alerts.extra_flag")),
+        "{refused}"
+    );
+
+    // Custom alerts survive GET/POST preferences and backup export/import.
+    let custom_alerts = serde_json::json!({
+        "sound_on_hotkey": true,
+        "sound_on_incident": false,
+        "notify_on_incident": false,
+    });
+    let mut updated = initial.clone();
+    updated["alerts"] = custom_alerts.clone();
+    let (status, _, saved) = send(
+        &app,
+        "POST",
+        "/api/v1/preferences",
+        JSON,
+        &updated.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["preferences"]["alerts"], custom_alerts);
+    let (status, _, reloaded) = send(&app, "GET", "/api/v1/preferences", None, "").await;
+    assert_eq!(status, StatusCode::OK, "{reloaded}");
+    assert_eq!(reloaded["alerts"], custom_alerts);
+
+    let (status, _, exported) = send(&app, "GET", "/api/v1/backup/export", None, "").await;
+    assert_eq!(status, StatusCode::OK, "{exported}");
+    assert_eq!(exported["preferences"]["alerts"], custom_alerts);
+
+    // Reset preferences to default alerts before testing backup import.
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        "/api/v1/preferences",
+        JSON,
+        &initial.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Unknown field in backup alerts is rejected.
+    let mut bad_backup = exported.clone();
+    bad_backup["preferences"]["alerts"]["unknown"] = serde_json::json!(1);
+    let (status, _, bad_resp) = send(
+        &app,
+        "POST",
+        "/api/v1/backup/import",
+        JSON,
+        &bad_backup.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad_resp}");
+    assert_eq!(bad_resp["reason"], "invalid_backup", "{bad_resp}");
+
+    // Valid backup import restores custom alerts.
+    let (status, _, imported) = send(
+        &app,
+        "POST",
+        "/api/v1/backup/import",
+        JSON,
+        &exported.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(imported["preferences"]["alerts"], custom_alerts);
+
+    // Legacy backup omitting `preferences.alerts` imports with defaults.
+    let mut legacy_backup = exported;
+    legacy_backup["preferences"]
+        .as_object_mut()
+        .unwrap()
+        .remove("alerts");
+    let (status, _, imported_legacy) = send(
+        &app,
+        "POST",
+        "/api/v1/backup/import",
+        JSON,
+        &legacy_backup.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported_legacy}");
+    assert_eq!(imported_legacy["preferences"]["alerts"], initial["alerts"]);
+}

@@ -152,6 +152,8 @@ describe('localized errors', () => {
       ['updater_state_unavailable', /mises à jour indisponible/, /Updater state unavailable/],
       ['update_notification_failed', /fenêtre/, /window/],
       ['controller_unavailable', /moteur local/, /local engine/],
+      ['invalid_alert_kind', /son d’alerte invalide/, /Invalid alert sound type/],
+      ['alert_sound_failed', /Impossible de lire le son d’alerte/, /Cannot play the alert sound/],
     ];
     for (const [code, fr, en] of cases) {
       const problem = describeError({ code, message: 'raw english detail' });
@@ -188,6 +190,17 @@ describe('settings draft', () => {
   it('keeps an edited language even when the engine changed it elsewhere', () => {
     const base = defaultPreferences;
     expect(rebasePreferences(base, { ...base, language: 'en' }, { ...base, language: 'fr', buffer_ms: 30000 })).toEqual({ ...base, language: 'en', buffer_ms: 30000 });
+  });
+  it('merges distinct alerts subfields and keeps alerts omitted when absent everywhere', () => {
+    const base = { ...defaultPreferences, hotkeys: { ...defaultPreferences.hotkeys }, alerts: { sound_on_hotkey: false, sound_on_incident: true, notify_on_incident: true } };
+    const draft = { ...base, alerts: { ...base.alerts, sound_on_hotkey: true } };
+    const current = { ...base, alerts: { ...base.alerts, notify_on_incident: false } };
+    expect(rebasePreferences(base, draft, current).alerts).toEqual({ sound_on_hotkey: true, sound_on_incident: true, notify_on_incident: false });
+    const { alerts: _a, ...baseWithout } = base;
+    const { alerts: _b, ...draftWithout } = draft;
+    const { alerts: _c, ...currentWithout } = current;
+    expect(rebasePreferences(baseWithout, draftWithout, currentWithout).alerts).toBeUndefined();
+    expect(rebasePreferences(baseWithout, { ...draftWithout, alerts: { sound_on_hotkey: true, sound_on_incident: true, notify_on_incident: true } }, currentWithout).alerts).toEqual({ sound_on_hotkey: true, sound_on_incident: true, notify_on_incident: true });
   });
   it('lists a buffer value outside the presets so the select never looks empty', () => {
     expect(bufferOptions(75000).map(option => option.value)).toContain('75000');

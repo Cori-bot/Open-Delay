@@ -1,3 +1,4 @@
+import { defaultAlerts } from './types';
 import type { Command, CommandResult, Preferences, RouteConfig, RouteStatus, Status } from './types';
 
 /** A user-facing message kept in both languages so it can follow a later language switch. */
@@ -135,6 +136,8 @@ const nativeTexts: Record<string, (subject: string, message: string) => Message>
   updater_state_unavailable: () => ({ fr: 'État des mises à jour indisponible. Redémarrez Open-Delay.', en: 'Updater state unavailable. Restart Open-Delay.' }),
   update_notification_failed: () => ({ fr: 'Impossible d’informer la fenêtre de l’état de la mise à jour. Rouvrez la fenêtre.', en: 'Cannot notify the window of the update status. Reopen the window.' }),
   controller_unavailable: () => ({ fr: 'État du moteur local indisponible. Redémarrez Open-Delay.', en: 'The local engine state is unavailable. Restart Open-Delay.' }),
+  invalid_alert_kind: () => ({ fr: 'Type de son d’alerte invalide.', en: 'Invalid alert sound type.' }),
+  alert_sound_failed: () => ({ fr: 'Impossible de lire le son d’alerte sur cet ordinateur.', en: 'Cannot play the alert sound on this computer.' }),
 };
 export function nativeProblem(value: unknown): Problem | null {
   if (!isNativeCode(value)) return null;
@@ -175,10 +178,23 @@ export function mergeProblem(previous: Problem | null, next: Problem | null): Pr
 export function rebasePreferences(base: Preferences, draft: Preferences, current: Preferences): Preferences {
   const pick = <T,>(edited: T, original: T, latest: T) => JSON.stringify(edited) === JSON.stringify(original) ? latest : edited;
   const result = { ...current } as Record<string, unknown>;
-  for (const key of Object.keys(current) as (keyof Preferences)[]) if (key !== 'hotkeys' && Object.hasOwn(draft, key)) result[key] = pick(draft[key], base[key], current[key]);
+  for (const key of Object.keys(current) as (keyof Preferences)[]) {
+    if (key !== 'hotkeys' && key !== 'alerts' && Object.hasOwn(draft, key)) result[key] = pick(draft[key], base[key], current[key]);
+  }
   const hotkeys = { ...current.hotkeys } as Record<string, unknown>;
   for (const key of Object.keys(current.hotkeys) as (keyof Preferences['hotkeys'])[]) hotkeys[key] = pick(draft.hotkeys[key], base.hotkeys[key], current.hotkeys[key]);
   result.hotkeys = hotkeys;
+  // Merge alerts subfield by subfield only when at least one snapshot carries alerts.
+  if (base.alerts !== undefined || draft.alerts !== undefined || current.alerts !== undefined) {
+    const baseAlerts = base.alerts ?? defaultAlerts;
+    const draftAlerts = draft.alerts ?? defaultAlerts;
+    const currentAlerts = current.alerts ?? defaultAlerts;
+    result.alerts = {
+      sound_on_hotkey: pick(draftAlerts.sound_on_hotkey, baseAlerts.sound_on_hotkey, currentAlerts.sound_on_hotkey),
+      sound_on_incident: pick(draftAlerts.sound_on_incident, baseAlerts.sound_on_incident, currentAlerts.sound_on_incident),
+      notify_on_incident: pick(draftAlerts.notify_on_incident, baseAlerts.notify_on_incident, currentAlerts.notify_on_incident),
+    };
+  }
   return result as Preferences;
 }
 export function bufferOptions(value: number) {

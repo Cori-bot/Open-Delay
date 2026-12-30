@@ -11,6 +11,12 @@ const port = (value: unknown) => number(value) && value <= 65535;
 
 function invalid(label: string): never { throw new Error(`Invalid ${label} response from the local engine`); }
 
+function isAlerts(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!object(value)) return false;
+  return ['sound_on_hotkey', 'sound_on_incident', 'notify_on_incident'].every(key => typeof value[key] === 'boolean');
+}
+
 export function isPreferences(value: unknown): value is Preferences {
   if (!object(value) || !object(value.hotkeys)) return false;
   const keys = value.hotkeys;
@@ -22,7 +28,9 @@ export function isPreferences(value: unknown): value is Preferences {
     && number(keys.custom_delay_ms) && keys.custom_delay_ms >= 1000 && keys.custom_delay_ms <= 600000
     // K6 fields are absent on older engines.
     && ['dump', 'panic'].every(key => keys[key] === undefined || keys[key] === null || text(keys[key]) && keys[key].length <= 80)
-    && (keys.dump_seconds === undefined || number(keys.dump_seconds) && keys.dump_seconds >= 1 && keys.dump_seconds <= 600);
+    && (keys.dump_seconds === undefined || number(keys.dump_seconds) && keys.dump_seconds >= 1 && keys.dump_seconds <= 600)
+    // Alert preferences are absent on older engines and strictly typed when present.
+    && isAlerts(value.alerts);
 }
 export function parsePreferences(value: unknown): Preferences { return isPreferences(value) ? value : invalid('preferences'); }
 
