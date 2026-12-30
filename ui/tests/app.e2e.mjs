@@ -181,7 +181,8 @@ try {
         assert.equal(onlineDiscoveries, 0, `${lang}/${width}: local profile import does not query Twitch`);
         await dialog.getByRole('button', { name: lang === 'fr' ? 'Tester les serveurs Twitch' : 'Test Twitch servers', exact: true }).click();
         const paris = dialog.locator('.destination-server-item').filter({ hasText: 'Europe (Paris)' });
-        await paris.waitFor({ state: 'visible', timeout: 3000 });
+        // The server row already exists after import, before the probe completes.
+        await paris.locator('.destination-server-rtt').waitFor({ state: 'visible', timeout: 3000 });
         assert.match(await paris.innerText(), /32 ms RTT/);
         assert.match(await paris.innerText(), lang === 'fr' ? /RTT le plus bas/ : /Lowest RTT/);
         await dialog.getByRole('button', { name: lang === 'fr' ? 'Utiliser le RTT le plus bas' : 'Use lowest RTT', exact: true }).click();
