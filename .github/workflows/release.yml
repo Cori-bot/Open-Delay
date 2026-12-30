@@ -71,6 +71,11 @@ jobs:
           "VERSION=$version" >> $env:GITHUB_ENV
           "version=$version" >> $env:GITHUB_OUTPUT
           "commit=$headCommit" >> $env:GITHUB_OUTPUT
+      - name: Report available Tauri updates
+        run: python scripts/tauri_updates.py
+      - run: cargo install --locked cargo-audit --version 0.23.0
+      - name: Audit Cargo.lock and enforce zero Windows advisories
+        run: python scripts/audit_windows.py
       - run: npm --prefix ui ci
       - run: npm --prefix integrations/streamdeck ci
       - run: python -m unittest discover -s scripts -p "test_*.py"

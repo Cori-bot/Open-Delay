@@ -4,6 +4,22 @@ How to publish a Windows release and in-app update from this repository. Forks m
 
 The official repository is https://github.com/Cori-bot/Open-Delay. Stable updates are read from `https://github.com/Cori-bot/Open-Delay/releases/latest/download/latest.json`.
 
+## Windows dependency checks
+
+Pushes, pull requests and release builds run the same RustSec checks. The release build checks the tagged source before compiling. Signing depends on that build succeeding. There is no scheduled scan.
+
+Run these commands from the repository root on Windows x64 with the MSVC Rust toolchain and Python 3.13.
+
+```powershell
+cargo install --locked cargo-audit --version 0.23.0
+python scripts/tauri_updates.py
+python scripts/audit_windows.py
+```
+
+The Tauri report lists available updates without installing them. The global audit covers all of `Cargo.lock`. Vulnerabilities anywhere in the lockfile block the build. Every RustSec warning affecting the Windows desktop build also blocks it, including unmaintained dependencies and withdrawn versions. Warnings limited to other targets or development dependencies remain visible in the global report.
+
+If dependency resolution or the audit fails, correct the underlying issue and rerun the checks before publishing. Use `cargo tree --locked -p open-delay-desktop --target x86_64-pc-windows-msvc -e normal,build -i NAME@VERSION` to trace a flagged dependency.
+
 ## Publish a version
 
 1. Set the same version in `[workspace.package].version` of `Cargo.toml`, `desktop/tauri.conf.json`, `ui/package.json` and the root entries of `ui/package-lock.json`. Refresh `Cargo.lock`. The Stream Deck plugin has its own independent version.

@@ -26,6 +26,11 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - run: python scripts/release_metadata.py
+      - name: Report available Tauri updates
+        run: python scripts/tauri_updates.py
+      - run: cargo install --locked cargo-audit --version 0.23.0
+      - name: Audit Cargo.lock and enforce zero Windows advisories
+        run: python scripts/audit_windows.py
       - run: python -m unittest discover -s scripts -p "test_*.py"
       - run: npm --prefix ui ci
       - run: npm --prefix ui run lint
@@ -58,7 +63,3 @@ jobs:
       - run: npm --prefix integrations/streamdeck test
       - run: npm --prefix integrations/streamdeck run validate
       - run: npm --prefix ui audit --omit=dev
-      - name: Audit Rust dependencies against RustSec
-        run: |
-          cargo install --locked cargo-audit --version 0.23.0
-          cargo audit
