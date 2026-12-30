@@ -12,7 +12,7 @@ export function SetupProgress({ steps, current, onBack, label, disabled = false 
     {steps.map((step, index) => {
       const complete = index < current;
       const content = <>
-        <span className="setup-progress-marker" aria-hidden="true">{complete ? '✓' : index + 1}</span>
+        <span key={complete ? 'complete' : index === current ? 'current' : 'upcoming'} className="setup-progress-marker" aria-hidden="true">{complete ? '✓' : index + 1}</span>
         <span className="setup-progress-label">{step}</span>
       </>;
       return <li key={index} data-state={complete ? 'complete' : index === current ? 'current' : 'upcoming'} aria-current={index === current ? 'step' : undefined}>

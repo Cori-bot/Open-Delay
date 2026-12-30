@@ -3,6 +3,7 @@ import { Download, RefreshCw, ShieldCheck } from 'lucide-react';
 import { isDesktop } from '../api';
 import type { useUpdates } from '../useUpdates';
 import { Modal } from './Modal';
+import { Meter } from './Meter';
 import './UpdatePanel.css';
 
 export function UpdatePanel({ updates, active, engineReady, t }: { updates: ReturnType<typeof useUpdates>; active: boolean; engineReady: boolean; t: (fr: string, en: string) => string }) {
@@ -23,7 +24,7 @@ export function UpdatePanel({ updates, active, engineReady, t }: { updates: Retu
     {!isDesktop() ? <p>{t('Les mises à jour sont disponibles dans l’application Windows.', 'Updates are available in the Windows application.')}</p> : <>
       <p role="status">{!status ? t('Connexion au service de mise à jour…', 'Connecting to the updater…') : !status.configured ? t('Les mises à jour ne sont pas configurées pour cette version.', 'Updates are not configured for this build.') : messages[status.phase]}</p>
       {(error || status?.error) && <p className="field-error" role="alert">{error ? t(error.fr, error.en) : status?.error}</p>}
-      {status?.phase === 'downloading' && <div className="update-progress"><progress aria-label={t('Téléchargement de la mise à jour', 'Update download')} {...(status.total ? { value: Math.min(status.downloaded, status.total), max: status.total } : {})}/><span>{Math.round(status.downloaded / 1024)} KiB{status.total ? ` / ${Math.round(status.total / 1024)} KiB` : ''}</span></div>}
+      {status?.phase === 'downloading' && <div className="update-progress">{status.total ? <Meter label={t('Téléchargement de la mise à jour', 'Update download')} value={Math.min(status.downloaded, status.total)} max={status.total}/> : <progress aria-label={t('Téléchargement de la mise à jour', 'Update download')}/>}<span>{Math.round(status.downloaded / 1024)} KiB{status.total ? ` / ${Math.round(status.total / 1024)} KiB` : ''}</span></div>}
       {available && status?.notes && <details><summary>{t('Nouveautés de cette version', 'What’s new in this version')}</summary><p className="update-notes">{status.notes}</p></details>}
       {!engineReady && <p className="update-stream-note">{t('Vérification de l’état des sorties…', 'Checking output state…')}</p>}{active && <p className="update-stream-note">{t('Arrêtez toutes vos sorties avant d’installer une mise à jour.', 'Stop all outputs before installing an update.')}</p>}
       <div className="update-actions"><button type="button" className="button secondary" disabled={busy || !status?.configured} onClick={() => void updates.check()}><RefreshCw size={15}/>{t('Vérifier les mises à jour', 'Check for updates')}</button>{available && <button type="button" className="button primary" disabled={active || !engineReady || busy} onClick={() => setConfirm(true)}><Download size={16}/>{t('Télécharger et installer', 'Download and install')}</button>}</div>

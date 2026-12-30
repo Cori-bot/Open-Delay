@@ -1,22 +1,32 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { ArrowRight, ArrowLeft, Keyboard, LayoutGrid, Monitor, PanelRight, Radio, Scissors, Zap } from 'lucide-react';
 import { Modal } from './Modal';
 import { BrandMark } from './Brand';
 import { OverlayVisual } from '../OverlayRenderer';
 import { defaultOverlay } from '../overlay';
-import { motionTokens, shouldAnimate } from '../motion';
+import { motionTokens, reveal, shouldAnimate } from '../motion';
 import './WelcomeIntro.css';
 
 type Translate = (fr: string, en: string) => string;
 type Visual = { animate: boolean; t: Translate; lang: 'fr' | 'en' };
 
-/** Entrance shared by the parts of each visual: a short rise, staggered by `order`. */
+// Entrance shared by the parts of each visual (film: nodes arriving): a short rise through a light blur, staggered by `order`.
 function Enter({ animate, order = 0, className, children }: { animate: boolean; order?: number; className?: string; children: ReactNode }) {
-  return <motion.div className={className} initial={animate ? { opacity: 0, y: motionTokens.distance.sm } : false} animate={{ opacity: 1, y: 0 }} transition={{ duration: motionTokens.duration.normal, ease: motionTokens.easing.smooth, delay: animate ? order * motionTokens.duration.instant : 0 }}>{children}</motion.div>;
+  const motionProps = reveal(order, { stagger: .07, duration: motionTokens.duration.normal });
+  return <motion.div className={className} initial={animate ? motionProps.initial : false} animate={motionProps.animate} transition={motionProps.transition}>{children}</motion.div>;
+}
+
+// Film title reveal, word by word: each word rises 8 px out of a 6 px blur, 40 ms after the previous one.
+function Words({ text, animate }: { text: string; animate: boolean }) {
+  const words = text.split(' ');
+  return <>{words.map((word, index) => {
+    const motionProps = reveal(index, { blur: motionTokens.blur.lg, stagger: .04 });
+    return <Fragment key={`${index}-${word}`}>{index > 0 && ' '}<motion.span className="welcome-word" initial={animate ? motionProps.initial : false} animate={motionProps.animate} transition={motionProps.transition}>{word}</motion.span></Fragment>;
+  })}</>;
 }
 
 /** 1. OBS → Open-Delay (30 s) → platform; a dot travels along each link twice, then stops (under 5 s). */
@@ -79,7 +89,13 @@ export function WelcomeIntro({ t, onComplete, onSetup }: { t: Translate; onCompl
   ];
   const last = slides.length - 1;
   const slide = slides[step];
-  const transition = { duration: animate ? motionTokens.duration.normal : motionTokens.duration.fast, ease: motionTokens.easing.smooth };
+  // Film push-in, reversed: the new visual settles from 3 % larger out of a blur; the old one leaves faster.
+  const visual = {
+    initial: animate ? { opacity: 0, scale: 1.03, filter: `blur(${motionTokens.blur.lg}px)` } : false as const,
+    animate: { opacity: 1, scale: 1, filter: 'blur(0px)', transition: { duration: motionTokens.duration.normal, ease: motionTokens.easing.smooth } },
+    exit: animate ? { opacity: 0, scale: .985, filter: `blur(${motionTokens.blur.md}px)`, transition: { duration: motionTokens.duration.fast, ease: motionTokens.easing.exit } } : { opacity: 0, transition: { duration: 0 } },
+  };
+  const detail = reveal(Math.min(slide.title.split(' ').length, 6), { rise: motionTokens.distance.xs, blur: motionTokens.blur.sm, stagger: .04 });
 
   return <Modal brand closeLabel={t('Fermer', 'Close')} title={t('Bienvenue dans Open-Delay', 'Welcome to Open-Delay')} close={onComplete} footer={<>
         <div className="welcome-navigation">
@@ -90,13 +106,15 @@ export function WelcomeIntro({ t, onComplete, onSetup }: { t: Translate; onCompl
     </>}>
     <div className="welcome-intro">
       <div className="welcome-art" aria-hidden="true">
-        <motion.div key={step} className="welcome-visual" initial={animate ? { opacity: 0 } : false} animate={{ opacity: 1 }} transition={transition}><slide.Visual animate={animate} t={t} lang={lang}/></motion.div>
+        <AnimatePresence initial={false} mode="popLayout">
+          <motion.div key={step} className="welcome-visual" {...visual}><slide.Visual animate={animate} t={t} lang={lang}/></motion.div>
+        </AnimatePresence>
       </div>
       <div className="welcome-story">
-        <motion.div key={step} initial={animate ? { opacity: 0, y: motionTokens.distance.sm } : false} animate={{ opacity: 1, y: 0 }} transition={transition}>
-          <h2 ref={heading} tabIndex={-1}>{slide.title}</h2>
-          <p className="welcome-description">{slide.detail}</p>
-        </motion.div>
+        <div key={step}>
+          <h2 ref={heading} tabIndex={-1}><Words text={slide.title} animate={animate}/></h2>
+          <motion.p className="welcome-description" initial={animate ? detail.initial : false} animate={detail.animate} transition={detail.transition}>{slide.detail}</motion.p>
+        </div>
       </div>
     </div>
   </Modal>;

@@ -1,7 +1,7 @@
 import { useRef } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { motion } from 'motion/react';
-import { motionTokens } from '../motion';
+import { indicatorTransition } from '../motion';
 
 /**
  * Highlight of the chosen option in a segmented control or a tab list. Render it
@@ -10,7 +10,7 @@ import { motionTokens } from '../motion';
  * relative; isolation: isolate` (`.segmented` buttons and `[role=tab]` have it).
  */
 export function SegmentIndicator({ group, radius = 6 }: { group: string; radius?: number }) {
-  return <motion.span layoutId={group} aria-hidden="true" className="segment-indicator" style={{ borderRadius: radius }} transition={{ type: 'tween', duration: motionTokens.duration.base, ease: motionTokens.easing.smooth }}/>;
+  return <motion.span layoutId={group} aria-hidden="true" className="segment-indicator" style={{ borderRadius: radius }} transition={indicatorTransition}/>;
 }
 
 type Tab<T extends string> = { id: T; label: string; icon?: ReactNode; badge?: ReactNode };
@@ -41,7 +41,7 @@ export function SubTabs<T extends string>({ prefix, tabs, value, onChange, label
   </div>;
 }
 
-/** Content of the selected sub-tab; it fades in each time the tab changes. Focusable (WAI-ARIA tabs) so Tab from the tab list lands on it. */
+// Content of the selected sub-tab; its blocks settle in each time the tab changes (studio.css). Focusable (WAI-ARIA tabs) so Tab from the tab list lands on it.
 export function TabPanel({ prefix, value, className = '', children }: { prefix: string; value: string; className?: string; children: ReactNode }) {
   const { tab, panel } = ids(prefix, value);
   return <div key={value} role="tabpanel" tabIndex={0} id={panel} aria-labelledby={tab} className={`tab-panel ${className}`}>{children}</div>;

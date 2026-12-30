@@ -27,9 +27,7 @@ html:has(.dock-shell) { overflow-x: hidden; }
 /* No connected output: a quiet dash, not a heavy bar. */
 .dock-delay.empty b { color: #77777d; font-size: .5em; font-weight: 400; }
 .dock-caption { margin: 4px 0 0; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .03em; }
-.dock-progress { width: min(100%, 220px); height: 5px; margin-top: 6px; accent-color: var(--warning); }
-.dock-progress::-webkit-progress-bar { border-radius: 5px; background: #504733; }
-.dock-progress::-webkit-progress-value { border-radius: 5px; background: var(--warning); }
+.dock-progress.meter { --meter-track: #504733; --meter-fill: var(--warning); width: min(100%, 220px); height: 5px; margin-top: 6px; }
 
 /* Presets: Stream Deck-like keys, number first. */
 .dock-presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }

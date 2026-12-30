@@ -19,5 +19,5 @@ export function OutputsPill() {
     : connected > 1 ? t(`${connected} sorties actives`, `${connected} active outputs`)
     : connected === 1 ? t('1 sortie active', '1 active output')
     : t('Déconnecté', 'Disconnected');
-  return <span className={`outputs-pill ${tone}`}><span className="status-dot" aria-hidden="true"/>{label}</span>;
+  return <span className={`outputs-pill ${tone}`}><span key={tone || 'off'} className="status-dot" aria-hidden="true"/><span key={label} className="state-label">{label}</span></span>;
 }

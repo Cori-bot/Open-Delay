@@ -11,6 +11,8 @@ import { BrandMark } from './Brand';
 import { CutControls } from './CutControls';
 import type { CutHandle } from './CutControls';
 import { ModeSwitch } from './ModeSwitch';
+import { RollingNumber } from './RollingNumber';
+import { Meter } from './Meter';
 import './DockView.css';
 
 const presets = [15, 30, 60];
@@ -86,16 +88,16 @@ export function DockView() {
   return <MotionConfig reducedMotion="user"><div className="dock-shell"><div className={`dock ${outputs.length >= 2 ? 'has-outputs' : ''}`} data-state={state}>
     <header className="dock-head">
       <BrandMark className="dock-brand" size={15}/>
-      <span role="status" className={`dock-state ${tone}`}><span className="status-dot"/>{unreachable ? t('Hors ligne', 'Offline') : liveStateLabel(live, t)}</span>
+      <span role="status" className={`dock-state ${tone}`}><span key={tone || 'off'} className="status-dot"/><span key={unreachable ? 'offline' : liveStateLabel(live, t)} className="state-label">{unreachable ? t('Hors ligne', 'Offline') : liveStateLabel(live, t)}</span></span>
       {/* Desktop attached: POST /api/v1/focus; otherwise (engine alone) the full interface opens in a new tab. */}
       <a className="icon-button dock-open" href={FULL_APP} target="_blank" rel="noopener noreferrer" aria-label={openLabel} title={openLabel} onClick={openApp}><Icon name="external" size={15}/></a>
     </header>
     {blocked && <p className="dock-blocked" role="status"><a href={FULL_APP} target="_blank" rel="noopener noreferrer" onClick={() => setBlocked(false)}>{t('Ouvrir Open-Delay dans un onglet', 'Open Open-Delay in a tab')}<Icon name="external" size={13}/></a></p>}
     {engine.error && status && <div className="dock-error" role="alert"><p title={t(engine.error.fr, engine.error.en)}>{t(engine.error.fr, engine.error.en)}</p><button type="button" className="icon-button" aria-label={t('Fermer le message', 'Dismiss the message')} title={t('Fermer le message', 'Dismiss the message')} onClick={() => engine.setError(null)}><Icon name="close" size={14}/></button></div>}
     <section className="dock-readout" aria-label={t('Délai', 'Delay')}>
-      <p className={`dock-delay ${tone} ${disconnected ? 'empty' : ''}`}><b>{disconnected ? '—' : Math.floor(actual / 1000)}</b>{!disconnected && <small>s</small>}</p>
+      <p className={`dock-delay ${tone} ${disconnected ? 'empty' : ''}`}><b>{disconnected ? '—' : <RollingNumber value={String(Math.floor(actual / 1000))}/>}</b>{!disconnected && <small>s</small>}</p>
       <p className="dock-caption">{caption}</p>
-      {preparing && target > 0 && <progress className="dock-progress" aria-label={t('Progression de la préparation', 'Preparation progress')} max={Math.max(1, target)} value={Math.min(ready, target)}/>}
+      {preparing && target > 0 && <Meter className="dock-progress" label={t('Progression de la préparation', 'Preparation progress')} max={Math.max(1, target)} value={Math.min(ready, target)}/>}
     </section>
     <div className="dock-presets" role="group" aria-label={t('Préréglages de délai', 'Delay presets')}>
       {presets.map(value => <button key={value} type="button" aria-pressed={chosen(value)} className={chosen(value) ? 'chosen' : ''} disabled={disconnected || busy} onClick={() => void run(delayCommand(value, live))}>{value}<small>s</small></button>)}
@@ -111,7 +113,7 @@ export function DockView() {
         const base = routeStateKey(runtime);
         const key = base === 'preparing' && runtime?.desired_delay_ms === 0 ? 'returning' : base;
         const tone = ['degraded', 'recovering', 'error'].includes(key) ? 'warning' : runtime?.is_connected ? 'online' : '';
-        return <li key={route.id}><span className="dock-output-name" title={route.name}>{route.name}</span><span className={`dock-output-state ${tone}`}><span className="status-dot" aria-hidden="true"/>{stateLabels[key]}{!route.include_in_group && <span className="dock-output-outside" title={t('Hors groupe : les commandes du dock ne la pilotent pas', 'Not grouped: the dock commands do not control it')}><span className="outside-long"> · {t('hors groupe', 'not grouped')}</span><span className="outside-short" aria-hidden="true">{t('hors', 'solo')}</span></span>}</span><b className="dock-output-delay">{runtime?.is_connected ? `${Math.floor(runtime.effective_delay_ms / 1000)} s` : '—'}</b></li>;
+        return <li key={route.id}><span className="dock-output-name" title={route.name}>{route.name}</span><span className={`dock-output-state ${tone}`}><span key={key} className="status-dot" aria-hidden="true"/>{stateLabels[key]}{!route.include_in_group && <span className="dock-output-outside" title={t('Hors groupe : les commandes du dock ne la pilotent pas', 'Not grouped: the dock commands do not control it')}><span className="outside-long"> · {t('hors groupe', 'not grouped')}</span><span className="outside-short" aria-hidden="true">{t('hors', 'solo')}</span></span>}</span><b className="dock-output-delay">{runtime?.is_connected ? `${Math.floor(runtime.effective_delay_ms / 1000)} s` : '—'}</b></li>;
       })}
     </ul>}
     <div className="dock-foot">

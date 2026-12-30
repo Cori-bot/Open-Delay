@@ -70,10 +70,11 @@ summary{color:var(--text);font-size:13px;cursor:pointer}summary:hover{color:#fff
 @media(max-width:768px){.two-columns{grid-template-columns:minmax(0,1fr)}.hotkey-row{grid-template-columns:minmax(0,1fr) minmax(110px,1fr) auto}.settings-form .hotkey-row input{max-width:none}}
 @media(max-width:600px){.route-grid,.form-columns,.choice-grid{grid-template-columns:minmax(0,1fr)}.dialog{padding:18px}.setup-hero{align-items:flex-start;gap:14px}.setup-art{width:48px;height:48px}.theme-picker{grid-template-columns:repeat(2,minmax(0,1fr))}.hotkey-row{grid-template-columns:minmax(0,1fr) auto}.hotkey-row>span{grid-column:1/-1}}
 /* Dialogs: rise from 97 % with a fade; leaving is shorter. Centred, so they scale from their centre. */
-.dialog{transition:opacity var(--dur-base) var(--ease-out-expo),transform var(--dur-base) var(--ease-out-expo)}
-.dialog[data-starting-style]{opacity:0;transform:translate(-50%,-50%) scale(.97)}
-.dialog[data-ending-style]{opacity:0;transform:translate(-50%,-50%) scale(.98);transition-duration:var(--dur-fast)}
-.dialog-backdrop{transition:opacity var(--dur-base) ease}
+/* Dialogs come forward through a light blur (film: the window settling in), and leave faster on the quart curve. */
+.dialog{transition:opacity var(--dur-enter) var(--ease-out-expo),transform var(--dur-enter) var(--ease-out-expo),filter var(--dur-enter) var(--ease-out-expo)}
+.dialog[data-starting-style]{opacity:0;filter:blur(var(--blur-md));transform:translate(-50%,-50%) scale(.96)}
+.dialog[data-ending-style]{opacity:0;filter:blur(var(--blur-sm));transform:translate(-50%,-50%) scale(.98);transition-duration:var(--dur-fast);transition-timing-function:var(--ease-out-quart)}
+.dialog-backdrop{transition:opacity var(--dur-enter) var(--ease-out-quart)}
 .dialog-backdrop[data-starting-style],.dialog-backdrop[data-ending-style]{opacity:0}
 .dialog-backdrop[data-ending-style]{transition-duration:var(--dur-fast)}
 /* The closing dialog no longer takes clicks: a second click cannot hit a button that is going away. */
