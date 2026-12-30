@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 // Every page and sub-tab must fit both the default desktop window (1100 × 820) and the
 // minimum one (960 × 640) without vertical scrolling, in French and English.
 const server = await createServer({ server: { host: '127.0.0.1', port: 0, strictPort: false }, logLevel: 'error' });
-const preferences = { language: 'fr', mode: 'instant', buffer_ms: 60000, disk_bytes: 2147483648, cache_bytes: 67108864, api_port: 49154, rtmp_port: 49155, lan_ingest: false, startup: false, quit_on_close: false, onboarding_complete: true, hotkeys: { start_delay: null, go_live: null, toggle_overlay: null, custom_delay: null, custom_delay_ms: 60000, dump: null, panic: null, dump_seconds: 5 }, alerts: { sound_on_hotkey: false, sound_on_incident: true, notify_on_incident: true } };
+const preferences = { language: 'fr', mode: 'instant', buffer_ms: 60000, disk_bytes: 2147483648, cache_bytes: 67108864, api_port: 49154, rtmp_port: 49155, lan_ingest: false, startup: false, quit_on_close: false, onboarding_complete: true, hotkeys: { mode: 'standard', start_delay: null, go_live: null, toggle_overlay: null, custom_delay: null, custom_delay_ms: 60000, dump: null, panic: null, dump_seconds: 5 }, alerts: { sound_on_hotkey: false, sound_on_incident: true, notify_on_incident: true } };
 const twoRoutes = [
   { id: 'twitch', name: 'Twitch', platform: 'twitch', local_app: 'twitch', upstream_url: 'rtmps://ingest.global-contribute.live-video.net/app', enabled: true, include_in_group: true },
   { id: 'youtube', name: 'YouTube', platform: 'youtube', local_app: 'youtube', upstream_url: 'rtmp://a.rtmp.youtube.com/live2', enabled: true, include_in_group: true },
@@ -119,6 +119,13 @@ try {
           const name = (await tab.innerText()).replace(/\s+/g, ' ').trim();
           await tab.click();
           await page.waitForFunction(element => element.getAttribute('aria-selected') === 'true', await tab.elementHandle());
+          if (current === 'settings' && /Raccourcis|Shortcuts/.test(name)) {
+            const mode = page.getByRole('combobox', { name: lang === 'fr' ? 'Mode de raccourcis globaux' : 'Global shortcut mode', exact: true });
+            assert.equal(await mode.innerText(), lang === 'fr' ? 'Standard (par défaut)' : 'Standard (default)');
+            await mode.click();
+            await page.getByRole('option', { name: lang === 'fr' ? 'Bas niveau (jeux plein écran)' : 'Low-level (fullscreen games)', exact: true }).waitFor();
+            await page.keyboard.press('Escape');
+          }
           if (current === 'help' && /Dernier stream|Last stream/.test(name)) {
             await page.locator('.summary-panel .summary-kpis').waitFor();
           }

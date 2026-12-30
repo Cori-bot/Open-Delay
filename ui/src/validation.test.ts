@@ -30,6 +30,12 @@ describe('local protocol validation', () => {
     expect(() => parseStatus({ ...snapshot, endpoints: { api_base: 'https://remote.example', rtmp_port: 49155 } })).toThrow();
     expect(parseStatus({ ...snapshot, endpoints: { api_base: 'http://127.0.0.1:49154', rtmp_port: 49155 } }).sequence).toBe(1);
   });
+  it('defaults the hotkey capture mode for legacy preferences and rejects unknown modes', () => {
+    const { mode: _mode, ...legacyHotkeys } = defaultPreferences.hotkeys;
+    expect(parsePreferences({ ...defaultPreferences, hotkeys: legacyHotkeys }).hotkeys.mode).toBe('standard');
+    expect(parsePreferences(defaultPreferences).hotkeys.mode).toBe('standard');
+    expect(() => parsePreferences({ ...defaultPreferences, hotkeys: { ...defaultPreferences.hotkeys, mode: 'unsafe' } })).toThrow();
+  });
   it('reads the enriched route status and tolerates engines that omit it', () => {
     const route = { id: 'twitch', is_connected: true, generation: 1, transport_state: 'connected', effective_mode: 'live', desired_delay_ms: 0, effective_delay_ms: 0, buffer: { fill_ms: 0, target_ms: 0, ready: false, degraded: false, size_bytes: 0 }, bytes_received: 0, bytes_sent: 0, error: null };
     const snapshot = { sequence: 1, mode: 'instant', effective_mode: 'live', is_connected: true, desired_delay_ms: 0, effective_delay_ms: 0, transition_in_progress: false, overlay_hidden: false, preferences: defaultPreferences };

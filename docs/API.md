@@ -121,6 +121,8 @@ Without an explicit selection, media commands target connected routes included i
 
 Preferences: `hotkeys.dump`, `hotkeys.panic` (optional global desktop shortcuts) and `hotkeys.dump_seconds` (1-600, default 5: length cut by the shortcut and offered by the Cut button).
 
+`hotkeys.mode` defaults to `standard` when omitted. On Windows, select `low_level` to try shortcuts in full-screen games. Elevated windows and anti-cheat software can still prevent detection. F13 through F24 can be assigned without modifiers. Each combination must be unique across actions.
+
 ## Routes
 
 A route is `{id, name, platform, local_app, upstream_url, enabled, include_in_group}`. There is no stream key field. `upstream_url` must be an RTMP(S) server URL without credentials, query or fragment and without leading or trailing space, and without a path segment that looks like a key (19 characters or more, to catch four-group YouTube keys). Identity and local path are unique. Editing or deleting is refused during a session. An `rtmp://` destination is accepted but reported through `cleartext_transport`.

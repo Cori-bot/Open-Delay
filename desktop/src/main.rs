@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod alerts;
+mod low_level_hotkeys;
 mod updates;
 use open_delay_core::{Action, Command, CommandResult, Preferences};
 use open_delay_service::{default_data_dir, RunningService, Service, CONFIG_NOT_SAVED};
@@ -60,6 +61,8 @@ struct DesktopState {
     web: PathBuf,
     lifecycle: tokio::sync::Mutex<()>,
     native_commands: tokio::sync::mpsc::Sender<NativeCommand>,
+    native_command_drops: Arc<std::sync::atomic::AtomicU64>,
+    low_level_hotkeys: Mutex<Option<low_level_hotkeys::HookWorker>>,
 }
 
 /// Longest wait at exit for a restart, update or API stop to finish.
@@ -496,8 +499,31 @@ async fn dispatch_native_commands(
     }
 }
 
-fn apply_native(app: &tauri::AppHandle, prefs: &Preferences) -> Vec<NativeProblem> {
+async fn watch_native_command_drops(
+    app: tauri::AppHandle,
+    drops: Arc<std::sync::atomic::AtomicU64>,
+) {
+    use std::sync::atomic::Ordering;
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    loop {
+        interval.tick().await;
+        let dropped = drops.swap(0, Ordering::Relaxed);
+        if dropped > 0 {
+            let message = format!(
+                "Raccourcis ignorés / Shortcuts ignored: {dropped} native commands could not be queued"
+            );
+            report_native_failure(&app, service(&app).as_ref(), &message);
+        }
+    }
+}
+
+fn apply_native(
+    app: &tauri::AppHandle,
+    service: &Service,
+    prefs: &Preferences,
+) -> Vec<NativeProblem> {
     let mut errors = Vec::new();
+    let standard = prefs.hotkeys.mode == open_delay_core::HotkeyMode::Standard;
     if let Err(error) = app.global_shortcut().unregister_all() {
         errors.push(NativeProblem::new(
             "shortcut_reset_failed",
@@ -505,38 +531,63 @@ fn apply_native(app: &tauri::AppHandle, prefs: &Preferences) -> Vec<NativeProble
         ));
         return errors;
     }
-    let actions = [
-        (
-            &prefs.hotkeys.start_delay,
-            "start_delay",
-            "Raccourci délai / Delay hotkey",
-        ),
-        (
-            &prefs.hotkeys.go_live,
-            "go_live",
-            "Raccourci direct / Go live hotkey",
-        ),
-        (
-            &prefs.hotkeys.toggle_overlay,
-            "toggle_overlay",
-            "Raccourci overlay / Overlay hotkey",
-        ),
-        (
-            &prefs.hotkeys.custom_delay,
-            "custom_delay",
-            "Raccourci délai perso / Custom delay hotkey",
-        ),
-        (
-            &prefs.hotkeys.dump,
-            "dump",
-            "Raccourci couper / Dump hotkey",
-        ),
-        (
-            &prefs.hotkeys.panic,
-            "panic",
-            "Raccourci panique / Panic hotkey",
-        ),
-    ];
+    let desktop_state = app.state::<DesktopState>();
+    let mut low_level = desktop_state
+        .low_level_hotkeys
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(mut worker) = low_level.take() {
+        if let Err(error) = worker.stop() {
+            errors.push(NativeProblem::new(
+                "shortcut_reset_failed",
+                format!("Cannot stop the low-level keyboard hook: {error}"),
+            ));
+            *low_level = Some(worker);
+            return errors;
+        }
+    }
+    if !standard {
+        let bindings = hotkey_actions(prefs)
+            .into_iter()
+            .filter_map(|(key, name, label)| key.map(|key| (key, name, label)))
+            .filter_map(|(key, name, label)| {
+                match low_level_hotkeys::Binding::parse(&key, name, label) {
+                    Ok(binding) => Some(binding),
+                    Err(error) => {
+                        errors.push(NativeProblem::shortcut(&key, error));
+                        None
+                    }
+                }
+            })
+            .collect();
+        match low_level_hotkeys::HookWorker::start(
+            bindings,
+            service.clone(),
+            desktop_state.native_commands.clone(),
+            desktop_state.native_command_drops.clone(),
+        ) {
+            Ok(worker) => *low_level = Some(worker),
+            Err(error) => errors.push(NativeProblem::new(
+                "low_level_shortcuts_unavailable",
+                format!("Low-level shortcuts unavailable: {error}"),
+            )),
+        }
+        drop(low_level);
+        let startup = if prefs.startup {
+            app.autolaunch().enable()
+        } else {
+            app.autolaunch().disable()
+        };
+        if let Err(error) = startup {
+            errors.push(NativeProblem::new(
+                "startup_registration_failed",
+                format!("Windows startup: {error}"),
+            ));
+        }
+        return errors;
+    }
+    drop(low_level);
+    let actions = hotkey_actions(prefs);
     for (key, action, label) in actions {
         if let Some(key) = key {
             let result = app
@@ -547,7 +598,7 @@ fn apply_native(app: &tauri::AppHandle, prefs: &Preferences) -> Vec<NativeProble
                     }
                 });
             if let Err(error) = result {
-                errors.push(NativeProblem::shortcut(key, error));
+                errors.push(NativeProblem::shortcut(&key, error));
             }
         }
     }
@@ -565,6 +616,41 @@ fn apply_native(app: &tauri::AppHandle, prefs: &Preferences) -> Vec<NativeProble
     errors
 }
 
+fn hotkey_actions(prefs: &Preferences) -> [(Option<String>, &'static str, &'static str); 6] {
+    [
+        (
+            prefs.hotkeys.start_delay.clone(),
+            "start_delay",
+            "Raccourci délai / Delay hotkey",
+        ),
+        (
+            prefs.hotkeys.go_live.clone(),
+            "go_live",
+            "Raccourci direct / Go live hotkey",
+        ),
+        (
+            prefs.hotkeys.toggle_overlay.clone(),
+            "toggle_overlay",
+            "Raccourci overlay / Overlay hotkey",
+        ),
+        (
+            prefs.hotkeys.custom_delay.clone(),
+            "custom_delay",
+            "Raccourci délai perso / Custom delay hotkey",
+        ),
+        (
+            prefs.hotkeys.dump.clone(),
+            "dump",
+            "Raccourci couper / Dump hotkey",
+        ),
+        (
+            prefs.hotkeys.panic.clone(),
+            "panic",
+            "Raccourci panique / Panic hotkey",
+        ),
+    ]
+}
+
 fn emit_desktop_status(app: &tauri::AppHandle, errors: &[NativeProblem]) {
     if let Err(error) = app.emit("desktop-status", status_payload(errors)) {
         eprintln!("Cannot notify native settings status: {error}");
@@ -576,7 +662,7 @@ fn apply_engine_preferences(
     service: &Service,
     prefs: &Preferences,
 ) -> Vec<NativeProblem> {
-    let mut errors = apply_native(app, prefs);
+    let mut errors = apply_native(app, service, prefs);
     if let Some(warning) = service.configuration_warning_once() {
         errors.extend(configuration_problems(&warning));
     }
@@ -726,6 +812,7 @@ fn main() {
                 ),
             };
             let (native_commands, commands) = tokio::sync::mpsc::channel(NATIVE_COMMAND_QUEUE);
+            let native_command_drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
             app.manage(DesktopState {
                 running: Mutex::new(running),
                 info: Mutex::new(info),
@@ -733,8 +820,14 @@ fn main() {
                 web,
                 lifecycle: tokio::sync::Mutex::new(()),
                 native_commands,
+                native_command_drops,
+                low_level_hotkeys: Mutex::new(None),
             });
             tauri::async_runtime::spawn(dispatch_native_commands(app.handle().clone(), commands));
+            tauri::async_runtime::spawn(watch_native_command_drops(
+                app.handle().clone(),
+                app.state::<DesktopState>().native_command_drops.clone(),
+            ));
             if let Some(service) = watched_engine {
                 watch_engine(app.handle(), &service);
                 alerts::watch_incidents(app.handle(), &service);
@@ -798,6 +891,16 @@ fn main() {
     app.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
             let state = handle.state::<DesktopState>();
+            if let Some(mut worker) = state
+                .low_level_hotkeys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                if let Err(error) = worker.stop() {
+                    eprintln!("Cannot stop the low-level keyboard hook: {error}");
+                }
+            }
             // The engine is stopped even if a panic poisoned the state.
             let running = tauri::async_runtime::block_on(engine_for_exit(
                 &state.lifecycle,

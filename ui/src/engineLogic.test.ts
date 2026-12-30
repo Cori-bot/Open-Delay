@@ -263,7 +263,7 @@ describe('shortcuts', () => {
     expect(hotkeyCommand('F2', prefs)).toBeNull();
   });
   it('uses 5 s when an older engine omits dump_seconds', () => {
-    const old = { ...defaultPreferences, hotkeys: { start_delay: null, go_live: null, toggle_overlay: null, custom_delay: null, custom_delay_ms: 60000, dump: 'Ctrl+D' } };
+    const old = { ...defaultPreferences, hotkeys: { mode: 'standard' as const, start_delay: null, go_live: null, toggle_overlay: null, custom_delay: null, custom_delay_ms: 60000, dump: 'Ctrl+D' } };
     expect(hotkeyCommand('Ctrl+D', old)).toEqual({ action: 'dump', seconds: 5 });
   });
 });

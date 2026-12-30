@@ -1,3 +1,4 @@
+use global_hotkey::hotkey::HotKey;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -99,6 +100,7 @@ impl Default for Preferences {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Hotkeys {
+    pub mode: HotkeyMode,
     pub start_delay: Option<String>,
     pub go_live: Option<String>,
     pub toggle_overlay: Option<String>,
@@ -111,9 +113,17 @@ pub struct Hotkeys {
     /// Seconds cut by the dump shortcut and the dashboard button (1–600).
     pub dump_seconds: u64,
 }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyMode {
+    #[default]
+    Standard,
+    LowLevel,
+}
 impl Default for Hotkeys {
     fn default() -> Self {
         Self {
+            mode: HotkeyMode::Standard,
             start_delay: None,
             go_live: None,
             toggle_overlay: None,
@@ -256,7 +266,29 @@ impl Config {
         .into_iter()
         .flatten()
         {
-            if key.len() > 80 || key.trim().is_empty() || !hotkeys.insert(key.to_lowercase()) {
+            let parsed = (key.len() <= 80 && !key.trim().is_empty())
+                .then(|| key.parse::<HotKey>().ok())
+                .flatten();
+            let Some(parsed) = parsed else {
+                return Err(CoreError::Invalid("Invalid or duplicate hotkey".into()));
+            };
+            let naked_f13_f24 = parsed.mods.is_empty()
+                && matches!(
+                    parsed.key,
+                    global_hotkey::hotkey::Code::F13
+                        | global_hotkey::hotkey::Code::F14
+                        | global_hotkey::hotkey::Code::F15
+                        | global_hotkey::hotkey::Code::F16
+                        | global_hotkey::hotkey::Code::F17
+                        | global_hotkey::hotkey::Code::F18
+                        | global_hotkey::hotkey::Code::F19
+                        | global_hotkey::hotkey::Code::F20
+                        | global_hotkey::hotkey::Code::F21
+                        | global_hotkey::hotkey::Code::F22
+                        | global_hotkey::hotkey::Code::F23
+                        | global_hotkey::hotkey::Code::F24
+                );
+            if parsed.mods.is_empty() && !naked_f13_f24 || !hotkeys.insert(parsed.id) {
                 return Err(CoreError::Invalid("Invalid or duplicate hotkey".into()));
             }
         }
@@ -625,6 +657,40 @@ const STREAM_KEY_ENTROPY_BITS: f64 = 3.6;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn valid_config() -> Config {
+        Config::initial()
+    }
+
+    #[test]
+    fn hotkey_mode_defaults_to_standard_and_is_backward_compatible() {
+        let prefs: Preferences = serde_json::from_str(r#"{"language":"en"}"#).unwrap();
+        assert_eq!(prefs.hotkeys.mode, HotkeyMode::Standard);
+
+        let encoded = serde_json::to_string(&Hotkeys {
+            mode: HotkeyMode::LowLevel,
+            ..Hotkeys::default()
+        })
+        .unwrap();
+        assert!(encoded.contains("\"mode\":\"low_level\""));
+    }
+
+    #[test]
+    fn hotkey_validation_is_canonical_and_allows_naked_f13_to_f24() {
+        let mut config = valid_config();
+        config.preferences.hotkeys.start_delay = Some("Ctrl + Shift + A".into());
+        config.preferences.hotkeys.go_live = Some("shift+control+KeyA".into());
+        assert!(config.validate().is_err());
+
+        config.preferences.hotkeys.go_live = Some("F13".into());
+        assert!(config.validate().is_ok());
+        config.preferences.hotkeys.go_live = Some("F24".into());
+        assert!(config.validate().is_ok());
+        config.preferences.hotkeys.go_live = Some("F12".into());
+        assert!(config.validate().is_err());
+        config.preferences.hotkeys.go_live = Some("A".into());
+        assert!(config.validate().is_err());
+    }
 
     #[test]
     fn stream_key_heuristic() {

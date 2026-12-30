@@ -25,6 +25,7 @@ export function isPreferences(value: unknown): value is Preferences {
     && number(value.disk_bytes) && number(value.cache_bytes) && port(value.api_port) && port(value.rtmp_port)
     && ['lan_ingest', 'startup', 'quit_on_close', 'onboarding_complete'].every(key => typeof value[key] === 'boolean')
     && ['start_delay', 'go_live', 'toggle_overlay', 'custom_delay'].every(key => keys[key] === null || text(keys[key]) && keys[key].length <= 80)
+    && (keys.mode === undefined || keys.mode === 'standard' || keys.mode === 'low_level')
     && number(keys.custom_delay_ms) && keys.custom_delay_ms >= 1000 && keys.custom_delay_ms <= 600000
     // K6 fields are absent on older engines.
     && ['dump', 'panic'].every(key => keys[key] === undefined || keys[key] === null || text(keys[key]) && keys[key].length <= 80)
@@ -32,7 +33,11 @@ export function isPreferences(value: unknown): value is Preferences {
     // Alert preferences are absent on older engines and strictly typed when present.
     && isAlerts(value.alerts);
 }
-export function parsePreferences(value: unknown): Preferences { return isPreferences(value) ? value : invalid('preferences'); }
+export function parsePreferences(value: unknown): Preferences {
+  if (!isPreferences(value)) return invalid('preferences');
+  // Engines and backups created before hotkey capture modes omit this field.
+  return { ...value, hotkeys: { ...value.hotkeys, mode: value.hotkeys.mode ?? 'standard' } };
+}
 
 function isRouteConfig(value: unknown): value is RouteConfig {
   return object(value) && ['id', 'name', 'platform', 'local_app', 'upstream_url'].every(key => text(value[key]))
