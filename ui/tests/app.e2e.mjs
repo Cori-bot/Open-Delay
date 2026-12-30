@@ -7,9 +7,9 @@ const server = await createServer({ server: { host: '127.0.0.1', port: 0, strict
 let browser;
 const pages = ['dashboard','routes','overlay','streamdeck','setup','help','settings'];
 const preferences = { language:'fr', mode:'instant', buffer_ms:60000, disk_bytes:2147483648, cache_bytes:67108864, api_port:49154, rtmp_port:49155, lan_ingest:false, startup:false, quit_on_close:false, onboarding_complete:true, hotkeys:{start_delay:null,go_live:null,toggle_overlay:null,custom_delay:null,custom_delay_ms:60000}, alerts:{sound_on_hotkey:false,sound_on_incident:true,notify_on_incident:true} };
-const route = {id:'youtube',name:'YouTube',platform:'youtube',local_app:'youtube',upstream_url:'rtmp://a.rtmp.youtube.com/live2',enabled:true,include_in_group:true};
+const route = {id:'youtube',name:'YouTube',platform:'youtube',local_app:'youtube',upstream_url:'rtmp://a.rtmp.youtube.com/live2',enabled:true,include_in_group:true,mirrors:[{id:'mirror-a',name:'Backup',platform:'custom',upstream_url:'rtmps://backup.example/app',enabled:true,key_storage:'credential_manager'}]};
 let configuredRoutes = [route];
-const runtime = {id:'youtube',is_connected:true,generation:1,transport_state:'connected',effective_mode:'instant_delayed',desired_delay_ms:30000,effective_delay_ms:30000,bandwidth_test:true,buffer:{fill_ms:60000,target_ms:60000,ready:true,degraded:false,size_bytes:5000000},bytes_received:10000000,bytes_sent:9000000,error:null,warnings:[{code:'keyframe_interval',severity:'error',detail:'Keyframe interval up to 6000 ms',params:{interval_ms:6000,recommended_ms:2000,max_ms:4000,irregular:false}},{code:'bitrate_spike',severity:'warning',detail:'Spike',params:{peak_kbps:9000,declared_kbps:6000}}]};
+const runtime = {id:'youtube',is_connected:true,generation:1,transport_state:'connected',effective_mode:'instant_delayed',desired_delay_ms:30000,effective_delay_ms:30000,bandwidth_test:true,mirrors:[{id:'mirror-a',state:'connected',key_set:true}],buffer:{fill_ms:60000,target_ms:60000,ready:true,degraded:false,size_bytes:5000000},bytes_received:10000000,bytes_sent:9000000,error:null,warnings:[{code:'keyframe_interval',severity:'error',detail:'Keyframe interval up to 6000 ms',params:{interval_ms:6000,recommended_ms:2000,max_ms:4000,irregular:false}},{code:'bitrate_spike',severity:'warning',detail:'Spike',params:{peak_kbps:9000,declared_kbps:6000}}]};
 const metrics = {process:{cpu_percent:0.3,cpu_window_ms:10000,logical_cores:8,working_set_bytes:14680064},history:{used_bytes:1288490189,capacity_bytes:2147483648,write_queue_bytes:0,write_queue_limit_bytes:67108864}};
 const summaryMock = {
   active: {
@@ -69,6 +69,7 @@ try {
     let failLanguageSave = false;
     let lanReads = 0;
     let onlineDiscoveries = 0;
+    let mirrorKeyDeletes = 0;
     const metricsFail = width === 640;
     const warnings = [];
     page.on('pageerror', e=>errors.push(e.message));
@@ -89,6 +90,7 @@ try {
       else if(url.pathname.endsWith('/routes')) { routeReads++; data={routes:configuredRoutes}; }
       else if(url.pathname.endsWith('/servers/discover')) { const input=routeRequest.request().postDataJSON(); onlineDiscoveries += input.online ? 1 : 0; data={servers:[{name:'Default',url:'rtmps://ingest.global-contribute.live-video.net/app'},{name:'Europe (Paris)',url:'rtmps://euw30.contribute.live-video.net/app'}],active_url:input.platform==='twitch'?'rtmps://obs-profile.example/app':null}; }
       else if(url.pathname.endsWith('/servers/probe')) data={results:[{url:'rtmps://ingest.global-contribute.live-video.net/app',rtt_ms:84},{url:'rtmps://euw30.contribute.live-video.net/app',rtt_ms:32}],recommended_url:'rtmps://euw30.contribute.live-video.net/app'};
+      else if(url.pathname.endsWith('/mirrors/mirror-a/key') && routeRequest.request().method() === 'DELETE') { mirrorKeyDeletes++; data={success:true}; }
       else if(url.pathname.endsWith('/metrics')) { if (metricsFail) return routeRequest.fulfill({status:500,contentType:'application/json',body:'{}'}); data=metrics; }
       else if(url.pathname.endsWith('/summary')) data=summaryMock;
       else if(url.pathname.endsWith('/support-report')) data=supportReportMock;
@@ -135,12 +137,43 @@ try {
       if (current === 'routes' && (width === 320 || width === 1440)) {
         // Step 6: OBS profile and Twitch network requests happen only after explicit clicks.
         assert.equal(onlineDiscoveries, 0, `${lang}/${width}: no online Twitch request on page load`);
+        // Unsaved mirror keys must be discarded when their destination changes, even if it is restored.
+        status.routes = [{ ...runtime, is_connected: false }];
+        await page.getByRole('button', { name: lang === 'fr' ? 'Modifier la destination' : 'Edit destination', exact: true }).first().click();
+        const existingDialog = page.getByRole('dialog');
+        const mirrorCard = existingDialog.locator('.mirror-editor-card').first();
+        const mirrorKey = mirrorCard.locator('.mirror-key-label input');
+        const mirrorServer = mirrorCard.locator('input[placeholder="rtmps://server.example/app"]');
+        await mirrorKey.fill('temporary-mirror-key');
+        await mirrorServer.fill('rtmps://changed.example/app');
+        assert.equal(await mirrorKey.inputValue(), '', `${lang}/${width}: changing mirror destination clears the typed key`);
+        await mirrorServer.fill('rtmps://backup.example/app');
+        assert.equal(await mirrorKey.inputValue(), '', `${lang}/${width}: returning to the original destination does not restore the typed key`);
+        await mirrorKey.fill('temporary-mirror-key');
+        await mirrorCard.getByRole('button', { name: lang === 'fr' ? 'Supprimer la clé' : 'Remove key', exact: true }).click();
+        assert.equal(await mirrorKey.inputValue(), '', `${lang}/${width}: deleting the stored key clears the typed replacement`);
+        assert.equal(mirrorKeyDeletes, 1, `${lang}/${width}: stored key deletion reaches the API`);
+        await page.keyboard.press('Escape');
+        await existingDialog.waitFor({ state: 'detached', timeout: 3000 });
+        status.routes = [runtime];
         // Platforms without an output are offered as "Add" chips.
         await page.getByRole('button', { name: lang === 'fr' ? 'Ajouter Twitch' : 'Add Twitch', exact: true }).click();
         const dialog = page.getByRole('dialog');
-        const server = dialog.locator('input[placeholder="rtmps://server.example/app"]');
+        const server = dialog.locator('input[placeholder="rtmps://server.example/app"]').first();
         assert.equal(await server.inputValue(), 'rtmps://ingest.global-contribute.live-video.net/app');
         assert.equal(onlineDiscoveries, 0, `${lang}/${width}: no online request when the form opens`);
+        const mirrorAdd = dialog.getByRole('button', { name: lang === 'fr' ? 'Ajouter un miroir' : 'Add mirror', exact: true });
+        for (let index = 0; index < 7; index++) await mirrorAdd.click();
+        assert.equal(await dialog.locator('.mirror-editor-card').count(), 7, `${lang}/${width}: mirror limit is seven`);
+        assert.equal(await mirrorAdd.isDisabled(), true, `${lang}/${width}: cannot add an eighth mirror`);
+        assert.match(await dialog.locator('.mirror-editor-card').first().innerText(), lang === 'fr' ? /Coffre Windows \(par défaut\)/ : /Windows Credential Manager \(default\)/);
+        assert.equal(await dialog.locator('.mirror-key-label input').first().getAttribute('type'), 'password');
+        assert.equal(await dialog.locator('.mirror-key-label input').first().isDisabled(), true, 'unsaved route cannot send a mirror key');
+        await dialog.getByRole('button', { name: lang === 'fr' ? 'Retirer le miroir' : 'Remove mirror', exact: true }).first().click();
+        assert.equal(await dialog.locator('.mirror-editor-card').count(), 6);
+        await dialog.getByRole('button', { name: lang === 'fr' ? 'Enregistrer' : 'Save', exact: true }).click();
+        assert.match(await dialog.getByRole('alert').last().innerText(), lang === 'fr' ? /adresses des miroirs activés/ : /enabled mirror addresses/);
+        assert.equal(await dialog.locator('.mirror-editor-card input[aria-invalid="true"]').count(), 6, 'each enabled mirror URL is validated');
         await dialog.getByRole('button', { name: lang === 'fr' ? 'Importer depuis le profil OBS' : 'Import from OBS profile', exact: true }).click();
         await dialog.getByRole('button', { name: lang === 'fr' ? 'Utiliser ce serveur' : 'Use this server', exact: true }).waitFor();
         await dialog.getByRole('button', { name: lang === 'fr' ? 'Utiliser ce serveur' : 'Use this server', exact: true }).click();
@@ -167,7 +200,7 @@ try {
           await dialog.getByRole('button', { name: lang === 'fr' ? 'Tester les serveurs' : 'Test servers', exact: true }).click();
           await dialog.getByText(lang === 'fr' ? 'Aucun profil OBS actif détecté. Le catalogue de serveurs reste disponible.' : 'No active OBS profile was detected. The server catalog is still available.', { exact: true }).waitFor();
           await dialog.locator('.destination-server-item').first().waitFor();
-          assert.equal(await dialog.locator('input[placeholder="rtmps://server.example/app"]').inputValue(), '');
+          assert.equal(await dialog.locator('input[placeholder="rtmps://server.example/app"]').first().inputValue(), '');
           assert.equal(onlineDiscoveries, 1, `${lang}: only Twitch discovery can use the online catalog`);
           await page.keyboard.press('Escape');
           await dialog.waitFor({ state: 'detached', timeout: 3000 });
@@ -178,6 +211,7 @@ try {
         assert.ok(await badge.isVisible(), `${lang}/${width}/${current}: warning badge`);
         assert.match(await badge.innerText(), lang === 'fr' ? /Réglages OBS/ : /OBS settings/);
         assert.match(await page.locator('.state-pill').first().innerText(), lang === 'fr' ? /DÉLAI ACTIF/ : /DELAY ACTIVE/, `${lang}/${width}/${current}: delay state kept`);
+        if (current === 'routes') assert.match(await page.locator('.route-mirror-statuses').first().innerText(), lang === 'fr' ? /Backup: Connecté/ : /Backup: Connected/);
         if (current === 'routes') assert.match(await page.locator('.bandwidth-test-indicator').first().innerText(), lang === 'fr' ? /Test de débit OBS actif/ : /OBS bandwidth test active/);
         const box = await badge.boundingBox();
         assert.ok(box && box.x >= 0 && box.x + box.width <= width + 1, `${lang}/${width}/${current}: badge inside viewport`);
@@ -627,7 +661,7 @@ try {
       const secondCard = page.locator('.route-card').filter({hasText:second.name});
       await secondCard.getByRole('button',{name:'Modifier la destination',exact:true}).click();
       const secondDialog = page.getByRole('dialog');
-      assert.equal(await secondDialog.getByLabel('Nom',{exact:true}).inputValue(),second.name);
+      assert.equal(await secondDialog.getByLabel('Nom',{exact:true}).first().inputValue(),second.name);
       await secondDialog.getByRole('button',{name:'Retirer cette destination',exact:true}).click();
       assert.match(await secondDialog.getByRole('alert').innerText(),/YouTube secondaire/);
       await secondDialog.getByRole('button',{name:'Annuler',exact:true}).click();
@@ -804,7 +838,7 @@ try {
     // Only the address and local path change in the dock; the desktop must follow without a reload.
     await dock.getByRole('button',{name:'Modifier la destination',exact:true}).first().click();
     const dialog = dock.getByRole('dialog');
-    await dialog.getByLabel('Serveur de destination').fill('rtmps://b.rtmps.youtube.com/live2');
+    await dialog.getByLabel('Serveur de destination').first().fill('rtmps://b.rtmps.youtube.com/live2');
     await dialog.getByLabel('Chemin RTMP local').fill('youtube-main');
     await dialog.getByRole('button',{name:'Enregistrer',exact:true}).click();
     await dialog.waitFor({state:'detached'});

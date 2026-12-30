@@ -165,6 +165,40 @@ pub struct Route {
     pub upstream_url: String,
     pub enabled: bool,
     pub include_in_group: bool,
+    #[serde(default)]
+    pub mirrors: Vec<MirrorTarget>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MirrorTarget {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub upstream_url: String,
+    pub enabled: bool,
+    pub key_storage: MirrorKeyStorage,
+}
+
+impl Default for MirrorTarget {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            platform: String::new(),
+            upstream_url: String::new(),
+            enabled: false,
+            key_storage: MirrorKeyStorage::CredentialManager,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorKeyStorage {
+    #[default]
+    CredentialManager,
+    SessionOnly,
 }
 impl Route {
     /// True when the configured upstream sends media (and the stream key) in
@@ -174,7 +208,59 @@ impl Route {
         // surrounding whitespace), not the first seven characters.
         url::Url::parse(&self.upstream_url).is_ok_and(|url| url.scheme() == "rtmp")
     }
+
+    pub fn validate_mirrors(&self) -> Result<(), CoreError> {
+        if self.mirrors.len() > 7 {
+            return Err(CoreError::Invalid("Too many mirrors".into()));
+        }
+        let mut ids = HashSet::new();
+        for mirror in &self.mirrors {
+            if mirror.id.is_empty()
+                || mirror.id.len() > 64
+                || !mirror
+                    .id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                || !ids.insert(&mirror.id)
+            {
+                return Err(CoreError::Invalid("Invalid or duplicate mirror id".into()));
+            }
+            if mirror.name.is_empty()
+                || mirror.name.chars().count() > 80
+                || mirror.platform.len() > 32
+            {
+                return Err(CoreError::Invalid("Invalid mirror name".into()));
+            }
+            if mirror.upstream_url.trim() != mirror.upstream_url {
+                return Err(CoreError::Invalid(
+                    "The mirror URL must not start or end with spaces".into(),
+                ));
+            }
+            if mirror.upstream_url.is_empty() && !mirror.enabled {
+                continue;
+            }
+            let url = url::Url::parse(&mirror.upstream_url)
+                .map_err(|_| CoreError::Invalid("Invalid mirror URL".into()))?;
+            if !matches!(url.scheme(), "rtmp" | "rtmps")
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || url.path().len() > 512
+                || url
+                    .path_segments()
+                    .into_iter()
+                    .flatten()
+                    .any(looks_like_stream_key)
+            {
+                return Err(CoreError::Invalid("Mirror must be an RTMP(S) server URL without credentials, stream key, query or fragment".into()));
+            }
+        }
+        Ok(())
+    }
 }
+
 /// Result of [`Config::load_recovering`].
 #[derive(Debug, Clone)]
 pub struct LoadOutcome {
@@ -236,6 +322,7 @@ impl Config {
                 upstream_url: upstream.into(),
                 enabled: id == "twitch",
                 include_in_group: true,
+                mirrors: Vec::new(),
             });
         }
         config
@@ -304,6 +391,7 @@ impl Config {
             // SEC7 (key-like server path) is checked when a route is
             // written (`validate_route`), not on the whole configuration.
             Self::validate_route_shape(route)?;
+            route.validate_mirrors()?;
             if !ids.insert(&route.id) || !apps.insert(&route.local_app) {
                 return Err(CoreError::Invalid(
                     "Route ids and local paths must be unique".into(),
@@ -316,6 +404,7 @@ impl Config {
     /// key pasted in the server URL path).
     pub fn validate_route(route: &Route) -> Result<(), CoreError> {
         Self::validate_route_shape(route)?;
+        route.validate_mirrors()?;
         // What is saved is exactly what is connected to.
         if route.upstream_url.trim() != route.upstream_url {
             return Err(CoreError::Invalid(
@@ -660,6 +749,27 @@ const STREAM_KEY_ENTROPY_BITS: f64 = 3.6;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirrors_default_validate_and_round_trip_without_keys() {
+        let mut route = Config::initial().routes.remove(0);
+        let mirror = MirrorTarget {
+            id: "yt".into(),
+            name: "YouTube".into(),
+            platform: "youtube".into(),
+            upstream_url: "rtmps://a.rtmps.youtube.com/live2".into(),
+            enabled: true,
+            key_storage: MirrorKeyStorage::default(),
+        };
+        route.mirrors.push(mirror.clone());
+        assert!(Config::validate_route(&route).is_ok());
+        assert_eq!(mirror.key_storage, MirrorKeyStorage::CredentialManager);
+        route.mirrors.push(mirror);
+        assert!(Config::validate_route(&route).is_err());
+        route.mirrors.truncate(1);
+        route.mirrors[0].upstream_url = "rtmp://example.com/live/abc123def456ghi7890".into();
+        assert!(Config::validate_route(&route).is_err());
+    }
 
     fn valid_config() -> Config {
         Config::initial()

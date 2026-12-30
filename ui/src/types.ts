@@ -1,7 +1,10 @@
 export type Language = 'fr' | 'en';
 export type Mode = 'instant' | 'overlay';
-export type RouteConfig = { id: string; name: string; platform: string; local_app: string; upstream_url: string; enabled: boolean; include_in_group: boolean };
-export type RouteStatus = { id: string; name?: string; platform?: string; enabled?: boolean; include_in_group?: boolean; revision?: number; recovery?: string; bandwidth_test?: boolean; draining?: boolean; drain_remaining_ms?: number; is_connected: boolean; generation: number; transport_state: string; effective_mode: string; desired_delay_ms: number; effective_delay_ms: number; actual_latency_ms?: number; buffer: { fill_ms: number; target_ms: number; ready: boolean; degraded: boolean; size_bytes: number }; bytes_received: number; bytes_sent: number; error?: string | null; warnings?: RouteWarning[] };
+export type MirrorKeyStorage = 'credential_manager' | 'session_only';
+export type RouteMirror = { id: string; name: string; platform: string; upstream_url: string; enabled: boolean; key_storage: MirrorKeyStorage };
+export type MirrorStatus = { id: string; state: 'disabled' | 'missing_key' | 'connecting' | 'connected' | 'retrying' | 'error'; key_set: boolean };
+export type RouteConfig = { id: string; name: string; platform: string; local_app: string; upstream_url: string; enabled: boolean; include_in_group: boolean; mirrors?: RouteMirror[] };
+export type RouteStatus = { id: string; name?: string; platform?: string; enabled?: boolean; include_in_group?: boolean; revision?: number; recovery?: string; bandwidth_test?: boolean; draining?: boolean; drain_remaining_ms?: number; mirrors?: MirrorStatus[]; is_connected: boolean; generation: number; transport_state: string; effective_mode: string; desired_delay_ms: number; effective_delay_ms: number; actual_latency_ms?: number; buffer: { fill_ms: number; target_ms: number; ready: boolean; degraded: boolean; size_bytes: number }; bytes_received: number; bytes_sent: number; error?: string | null; warnings?: RouteWarning[] };
 export type DiscoveredServer = { name: string; url: string };
 export type ServerDiscovery = { servers: DiscoveredServer[]; active_url: string | null };
 export type ServerProbeResult = { url: string; rtt_ms: number | null };

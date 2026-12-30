@@ -54,6 +54,7 @@ fn local_service(dir: &std::path::Path) -> Service {
         metrics: Default::default(),
         desktop: Default::default(),
         secrets: Arc::new(open_delay_core::MemorySecretStore::default()),
+        mirror_session_keys: Arc::default(),
         persist_lan_secret_in_config: true,
         logger: Arc::new(open_delay_service::logging::FileLogger::disabled()),
         summary: Arc::new(open_delay_service::summary::StreamTracker::in_memory()),
@@ -1409,6 +1410,328 @@ fn lan_secret_of(service: &Service) -> String {
         .clone()
 }
 
+#[tokio::test]
+async fn mirror_keys_are_authenticated_hidden_and_purged_when_url_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let mut route = service.lock_controller().config().routes[0].clone();
+    route.mirrors.push(open_delay_core::MirrorTarget {
+        id: "yt".into(),
+        name: "YouTube".into(),
+        platform: "youtube".into(),
+        upstream_url: "rtmps://youtube.example/live".into(),
+        enabled: true,
+        key_storage: open_delay_core::MirrorKeyStorage::CredentialManager,
+    });
+    service
+        .edit_config(move |controller| {
+            controller
+                .upsert_route(route.clone())
+                .map_err(open_delay_service::Refusal::from)
+        })
+        .await
+        .unwrap();
+    let app = api::router(service.clone());
+    let key = "mirror-secret-never-returned";
+    let response = app
+        .clone()
+        .oneshot(
+            authenticated("/api/v1/routes/twitch/mirrors/yt/key")
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(format!("{{\"key\":\"{key}\"}}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mirror = service.lock_controller().config().routes[0].mirrors[0].clone();
+    assert_eq!(service.mirror_key("twitch", &mirror).unwrap().as_str(), key);
+    for path in ["/api/v1/routes", "/api/v1/status", "/api/v1/backup/export"] {
+        let response = app
+            .clone()
+            .oneshot(authenticated(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(!body_text(response).await.contains(key));
+    }
+    let changed = service.lock_controller().config().routes[0].clone();
+    let mut changed = changed;
+    changed.mirrors[0].upstream_url = "rtmps://other.example/live".into();
+    service
+        .edit_config(move |controller| {
+            controller
+                .upsert_route(changed.clone())
+                .map_err(open_delay_service::Refusal::from)
+        })
+        .await
+        .unwrap();
+    let changed = service.lock_controller().config().routes[0].mirrors[0].clone();
+    assert!(service.mirror_key("twitch", &changed).is_none());
+}
+
+#[tokio::test]
+async fn mirror_key_purge_failures_abort_config_changes_and_key_mutations_are_serialized() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(PersistentMockSecretStore::new(false));
+    let mut service = local_service(dir.path());
+    service.secrets = vault.clone();
+    let mut route = service.lock_controller().config().routes[0].clone();
+    route.mirrors.push(open_delay_core::MirrorTarget {
+        id: "yt".into(),
+        name: "YouTube".into(),
+        platform: "youtube".into(),
+        upstream_url: "rtmps://youtube.example/live".into(),
+        enabled: true,
+        key_storage: open_delay_core::MirrorKeyStorage::CredentialManager,
+    });
+    service
+        .edit_config(move |controller| {
+            controller
+                .upsert_route(route.clone())
+                .map_err(open_delay_service::Refusal::from)
+        })
+        .await
+        .unwrap();
+    let app = api::router(service.clone());
+    let response = app
+        .clone()
+        .oneshot(
+            authenticated("/api/v1/routes/twitch/mirrors/yt/key")
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"key":"preserved-key"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let status = service.snapshot().unwrap();
+    assert_eq!(status["routes"][0]["mirrors"][0]["key_set"], true);
+    let reads = vault.gets.load(std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..20 {
+        service.snapshot().unwrap();
+    }
+    assert_eq!(vault.gets.load(std::sync::atomic::Ordering::SeqCst), reads);
+
+    vault
+        .fail_delete
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let response = app
+        .clone()
+        .oneshot(
+            authenticated("/api/v1/routes/twitch/mirrors/yt/key")
+                .method("DELETE")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(body_text(response)
+        .await
+        .contains("Credential store unavailable"));
+
+    let (_, _, backup) = send(&app, "GET", "/api/v1/backup/export", None, "").await;
+    let (status, _, import_error) = send(
+        &app,
+        "POST",
+        "/api/v1/backup/import",
+        JSON,
+        &backup.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{import_error}");
+    assert!(import_error["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("purge"));
+
+    let mut changed = service.lock_controller().config().routes[0].clone();
+    changed.mirrors[0].upstream_url = "rtmps://other.example/live".into();
+    let result = service
+        .edit_config(move |controller| {
+            controller
+                .upsert_route(changed.clone())
+                .map_err(open_delay_service::Refusal::from)
+        })
+        .await;
+    assert!(matches!(result, Err(EditError::NotSaved(_))));
+    assert_eq!(
+        service.lock_controller().config().routes[0].mirrors[0].upstream_url,
+        "rtmps://youtube.example/live"
+    );
+    vault
+        .fail_delete
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let response = app
+        .clone()
+        .oneshot(
+            authenticated("/api/v1/routes/twitch/mirrors/yt/key")
+                .method("DELETE")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        service.snapshot().unwrap()["routes"][0]["mirrors"][0]["key_set"],
+        false
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            authenticated("/api/v1/routes/twitch/mirrors/yt/key")
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"key":"preserved-key-again"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Key writes and deletes refuse while a publisher is connected.
+    let generation = service.lock_controller().connect("twitch").unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            authenticated("/api/v1/routes/twitch/mirrors/yt/key")
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"key":"new-key"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = app
+        .clone()
+        .oneshot(
+            authenticated("/api/v1/routes/twitch/mirrors/yt/key")
+                .method("DELETE")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    service
+        .lock_controller()
+        .disconnect("twitch", generation)
+        .unwrap();
+
+    vault.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, _, reset_error) = send(&app, "POST", "/api/v1/reset", JSON, "{}").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reset_error}");
+    assert_eq!(
+        service.snapshot().unwrap()["routes"][0]["mirrors"][0]["key_set"],
+        true
+    );
+    assert_eq!(
+        service.lock_controller().config().routes[0].mirrors[0].upstream_url,
+        "rtmps://youtube.example/live"
+    );
+    vault.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (status, _, reset) = send(&app, "POST", "/api/v1/reset", JSON, "{}").await;
+    assert_eq!(status, StatusCode::OK, "{reset}");
+    assert!(service.lock_controller().config().routes[0]
+        .mirrors
+        .is_empty());
+}
+
+#[tokio::test]
+async fn session_mirror_keys_are_purged_on_url_change_and_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = local_service(dir.path());
+    let mut route = service.lock_controller().config().routes[0].clone();
+    route.mirrors.push(open_delay_core::MirrorTarget {
+        id: "yt".into(),
+        name: "YouTube".into(),
+        platform: "youtube".into(),
+        upstream_url: "rtmps://youtube.example/live".into(),
+        enabled: true,
+        key_storage: open_delay_core::MirrorKeyStorage::SessionOnly,
+    });
+    service
+        .edit_config(move |controller| {
+            controller
+                .upsert_route(route.clone())
+                .map_err(open_delay_service::Refusal::from)
+        })
+        .await
+        .unwrap();
+    let app = api::router(service.clone());
+    let (status, _, saved) = send(
+        &app,
+        "POST",
+        "/api/v1/routes/twitch/mirrors/yt/key",
+        JSON,
+        r#"{"key":"session-secret"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        service.snapshot().unwrap()["routes"][0]["mirrors"][0]["key_set"],
+        true
+    );
+    let mirror = service.lock_controller().config().routes[0].mirrors[0].clone();
+    assert_eq!(
+        service.mirror_key("twitch", &mirror).unwrap().as_str(),
+        "session-secret"
+    );
+
+    let mut changed = service.lock_controller().config().routes[0].clone();
+    changed.mirrors[0].upstream_url = "rtmps://other.example/live".into();
+    service
+        .edit_config(move |controller| {
+            controller
+                .upsert_route(changed.clone())
+                .map_err(open_delay_service::Refusal::from)
+        })
+        .await
+        .unwrap();
+    let mirror = service.lock_controller().config().routes[0].mirrors[0].clone();
+    assert!(service.mirror_key("twitch", &mirror).is_none());
+    assert_eq!(
+        service.snapshot().unwrap()["routes"][0]["mirrors"][0]["key_set"],
+        false
+    );
+    let (status, _, saved) = send(
+        &app,
+        "POST",
+        "/api/v1/routes/twitch/mirrors/yt/key",
+        JSON,
+        r#"{"key":"session-secret-after-url-change"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        service.snapshot().unwrap()["routes"][0]["mirrors"][0]["key_set"],
+        true
+    );
+
+    let exported = send(&app, "GET", "/api/v1/backup/export", None, "").await.2;
+    let (status, _, imported) = send(
+        &app,
+        "POST",
+        "/api/v1/backup/import",
+        JSON,
+        &exported.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    let current = service.lock_controller().config().routes[0].mirrors[0].clone();
+    assert!(service.mirror_key("twitch", &current).is_none());
+    assert_eq!(
+        service.snapshot().unwrap()["routes"][0]["mirrors"][0]["key_set"],
+        false
+    );
+}
+
 /// The LAN secret is only returned by the dedicated LAN endpoint.
 #[tokio::test]
 async fn lan_secret_never_leaves_through_status_sse_overlay_or_diagnostics() {
@@ -2681,6 +3004,8 @@ async fn app_after(
 struct PersistentMockSecretStore {
     inner: open_delay_core::MemorySecretStore,
     fail: std::sync::atomic::AtomicBool,
+    fail_delete: std::sync::atomic::AtomicBool,
+    gets: std::sync::atomic::AtomicUsize,
 }
 
 impl PersistentMockSecretStore {
@@ -2688,6 +3013,8 @@ impl PersistentMockSecretStore {
         Self {
             inner: open_delay_core::MemorySecretStore::default(),
             fail: std::sync::atomic::AtomicBool::new(fail),
+            fail_delete: std::sync::atomic::AtomicBool::new(false),
+            gets: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -2697,6 +3024,7 @@ impl open_delay_core::SecretStore for PersistentMockSecretStore {
         &self,
         account: &str,
     ) -> Result<Option<open_delay_core::Zeroizing<String>>, open_delay_core::SecretError> {
+        self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(open_delay_core::SecretError::Unavailable(
                 "mock vault offline".into(),
@@ -2715,7 +3043,9 @@ impl open_delay_core::SecretStore for PersistentMockSecretStore {
     }
 
     fn delete_secret(&self, account: &str) -> Result<(), open_delay_core::SecretError> {
-        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst)
+            || self.fail_delete.load(std::sync::atomic::Ordering::SeqCst)
+        {
             return Err(open_delay_core::SecretError::Unavailable(
                 "mock vault offline".into(),
             ));

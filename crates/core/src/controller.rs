@@ -141,6 +141,15 @@ pub struct RouteStatus {
     /// always empty for a disconnected route. Independent of the delay state.
     #[serde(default)]
     pub warnings: Vec<RouteWarning>,
+    #[serde(default)]
+    pub mirrors: Vec<MirrorStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MirrorStatus {
+    pub id: String,
+    pub state: String,
+    pub key_set: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
@@ -233,6 +242,7 @@ struct Runtime {
     stored_entries: u64,
     resume: Option<ResumeIntent>,
     warnings: Vec<RouteWarning>,
+    mirror_statuses: BTreeMap<String, MirrorStatus>,
     /// Delay selected before a dump in flight; applied by `applied`.
     dump_target: Option<u64>,
     /// The output was stopped for lack of history (once per delay choice; reset when a delay is chosen or applied, or
@@ -252,6 +262,7 @@ struct Pending {
 pub struct Controller {
     config: Config,
     runtime: BTreeMap<String, Runtime>,
+    mirror_key_presence: BTreeMap<(String, String), bool>,
     sequence: u64,
     overlay_hidden: bool,
     actions: Vec<TimelineAction>,
@@ -270,6 +281,62 @@ fn severity(state: &str) -> u8 {
     }
 }
 impl Controller {
+    /// Updates the cached presence of a mirror key without retaining the key.
+    pub fn set_mirror_key_presence(&mut self, route_id: &str, mirror_id: &str, present: bool) {
+        let Some(()) = self
+            .config
+            .routes
+            .iter()
+            .find(|route| route.id == route_id)
+            .and_then(|route| route.mirrors.iter().find(|mirror| mirror.id == mirror_id))
+            .map(|_| ())
+        else {
+            return;
+        };
+        let key = (route_id.to_owned(), mirror_id.to_owned());
+        if self.mirror_key_presence.get(&key).copied().unwrap_or(false) != present {
+            self.mirror_key_presence.insert(key, present);
+            self.sequence += 1;
+        }
+    }
+    /// Marks every configured mirror key absent after the credential store is cleared.
+    pub fn clear_mirror_key_presence(&mut self) {
+        if self.mirror_key_presence.values().any(|present| *present) {
+            self.mirror_key_presence.clear();
+            self.sequence += 1;
+        }
+    }
+    /// Updates one mirror's engine-reported status, ignoring stale sessions.
+    pub fn set_mirror_status(&mut self, route_id: &str, generation: u64, status: MirrorStatus) {
+        if ![
+            "disabled",
+            "missing_key",
+            "connecting",
+            "connected",
+            "retrying",
+            "error",
+        ]
+        .contains(&status.state.as_str())
+        {
+            return;
+        }
+        let Some(route) = self.config.routes.iter().find(|route| route.id == route_id) else {
+            return;
+        };
+        if !route.mirrors.iter().any(|mirror| mirror.id == status.id) {
+            return;
+        }
+        let Some(runtime) = self.runtime.get_mut(route_id) else {
+            return;
+        };
+        if runtime.generation != generation {
+            return;
+        }
+        if runtime.mirror_statuses.get(&status.id) != Some(&status) {
+            runtime.mirror_statuses.insert(status.id.clone(), status);
+            self.sequence += 1;
+        }
+    }
     pub fn new(config: Config) -> Result<Self, CoreError> {
         config.validate()?;
         let runtime = config
@@ -280,6 +347,7 @@ impl Controller {
         Ok(Self {
             config,
             runtime,
+            mirror_key_presence: BTreeMap::new(),
             sequence: 0,
             overlay_hidden: false,
             actions: vec![],
@@ -296,6 +364,7 @@ impl Controller {
         Self {
             config: self.config.clone(),
             runtime: self.runtime.clone(),
+            mirror_key_presence: self.mirror_key_presence.clone(),
             sequence: self.sequence,
             overlay_hidden: self.overlay_hidden,
             actions: Vec::new(),
@@ -304,126 +373,156 @@ impl Controller {
         }
     }
     pub fn snapshot(&self) -> Status {
-        let routes: Vec<_> = self
-            .config
-            .routes
-            .iter()
-            .map(|r| {
-                // Every configured route has a runtime entry; a missing
-                // one reads as idle instead of panicking.
-                let idle = Runtime::default();
-                let s = self.runtime.get(&r.id).unwrap_or(&idle);
-                let available = Self::available(s);
-                let target = if s.desired > 0 {
-                    s.desired
-                } else {
-                    self.config.preferences.buffer_ms
-                };
-                let displayed_fill = s
-                    .pending
-                    .as_ref()
-                    .filter(|pending| pending.overlay_wait)
-                    .map(|pending| {
-                        pending
-                            .started_source
-                            .map(|start| s.progress.latest_source_ms.saturating_sub(start))
-                            .unwrap_or(0)
-                            .min(pending.delay)
-                    })
-                    .unwrap_or(available);
-                let effective_mode = if s.degraded {
-                    "degraded"
-                } else if s.pending.is_some() {
-                    "building_delay"
-                } else if s.seeking {
-                    "transitioning"
-                } else if s.effective > 0 {
-                    if self.config.preferences.mode == Mode::Instant {
-                        "instant_delayed"
+        let routes: Vec<_> =
+            self.config
+                .routes
+                .iter()
+                .map(|r| {
+                    // Every configured route has a runtime entry; a missing
+                    // one reads as idle instead of panicking.
+                    let idle = Runtime::default();
+                    let s = self.runtime.get(&r.id).unwrap_or(&idle);
+                    let available = Self::available(s);
+                    let target = if s.desired > 0 {
+                        s.desired
                     } else {
-                        "delayed"
-                    }
-                } else {
-                    "live"
-                };
-                let resume_build = s.connected && s.resume.is_some() && !s.degraded;
-                RouteStatus {
-                    id: r.id.clone(),
-                    name: r.name.clone(),
-                    platform: r.platform.clone(),
-                    enabled: r.enabled,
-                    include_in_group: r.include_in_group,
-                    is_connected: s.connected,
-                    generation: s.generation,
-                    revision: s.revision,
-                    transport_state: if s.recovering {
-                        "recovering"
-                    } else if s.connected {
-                        "connected"
-                    } else if s.transport_error.is_some() {
-                        "error"
-                    } else {
-                        "disconnected"
-                    }
-                    .into(),
-                    effective_mode: effective_mode.into(),
-                    desired_delay_ms: s.desired,
-                    effective_delay_ms: s.effective,
-                    actual_latency_ms: s.actual_latency,
-                    buffer: BufferStatus {
-                        fill_ms: displayed_fill,
-                        target_ms: target,
-                        ready: s.has_media && displayed_fill >= target,
-                        degraded: s.degraded,
-                        capacity_reason: s
-                            .degraded
-                            .then(|| s.capacity_reason.unwrap_or("byte_budget").into()),
-                        size_bytes: s.progress.stored_bytes,
-                    },
-                    bytes_received: s.progress.bytes_received,
-                    bytes_sent: s.progress.bytes_sent,
-                    recovery: if s.recovering { "retrying" } else { "idle" }.into(),
-                    error: s.transport_error.clone().or_else(|| s.delay_error.clone()),
-                    error_kind: if s.transport_error.is_some() {
-                        Some("transport".into())
-                    } else if s.delay_error.is_some() {
-                        Some("capacity".into())
-                    } else {
-                        None
-                    },
-                    recovery_reason: if resume_build {
-                        Some("publisher_reconnect".into())
-                    } else if s.recovering {
-                        Some("upstream_retry".into())
-                    } else {
-                        None
-                    },
-                    resume_build,
-                    draining: s.draining,
-                    drain_remaining_ms: s
-                        .drain_deadline
-                        .map(|deadline| {
-                            deadline
-                                .saturating_duration_since(Instant::now())
-                                .as_millis() as u64
+                        self.config.preferences.buffer_ms
+                    };
+                    let displayed_fill = s
+                        .pending
+                        .as_ref()
+                        .filter(|pending| pending.overlay_wait)
+                        .map(|pending| {
+                            pending
+                                .started_source
+                                .map(|start| s.progress.latest_source_ms.saturating_sub(start))
+                                .unwrap_or(0)
+                                .min(pending.delay)
                         })
-                        .unwrap_or(0),
-                    cleartext_transport: r.is_cleartext(),
-                    bandwidth_test: s.bandwidth_test,
-                    state: if s.recovering {
-                        "recovering"
+                        .unwrap_or(available);
+                    let effective_mode = if s.degraded {
+                        "degraded"
+                    } else if s.pending.is_some() {
+                        "building_delay"
+                    } else if s.seeking {
+                        "transitioning"
+                    } else if s.effective > 0 {
+                        if self.config.preferences.mode == Mode::Instant {
+                            "instant_delayed"
+                        } else {
+                            "delayed"
+                        }
                     } else {
-                        effective_mode
+                        "live"
+                    };
+                    let resume_build = s.connected && s.resume.is_some() && !s.degraded;
+                    RouteStatus {
+                        id: r.id.clone(),
+                        name: r.name.clone(),
+                        platform: r.platform.clone(),
+                        enabled: r.enabled,
+                        include_in_group: r.include_in_group,
+                        is_connected: s.connected,
+                        generation: s.generation,
+                        revision: s.revision,
+                        transport_state: if s.recovering {
+                            "recovering"
+                        } else if s.connected {
+                            "connected"
+                        } else if s.transport_error.is_some() {
+                            "error"
+                        } else {
+                            "disconnected"
+                        }
+                        .into(),
+                        effective_mode: effective_mode.into(),
+                        desired_delay_ms: s.desired,
+                        effective_delay_ms: s.effective,
+                        actual_latency_ms: s.actual_latency,
+                        buffer: BufferStatus {
+                            fill_ms: displayed_fill,
+                            target_ms: target,
+                            ready: s.has_media && displayed_fill >= target,
+                            degraded: s.degraded,
+                            capacity_reason: s
+                                .degraded
+                                .then(|| s.capacity_reason.unwrap_or("byte_budget").into()),
+                            size_bytes: s.progress.stored_bytes,
+                        },
+                        bytes_received: s.progress.bytes_received,
+                        bytes_sent: s.progress.bytes_sent,
+                        recovery: if s.recovering { "retrying" } else { "idle" }.into(),
+                        error: s.transport_error.clone().or_else(|| s.delay_error.clone()),
+                        error_kind: if s.transport_error.is_some() {
+                            Some("transport".into())
+                        } else if s.delay_error.is_some() {
+                            Some("capacity".into())
+                        } else {
+                            None
+                        },
+                        recovery_reason: if resume_build {
+                            Some("publisher_reconnect".into())
+                        } else if s.recovering {
+                            Some("upstream_retry".into())
+                        } else {
+                            None
+                        },
+                        resume_build,
+                        draining: s.draining,
+                        drain_remaining_ms: s
+                            .drain_deadline
+                            .map(|deadline| {
+                                deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .as_millis() as u64
+                            })
+                            .unwrap_or(0),
+                        cleartext_transport: r.is_cleartext(),
+                        bandwidth_test: s.bandwidth_test,
+                        state: if s.recovering {
+                            "recovering"
+                        } else {
+                            effective_mode
+                        }
+                        .into(),
+                        mirrors: r
+                            .mirrors
+                            .iter()
+                            .map(|mirror| {
+                                let mut status =
+                                    s.mirror_statuses.get(&mirror.id).cloned().unwrap_or_else(
+                                        || MirrorStatus {
+                                            id: mirror.id.clone(),
+                                            state: if !mirror.enabled {
+                                                "disabled"
+                                            } else {
+                                                "missing_key"
+                                            }
+                                            .into(),
+                                            key_set: false,
+                                        },
+                                    );
+                                status.key_set = self
+                                    .mirror_key_presence
+                                    .get(&(r.id.clone(), mirror.id.clone()))
+                                    .copied()
+                                    .unwrap_or(false);
+                                if !mirror.enabled {
+                                    status.state = "disabled".into();
+                                } else if !status.key_set && !s.connected {
+                                    status.state = "missing_key".into();
+                                }
+                                status
+                            })
+                            .collect(),
+                        warnings: if s.connected {
+                            s.warnings.clone()
+                        } else {
+                            Vec::new()
+                        },
                     }
-                    .into(),
-                    warnings: if s.connected {
-                        s.warnings.clone()
-                    } else {
-                        Vec::new()
-                    },
-                }
-            })
-            .collect();
+                })
+                .collect();
         let mut selected: Vec<_> = routes
             .iter()
             .filter(|r| r.is_connected && r.include_in_group)
@@ -1381,6 +1480,12 @@ impl Controller {
         if self.runtime.get(&route.id).is_some_and(|s| s.connected) {
             return Err(CoreError::Connected);
         }
+        let previous = self
+            .config
+            .routes
+            .iter()
+            .find(|r| r.id == route.id)
+            .cloned();
         let mut next = self.config.clone();
         if let Some(r) = next.routes.iter_mut().find(|r| r.id == route.id) {
             *r = route.clone();
@@ -1388,6 +1493,25 @@ impl Controller {
             next.routes.push(route.clone());
         }
         next.validate()?;
+        self.mirror_key_presence.retain(|(id, mirror_id), _| {
+            id != &route.id || route.mirrors.iter().any(|mirror| &mirror.id == mirror_id)
+        });
+        for mirror in &route.mirrors {
+            let retained = previous
+                .as_ref()
+                .and_then(|old| {
+                    old.mirrors
+                        .iter()
+                        .find(|candidate| candidate.id == mirror.id)
+                })
+                .is_some_and(|old| {
+                    old.upstream_url == mirror.upstream_url && old.key_storage == mirror.key_storage
+                });
+            if !retained {
+                self.mirror_key_presence
+                    .remove(&(route.id.clone(), mirror.id.clone()));
+            }
+        }
         self.config = next;
         let runtime = self.runtime.entry(route.id).or_default();
         if !route.enabled {
@@ -1407,6 +1531,8 @@ impl Controller {
             return Err(CoreError::Connected);
         }
         self.runtime.remove(id);
+        self.mirror_key_presence
+            .retain(|(route_id, _), _| route_id != id);
         self.config.routes.retain(|r| r.id != id);
         self.actions.retain(|a| a.route_id != id);
         self.sequence += 1;

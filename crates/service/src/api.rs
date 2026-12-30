@@ -339,6 +339,7 @@ pub fn router(service: Service) -> Router {
         .route("/api/v1/commands", post(command))
         .route("/api/v1/routes", get(routes).post(upsert_route))
         .route("/api/v1/routes/{id}", delete(remove_route))
+        .route("/api/v1/routes/{id}/mirrors/{mirror_id}/key", post(set_mirror_key).delete(delete_mirror_key))
         .route(
             "/api/v1/preferences",
             get(preferences).post(save_preferences),
@@ -859,6 +860,95 @@ async fn remove_route(State(service): State<Service>, Path(id): Path<String>) ->
         .edit_config(move |c| c.remove_route(&id).map_err(crate::Refusal::from))
         .await;
     route_edit_response(result)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MirrorKeyRequest {
+    key: String,
+}
+
+async fn set_mirror_key(
+    State(service): State<Service>,
+    Path((id, mirror_id)): Path<(String, String)>,
+    body: Result<Json<MirrorKeyRequest>, JsonRejection>,
+) -> Response {
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return bad_body(rejection, INVALID_BODY),
+    };
+    let _config_gate = crate::config_write_gate().lock().await;
+    if service.stream_active() {
+        return refusal(
+            StatusCode::CONFLICT,
+            "stream_active",
+            "A stream is active; cannot change mirror keys while streaming",
+        );
+    }
+    let mirror = service
+        .lock_controller()
+        .config()
+        .routes
+        .iter()
+        .find(|route| route.id == id)
+        .and_then(|route| route.mirrors.iter().find(|mirror| mirror.id == mirror_id))
+        .cloned();
+    let Some(mirror) = mirror else {
+        return refusal(
+            StatusCode::NOT_FOUND,
+            "mirror_not_found",
+            "Mirror not found",
+        );
+    };
+    match service.set_mirror_key(&id, &mirror, &body.key) {
+        Ok(()) => {
+            service.publish();
+            Json(json!({"success":true})).into_response()
+        }
+        Err(_) => failure(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid mirror key or credential store unavailable",
+        ),
+    }
+}
+
+async fn delete_mirror_key(
+    State(service): State<Service>,
+    Path((id, mirror_id)): Path<(String, String)>,
+) -> Response {
+    let _config_gate = crate::config_write_gate().lock().await;
+    if service.stream_active() {
+        return refusal(
+            StatusCode::CONFLICT,
+            "stream_active",
+            "A stream is active; cannot change mirror keys while streaming",
+        );
+    }
+    let mirror = service
+        .lock_controller()
+        .config()
+        .routes
+        .iter()
+        .find(|route| route.id == id)
+        .and_then(|route| route.mirrors.iter().find(|mirror| mirror.id == mirror_id))
+        .cloned();
+    let Some(mirror) = mirror else {
+        return refusal(
+            StatusCode::NOT_FOUND,
+            "mirror_not_found",
+            "Mirror not found",
+        );
+    };
+    match service.delete_mirror_key(&id, &mirror) {
+        Ok(()) => {
+            service.publish();
+            Json(json!({"success":true})).into_response()
+        }
+        Err(_) => failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Credential store unavailable",
+        ),
+    }
 }
 /// `ETag` value for a preferences revision (a strong, quoted entity tag).
 fn etag(revision: &str) -> HeaderValue {

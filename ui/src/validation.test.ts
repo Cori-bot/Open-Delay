@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseOverlayStatus, parsePreferences, parseStatus } from './validation';
+import { parseOverlayStatus, parsePreferences, parseRoutes, parseStatus } from './validation';
 import { defaultPreferences } from './types';
 
 describe('local protocol validation', () => {
@@ -59,5 +59,17 @@ describe('local protocol validation', () => {
     expect(() => parseStatus({ ...snapshot, routes: [{ ...enriched, revision: -1 }] })).toThrow();
     expect(parseStatus({ ...snapshot, routes: [], routes_revision: 'a1', preferences_revision: 'b2' }).routes_revision).toBe('a1');
     expect(() => parseStatus({ ...snapshot, routes: [], preferences_revision: 3 })).toThrow();
+  });
+  it('defaults route mirrors to an empty list and validates mirror capacity and runtime states', () => {
+    const legacy = { id: 'youtube', name: 'YouTube', platform: 'youtube', local_app: 'youtube', upstream_url: 'rtmps://example/app', enabled: true, include_in_group: true };
+    expect(parseRoutes([legacy])[0].mirrors).toEqual([]);
+    const mirror = { id: 'm1', name: 'Backup', platform: 'custom', upstream_url: 'rtmps://backup.example/app', enabled: true, key_storage: 'credential_manager' };
+    expect(parseRoutes([{ ...legacy, mirrors: [mirror] }])[0].mirrors).toEqual([mirror]);
+    expect(() => parseRoutes([{ ...legacy, mirrors: Array.from({ length: 8 }, (_, index) => ({ ...mirror, id: String(index) })) }])).toThrow();
+    expect(() => parseRoutes([{ ...legacy, mirrors: [{ ...mirror, key_storage: 'browser' }] }])).toThrow();
+    const route = { id: 'youtube', is_connected: true, generation: 1, transport_state: 'connected', effective_mode: 'live', desired_delay_ms: 0, effective_delay_ms: 0, buffer: { fill_ms: 0, target_ms: 0, ready: false, degraded: false, size_bytes: 0 }, bytes_received: 0, bytes_sent: 0, mirrors: [{ id: 'm1', state: 'connected', key_set: true }] };
+    const snapshot = { sequence: 1, mode: 'instant', effective_mode: 'live', is_connected: true, desired_delay_ms: 0, effective_delay_ms: 0, transition_in_progress: false, overlay_hidden: false, preferences: defaultPreferences };
+    expect(parseStatus({ ...snapshot, routes: [route] }).routes[0].mirrors?.[0].state).toBe('connected');
+    expect(() => parseStatus({ ...snapshot, routes: [{ ...route, mirrors: [{ id: 'm1', state: 'unknown', key_set: true }] }] })).toThrow();
   });
 });

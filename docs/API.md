@@ -89,6 +89,7 @@ Returned by `GET /status`, every SSE event, the `status` of `commands` answers (
 | `cleartext_transport` | Destination server is `rtmp://`: the stream key travels in clear text |
 | `bandwidth_test` | OBS publisher used `?bandwidthtest=true` in its RTMP `publish` name; the publish name is relayed intact and never logged. A flag supplied only in `connect.app` is refused as ambiguous. |
 | `warnings` | Diagnostics of the received stream (see [Stream diagnostics](#stream-diagnostics)) |
+| `mirrors` | `{id,state,key_set}` for each configured destination; `key_set` reflects the key store, and state is `disabled`, `missing_key`, `connecting`, `connected`, `retrying` or `error` |
 
 `effective_delay_ms` is the deliberate delay actually applied: it exceeds 0 only once a delayed switch is acknowledged (never the latency of a still-live output during `building_delay`). A target is never an acknowledgement.
 
@@ -136,7 +137,11 @@ A route is `{id, name, platform, local_app, upstream_url, enabled, include_in_gr
 
 ## Configuration revisions
 
+Mirror key mutations are serialized with route/config changes. If credential deletion fails, a route edit or backup import returns `500` and is not applied; credentials may already have been partially removed and then remain unavailable.
+
 `status` carries `routes_revision` and `preferences_revision`: a hex digest of the current routes and preferences (LAN secret excluded). Identical content gives the same revision whichever client or command changed it. `GET /api/v1/routes` and route write answers return the same value as `revision`: a client reloads its list whenever `status.routes_revision` differs.
+
+Each route may include `mirrors` (default `[]`, maximum 7). A mirror has `{id,name,platform,upstream_url,enabled,key_storage}`; `key_storage` is `credential_manager` by default or `session_only`. Mirror ids are unique per route. URLs use the same strict RTMP(S) server URL validation as routes and must not contain credentials, query, fragment, or a stream key. Keys are never included in route/status/backup responses. Set or clear one with authenticated `POST` / `DELETE /api/v1/routes/{id}/mirrors/{mirror_id}/key`; POST accepts `{key:string}`, both return `{success:true}`. Key changes are refused while any stream is live. A changed URL or imported route requires entering the key again. `status.routes[].mirrors` reports `{id,state,key_set}`; state is `disabled`, `missing_key`, `connecting`, `connected`, `retrying`, or `error`.
 
 `GET /api/v1/preferences` returns the revision in the `ETag` header. A `POST` with `If-Match: "<revision>"` (or a `"revision"` body field) applies only if preferences are unchanged since that read; otherwise `409 {reason:"preferences_conflict", revision, message}` and nothing is written. Re-read, reapply only the changed fields, retry. Without `If-Match` or `revision` (or with `If-Match: *`) the write is unconditional. An empty revision is compared like any other (so `409`); a non-string `revision` (including `null`) is refused `400 invalid_body`.
 

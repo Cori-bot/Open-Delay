@@ -93,6 +93,21 @@ describe('engine API', () => {
     expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ platform: 'twitch', online: false });
     expect(JSON.parse(fetcher.mock.calls[2][1].body).urls).toEqual(urls.slice(0, 16));
   });
+  it('stores and deletes mirror keys only through authenticated route key endpoints', async () => {
+    const secret = 'never-in-route-or-url';
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'test-token' })).mockResolvedValueOnce(response({ success: true })).mockResolvedValueOnce(response({ success: true }));
+    vi.stubGlobal('fetch', fetcher);
+    const { api } = await import('./api');
+    await api.setMirrorKey('route/a', 'mirror 1', secret);
+    await api.deleteMirrorKey('route/a', 'mirror 1');
+    const saveCall = fetcher.mock.calls[1];
+    expect(saveCall[0]).toBe('http://127.0.0.1:49871/api/v1/routes/route%2Fa/mirrors/mirror%201/key');
+    expect(saveCall[1].method).toBe('POST');
+    expect(saveCall[1].headers['X-OpenDelay-Token']).toBe('test-token');
+    expect(JSON.parse(saveCall[1].body)).toEqual({ key: secret });
+    expect(String(saveCall[0])).not.toContain(secret);
+    expect(fetcher.mock.calls[2][1].method).toBe('DELETE');
+  });
   it('rejects malformed or oversized probe responses', async () => {
     const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'test-token' })).mockResolvedValueOnce(response({ results: Array.from({ length: 17 }, () => ({ url: 'rtmps://a.example/app', rtt_ms: 1 })), recommended_url: null }));
     vi.stubGlobal('fetch', fetcher);
@@ -139,7 +154,7 @@ describe('engine API', () => {
     expect(receive).not.toHaveBeenCalled();
   });
   it('exports a settings backup with GET and the session token header', async () => {
-    const route = { id: 'twitch', name: 'Twitch', platform: 'twitch', local_app: 'twitch', upstream_url: 'rtmps://ingest.global-contribute.live-video.net/app', enabled: true, include_in_group: true };
+    const route = { id: 'twitch', name: 'Twitch', platform: 'twitch', local_app: 'twitch', upstream_url: 'rtmps://ingest.global-contribute.live-video.net/app', enabled: true, include_in_group: true, mirrors: [] };
     const backup = { schema_version: 1, app: 'Open-Delay', version: '0.2.0', preferences: defaultPreferences, routes: [route], overlay: defaultOverlay };
     const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'test-token' })).mockResolvedValueOnce(response(backup));
     vi.stubGlobal('fetch', fetcher);
@@ -156,7 +171,7 @@ describe('engine API', () => {
     await expect(api.exportBackup()).rejects.toThrow('Invalid backup response');
   });
   it('imports a settings backup with POST, token header and parses the response', async () => {
-    const route = { id: 'youtube', name: 'YouTube', platform: 'youtube', local_app: 'youtube', upstream_url: 'rtmps://a.rtmps.youtube.com:443/live2', enabled: true, include_in_group: true };
+    const route = { id: 'youtube', name: 'YouTube', platform: 'youtube', local_app: 'youtube', upstream_url: 'rtmps://a.rtmps.youtube.com:443/live2', enabled: true, include_in_group: true, mirrors: [] };
     const payload = { schema_version: 1, app: 'Open-Delay', version: '0.2.0', preferences: defaultPreferences, routes: [route], overlay: null };
     const result = { success: true, restart_required: true, preferences: defaultPreferences, routes: [route] };
     const fetcher = vi.fn().mockResolvedValueOnce(response({ token: 'test-token' })).mockResolvedValueOnce(response(result));

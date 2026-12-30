@@ -1,4 +1,4 @@
-import type { CommandResult, LanInfo, Preferences, RouteConfig, RouteStatus, ServerDiscovery, ServerProbe, Status } from './types';
+import type { CommandResult, LanInfo, MirrorStatus, Preferences, RouteConfig, RouteMirror, RouteStatus, ServerDiscovery, ServerProbe, Status } from './types';
 
 type RecordValue = Record<string, unknown>;
 const object = (value: unknown): value is RecordValue => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -40,13 +40,18 @@ export function parsePreferences(value: unknown): Preferences {
   return { ...value, drain_on_stop: value.drain_on_stop ?? true, hotkeys: { ...value.hotkeys, mode: value.hotkeys.mode ?? 'standard' } };
 }
 
+function isMirror(value: unknown): value is RouteMirror {
+  return object(value) && ['id', 'name', 'platform', 'upstream_url'].every(key => text(value[key]))
+    && typeof value.enabled === 'boolean' && (value.key_storage === 'credential_manager' || value.key_storage === 'session_only');
+}
 function isRouteConfig(value: unknown): value is RouteConfig {
   return object(value) && ['id', 'name', 'platform', 'local_app', 'upstream_url'].every(key => text(value[key]))
-    && typeof value.enabled === 'boolean' && typeof value.include_in_group === 'boolean';
+    && typeof value.enabled === 'boolean' && typeof value.include_in_group === 'boolean'
+    && (value.mirrors === undefined || Array.isArray(value.mirrors) && value.mirrors.length <= 7 && value.mirrors.every(isMirror));
 }
 export function parseRoutes(value: unknown): RouteConfig[] {
   const routes = Array.isArray(value) ? value : object(value) ? value.routes : undefined;
-  return Array.isArray(routes) && routes.length <= 32 && routes.every(isRouteConfig) ? routes : invalid('routes');
+  return Array.isArray(routes) && routes.length <= 32 && routes.every(isRouteConfig) ? routes.map(route => ({ ...route, mirrors: route.mirrors ?? [] })) : invalid('routes');
 }
 const revision = (value: unknown) => value === undefined || text(value) && value.length <= 64;
 /** Routes with the configuration revision they were read at (absent on older engines). */
@@ -61,6 +66,9 @@ function isRouteWarnings(value: unknown): boolean {
     && text(item.code) && item.code.length <= 64 && text(item.severity) && item.severity.length <= 16
     && optionalText(item.detail) && (item.params === undefined || object(item.params)));
 }
+function isMirrorStatus(value: unknown): value is MirrorStatus {
+  return object(value) && text(value.id) && ['disabled', 'missing_key', 'connecting', 'connected', 'retrying', 'error'].includes(String(value.state)) && typeof value.key_set === 'boolean';
+}
 function isRouteStatus(value: unknown): value is RouteStatus {
   if (!object(value) || !object(value.buffer)) return false;
   return text(value.id) && typeof value.is_connected === 'boolean' && number(value.generation)
@@ -72,7 +80,8 @@ function isRouteStatus(value: unknown): value is RouteStatus {
     && optionalBoolean(value.enabled) && optionalBoolean(value.include_in_group) && optionalText(value.name)
     && optionalText(value.platform) && optionalText(value.recovery) && optionalBoolean(value.bandwidth_test) && optionalBoolean(value.draining)
     && (value.drain_remaining_ms === undefined || number(value.drain_remaining_ms)) && (value.revision === undefined || number(value.revision))
-    && isRouteWarnings(value.warnings);
+    && isRouteWarnings(value.warnings)
+    && (value.mirrors === undefined || Array.isArray(value.mirrors) && value.mirrors.length <= 7 && value.mirrors.every(isMirrorStatus));
 }
 export function parseServerDiscovery(value: unknown): ServerDiscovery {
   if (!object(value) || !Array.isArray(value.servers) || value.servers.length > 128

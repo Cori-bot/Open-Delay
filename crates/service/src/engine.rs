@@ -3,8 +3,8 @@
 use crate::{Error, Service};
 use bytes::Bytes;
 use open_delay_core::{
-    Config, DiskHistory, HistoryError, HistoryReader, HistoryWriter, MediaProgress, PacketMeta,
-    PendingWrite, Route, TimelineAction, TimelineActionKind,
+    Config, DiskHistory, HistoryError, HistoryReader, HistoryWriter, MediaProgress, MirrorStatus,
+    MirrorTarget, PacketMeta, PendingWrite, Route, TimelineAction, TimelineActionKind,
 };
 use open_delay_rtmp::{
     self as rtmp,
@@ -24,7 +24,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
     net::{TcpListener, TcpStream},
-    sync::{watch, Notify, Semaphore},
+    sync::{oneshot, watch, Notify, Semaphore},
     task::JoinSet,
     time::{timeout, Instant},
 };
@@ -1210,6 +1210,7 @@ async fn publisher(
         cancel.clone(),
         restore_delay,
         enhanced,
+        bandwidth_test,
     ));
     service.publish();
     let mut output_joined = false;
@@ -2406,6 +2407,459 @@ async fn write<W: AsyncWrite + Unpin>(
         .map_err(|_| Fault("RTMP write failed"))
 }
 
+/// A mirror queue is bounded by bytes rather than message count. Each queued
+/// message owns one permit until its write finishes or it is discarded.
+const MIRROR_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const MIRROR_WRITE_TIMEOUT: Duration = Duration::from_secs(12);
+struct MirrorPacket {
+    epoch: u64,
+    message: Arc<Message>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+enum MirrorCommand {
+    Media(MirrorPacket),
+    Finish(oneshot::Sender<()>),
+}
+struct MirrorOutput {
+    sender: tokio::sync::mpsc::Sender<MirrorCommand>,
+    budget: Arc<Semaphore>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+    epoch_changed: watch::Sender<u64>,
+}
+impl MirrorOutput {
+    fn reset(&self) {
+        let next = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.epoch_changed.send_replace(next);
+    }
+    fn send(&self, message: Arc<Message>) {
+        let Ok(units) = u32::try_from(message.payload.len().max(1)) else {
+            self.reset();
+            return;
+        };
+        let Ok(permit) = self.budget.clone().try_acquire_many_owned(units) else {
+            self.reset();
+            return;
+        };
+        let packet = MirrorPacket {
+            epoch: self.epoch.load(Ordering::SeqCst),
+            message,
+            _permit: permit,
+        };
+        if self.sender.try_send(MirrorCommand::Media(packet)).is_err() {
+            // Advance the epoch so a slow mirror cannot later replay its old
+            // queue. The worker waits for the next keyframe to resume.
+            self.reset();
+        }
+    }
+}
+
+struct MirrorFanout {
+    outputs: Vec<MirrorOutput>,
+}
+impl MirrorFanout {
+    async fn start(
+        service: &Service,
+        route: &Route,
+        generation: u64,
+        enhanced: &EnhancedCaps,
+        cancel: &CancellationToken,
+    ) -> Self {
+        let mut outputs = Vec::new();
+        for mirror in &route.mirrors {
+            if !mirror.enabled {
+                set_mirror_status(service, route, generation, mirror, "disabled", false);
+                continue;
+            }
+            let key_service = service.clone();
+            let route_id = route.id.clone();
+            let target = mirror.clone();
+            let key =
+                tokio::task::spawn_blocking(move || key_service.mirror_key(&route_id, &target))
+                    .await
+                    .ok()
+                    .flatten();
+            let Some(key) = key else {
+                set_mirror_status(service, route, generation, mirror, "missing_key", false);
+                continue;
+            };
+            set_mirror_status(service, route, generation, mirror, "connecting", true);
+            let (sender, receiver) = tokio::sync::mpsc::channel(256);
+            let budget = Arc::new(Semaphore::new(MIRROR_QUEUE_BYTES));
+            let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let (epoch_changed, epoch_receiver) = watch::channel(0);
+            let output = MirrorOutput {
+                sender,
+                budget,
+                epoch: epoch.clone(),
+                epoch_changed,
+            };
+            tokio::spawn(mirror_worker(
+                service.clone(),
+                route.id.clone(),
+                generation,
+                mirror.clone(),
+                key,
+                enhanced.clone(),
+                receiver,
+                epoch,
+                epoch_receiver,
+                cancel.child_token(),
+            ));
+            outputs.push(output);
+        }
+        Self { outputs }
+    }
+    fn reset(&self) {
+        for output in &self.outputs {
+            output.reset();
+        }
+    }
+    fn send(&self, message: Message) {
+        let shared = Arc::new(message);
+        for output in &self.outputs {
+            output.send(shared.clone());
+        }
+    }
+
+    /// Drain queued packets after a naturally completed primary output.
+    async fn finish(&self) {
+        for output in &self.outputs {
+            let (done, completed) = oneshot::channel();
+            if timeout(
+                MIRROR_WRITE_TIMEOUT,
+                output.sender.send(MirrorCommand::Finish(done)),
+            )
+            .await
+            .is_ok()
+            {
+                let _ = timeout(MIRROR_WRITE_TIMEOUT, completed).await;
+            }
+        }
+    }
+}
+
+fn set_mirror_status(
+    service: &Service,
+    route: &Route,
+    generation: u64,
+    mirror: &MirrorTarget,
+    state: &str,
+    key_set: bool,
+) {
+    service.lock_controller().set_mirror_status(
+        &route.id,
+        generation,
+        MirrorStatus {
+            id: mirror.id.clone(),
+            state: state.into(),
+            key_set,
+        },
+    );
+    service.publish();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn mirror_worker(
+    service: Service,
+    route_id: String,
+    generation: u64,
+    mirror: MirrorTarget,
+    key: impl std::ops::Deref<Target = String> + Send + 'static,
+    enhanced: EnhancedCaps,
+    mut receiver: tokio::sync::mpsc::Receiver<MirrorCommand>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+    mut epoch_changed: watch::Receiver<u64>,
+    cancel: CancellationToken,
+) {
+    let route = Route {
+        id: route_id.clone(),
+        name: mirror.name.clone(),
+        platform: mirror.platform.clone(),
+        local_app: String::new(),
+        upstream_url: mirror.upstream_url.clone(),
+        enabled: true,
+        include_in_group: false,
+        mirrors: Vec::new(),
+    };
+    let mut retry = 0usize;
+    let mut contexts = Vec::<Arc<Message>>::new();
+    let mut keyframe: Option<Arc<Message>> = None;
+    let mut connected = false;
+    let mut upstream: Option<Upstream> = None;
+    let mut next_attempt: Option<Instant> = None;
+    'worker: loop {
+        if cancel.is_cancelled() {
+            // Dropping the transport interrupts a stalled write immediately;
+            // mirrors must never hold route shutdown open for their timeout.
+            drop(upstream.take());
+            set_mirror_status(
+                &service,
+                &Route {
+                    id: route_id,
+                    ..route
+                },
+                generation,
+                &mirror,
+                "error",
+                true,
+            );
+            return;
+        }
+        let packet = tokio::select! {
+            _ = cancel.cancelled() => continue,
+            changed = epoch_changed.changed() => {
+                if changed.is_err() { return; }
+                connected = false;
+                drop(upstream.take());
+                keyframe = None;
+                contexts.clear();
+                continue;
+            },
+            packet = receiver.recv() => match packet { Some(packet) => packet, None => return },
+        };
+        let packet = match packet {
+            MirrorCommand::Media(packet) => packet,
+            MirrorCommand::Finish(done) => {
+                if let Some(ref mut current) = upstream {
+                    close_upstream(current, key.as_str()).await;
+                }
+                let _ = done.send(());
+                set_mirror_status(
+                    &service,
+                    &Route {
+                        id: route_id.clone(),
+                        ..route.clone()
+                    },
+                    generation,
+                    &mirror,
+                    "disconnected",
+                    true,
+                );
+                return;
+            }
+        };
+        let current_epoch = epoch.load(Ordering::SeqCst);
+        if packet.epoch != current_epoch {
+            connected = false;
+            upstream = None;
+            keyframe = None;
+            contexts.clear();
+            continue;
+        }
+        // `send` tags every packet with the current epoch. The watch change
+        // that announced that same epoch can still be pending if `select!`
+        // chose `receiver.recv()` first. Consume it before accepting the
+        // packet, or the next loop could clear this epoch's codec contexts
+        // after its config was queued but before its keyframe was handled.
+        epoch_changed.borrow_and_update();
+        if packet.epoch != epoch.load(Ordering::SeqCst) {
+            connected = false;
+            upstream = None;
+            keyframe = None;
+            contexts.clear();
+            continue;
+        }
+        let header = parse_media(packet.message.type_id, &packet.message.payload).ok();
+        if header
+            .as_ref()
+            .is_some_and(|header| matches!(header.class, MediaClass::Config | MediaClass::Context))
+        {
+            if contexts.len() < 64 {
+                contexts.push(packet.message.clone());
+            }
+            continue;
+        }
+        let is_keyframe = header
+            .as_ref()
+            .is_some_and(|header| header.class == MediaClass::Coded { keyframe: true });
+        if !connected {
+            if is_keyframe {
+                keyframe = Some(packet.message.clone());
+            }
+            let Some(anchor) = keyframe.clone() else {
+                continue;
+            };
+            if let Some(deadline) = next_attempt {
+                tokio::select! {
+                    _ = cancel.cancelled() => continue,
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+            }
+            if let Some(ref mut current) = upstream {
+                close_upstream(current, key.as_str()).await;
+            }
+            set_mirror_status(
+                &service,
+                &Route {
+                    id: route_id.clone(),
+                    ..route.clone()
+                },
+                generation,
+                &mirror,
+                "connecting",
+                true,
+            );
+            let connection = tokio::select! {
+                _ = cancel.cancelled() => return,
+                changed = epoch_changed.changed() => {
+                    if changed.is_err() { return; }
+                    connected = false;
+                    drop(upstream.take());
+                    keyframe = None;
+                    contexts.clear();
+                    continue;
+                },
+                result = connect_upstream(&route, key.as_str(), &enhanced) => result,
+            };
+            match connection {
+                Ok(mut current) => {
+                    if epoch.load(Ordering::SeqCst) != packet.epoch || cancel.is_cancelled() {
+                        close_upstream(&mut current, key.as_str()).await;
+                        connected = false;
+                        keyframe = None;
+                        contexts.clear();
+                        continue;
+                    }
+                    let mut okay = true;
+                    for context in contexts.iter().chain(std::iter::once(&anchor)) {
+                        if epoch.load(Ordering::SeqCst) != packet.epoch || cancel.is_cancelled() {
+                            okay = false;
+                            break;
+                        }
+                        let mut message = (**context).clone();
+                        message.stream_id = current.stream_id;
+                        let written = tokio::select! {
+                            _ = cancel.cancelled() => return,
+                            changed = epoch_changed.changed() => {
+                                if changed.is_err() { return; }
+                                connected = false;
+                                keyframe = None;
+                                contexts.clear();
+                                continue 'worker;
+                            },
+                            result = mirror_write(&mut current.writer, &message) => result,
+                        };
+                        if written.is_err() {
+                            okay = false;
+                            break;
+                        }
+                    }
+                    if okay {
+                        if epoch.load(Ordering::SeqCst) != packet.epoch || cancel.is_cancelled() {
+                            close_upstream(&mut current, key.as_str()).await;
+                            connected = false;
+                            keyframe = None;
+                            contexts.clear();
+                            continue;
+                        }
+                        set_mirror_status(
+                            &service,
+                            &Route {
+                                id: route_id.clone(),
+                                ..route.clone()
+                            },
+                            generation,
+                            &mirror,
+                            "connected",
+                            true,
+                        );
+                        upstream = Some(current);
+                        connected = true;
+                        retry = 0;
+                        next_attempt = None;
+                    } else {
+                        set_mirror_status(
+                            &service,
+                            &Route {
+                                id: route_id.clone(),
+                                ..route.clone()
+                            },
+                            generation,
+                            &mirror,
+                            "retrying",
+                            true,
+                        );
+                        connected = false;
+                    }
+                }
+                Err(_) => {
+                    set_mirror_status(
+                        &service,
+                        &Route {
+                            id: route_id.clone(),
+                            ..route.clone()
+                        },
+                        generation,
+                        &mirror,
+                        "retrying",
+                        true,
+                    );
+                    keyframe = None;
+                    let delay = RETRY_SECONDS[retry];
+                    retry = (retry + 1).min(RETRY_SECONDS.len() - 1);
+                    next_attempt = Some(Instant::now() + Duration::from_secs(delay));
+                }
+            }
+            continue;
+        }
+        if let Some(current) = upstream.as_mut() {
+            let mut message = (*packet.message).clone();
+            message.stream_id = current.stream_id;
+            let result = tokio::select! {
+                _ = cancel.cancelled() => return,
+                changed = epoch_changed.changed() => {
+                    if changed.is_err() { return; }
+                    drop(upstream.take());
+                    connected = false;
+                    keyframe = None;
+                    contexts.clear();
+                    continue 'worker;
+                },
+                result = mirror_write(&mut current.writer, &message) => result,
+            };
+            if epoch.load(Ordering::SeqCst) != packet.epoch || cancel.is_cancelled() {
+                // A reset may race an in-flight write. Retire that transport
+                // before accepting any packets from the new timeline.
+                upstream = None;
+                connected = false;
+                keyframe = None;
+                contexts.clear();
+                continue;
+            }
+            if result.is_err() {
+                upstream = None;
+                connected = false;
+                keyframe = None;
+                epoch.fetch_add(1, Ordering::SeqCst);
+                let delay = RETRY_SECONDS[retry];
+                retry = (retry + 1).min(RETRY_SECONDS.len() - 1);
+                next_attempt = Some(Instant::now() + Duration::from_secs(delay));
+                set_mirror_status(
+                    &service,
+                    &Route {
+                        id: route_id.clone(),
+                        ..route.clone()
+                    },
+                    generation,
+                    &mirror,
+                    "retrying",
+                    true,
+                );
+            }
+        }
+    }
+}
+
+async fn mirror_write<W: AsyncWrite + Unpin>(
+    writer: &mut ChunkWriter<W>,
+    message: &Message,
+) -> EngineResult<()> {
+    timeout(MIRROR_WRITE_TIMEOUT, writer.write_message(message))
+        .await
+        .map_err(|_| Fault("Mirror write timed out"))?
+        .map_err(|_| Fault("Mirror transport failed"))
+}
+
 async fn reply_ping<W: AsyncWrite + Unpin>(
     writer: &mut ChunkWriter<W>,
     message: &Message,
@@ -2961,7 +3415,15 @@ async fn playback(
     cancel: CancellationToken,
     restore_delay: bool,
     enhanced: EnhancedCaps,
+    bandwidth_test: bool,
 ) -> EngineResult<()> {
+    let mirrors = if bandwidth_test {
+        MirrorFanout {
+            outputs: Vec::new(),
+        }
+    } else {
+        MirrorFanout::start(&service, &route, generation, &enhanced, &cancel).await
+    };
     let mut state = Playback::new();
     if restore_delay {
         state.restoring_delay = true;
@@ -3058,7 +3520,7 @@ async fn playback(
         let result = tokio::select! {
             biased;
             _=cancel.cancelled()=>None,
-            result=play_connected(&service,&route,generation,&media,&notify,&mut commands,&cancel,&mut upstream,&mut state)=>Some(result),
+            result=play_connected(&service,&route,generation,&media,&notify,&mut commands,&cancel,&mut upstream,&mut state,&mirrors)=>Some(result),
         };
         // A voluntary end (stop, disable, quit) says goodbye to the platform;
         // an upstream or protection failure just drops the connection.
@@ -3066,6 +3528,9 @@ async fn playback(
             close_upstream(&mut upstream, &key).await;
         }
         drop(upstream);
+        if matches!(&result, Some(Ok(()))) {
+            mirrors.finish().await;
+        }
         let Some(result) = result else {
             return Ok(());
         };
@@ -3219,6 +3684,7 @@ async fn play_connected(
     cancel: &CancellationToken,
     upstream: &mut Upstream,
     state: &mut Playback,
+    mirrors: &MirrorFanout,
 ) -> std::result::Result<(), PlaybackFailure> {
     let mut tick = tokio::time::interval(Duration::from_millis(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3260,7 +3726,18 @@ async fn play_connected(
                 .or(action.take())
                 .filter(|action| action.generation == generation)
             {
+                let invalidates_mirror_queue = matches!(
+                    action.kind,
+                    TimelineActionKind::Panic
+                        | TimelineActionKind::Dump { .. }
+                        | TimelineActionKind::Seek { .. }
+                        | TimelineActionKind::Live
+                        | TimelineActionKind::CancelDrain
+                );
                 state.command(action, latest)?;
+                if invalidates_mirror_queue {
+                    mirrors.reset();
+                }
             }
             // A transition superseded while it waited (for its
             // keyframe, a reconnect) is dropped: the output keeps its
@@ -3351,12 +3828,14 @@ async fn play_connected(
                 state.anchor_source = packet.timestamp_ms;
                 state.anchor_wall = Instant::now();
                 state.awaiting_keyframe = restarted;
+                mirrors.reset();
                 for (_, mut context) in contexts {
                     context.timestamp = state.anchor_output as u32;
                     context.stream_id = upstream.stream_id;
                     write(&mut upstream.writer, &context)
                         .await
                         .map_err(|_| PlaybackFailure::Upstream(Fault(UPSTREAM_TRANSPORT_FAILED)))?;
+                    mirrors.send(context);
                 }
                 Some((keyframe, revision, delay))
             } else {
@@ -3443,6 +3922,7 @@ async fn play_connected(
             write(&mut upstream.writer, &message)
                 .await
                 .map_err(|_| PlaybackFailure::Upstream(Fault(UPSTREAM_TRANSPORT_FAILED)))?;
+            mirrors.send(message.clone());
             batch_full = index == PACKETS_PER_BATCH;
             state.cursor = Some(packet.sequence);
             state.last_output = state.last_output.max(timestamp);
@@ -3703,6 +4183,31 @@ fn select_packet(
 mod tests {
     use super::*;
     #[test]
+    fn mirror_epoch_makes_queued_packets_stale_on_timeline_reset() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let (epoch_changed, _) = watch::channel(0);
+        let output = MirrorOutput {
+            sender,
+            budget: Arc::new(Semaphore::new(MIRROR_QUEUE_BYTES)),
+            epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            epoch_changed,
+        };
+        output.send(Arc::new(Message {
+            csid: 6,
+            timestamp: 0,
+            type_id: rtmp::VIDEO,
+            stream_id: 1,
+            payload: Bytes::from_static(&[0x17, 1, 0, 0, 0, 42]),
+        }));
+        output.reset();
+        let MirrorCommand::Media(queued) = receiver.try_recv().unwrap() else {
+            panic!("expected queued mirror media");
+        };
+        assert_eq!(queued.epoch, 0);
+        assert_eq!(output.epoch.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn shutdown_refuses_a_publisher_waiting_for_admission_without_mutating_media_state() {
         let controller = Arc::new(Mutex::new(
             open_delay_core::Controller::new(Config::initial()).unwrap(),
@@ -3778,6 +4283,7 @@ mod tests {
             metrics: Default::default(),
             desktop: Default::default(),
             secrets: Arc::new(open_delay_core::MemorySecretStore::default()),
+            mirror_session_keys: Arc::default(),
             persist_lan_secret_in_config: true,
             logger: Arc::new(crate::logging::FileLogger::disabled()),
             summary: Arc::new(crate::summary::StreamTracker::in_memory()),
@@ -4905,6 +5411,7 @@ mod tests {
             upstream_url: format!("rtmp://127.0.0.1:{port}/test/nested"),
             enabled: true,
             include_in_group: true,
+            mirrors: Vec::new(),
         };
         let mut upstream =
             connect_upstream(&route, "test-key?temporary=1", &EnhancedCaps::default())
@@ -4965,6 +5472,7 @@ mod tests {
             metrics: Default::default(),
             desktop: Default::default(),
             secrets: Arc::new(open_delay_core::MemorySecretStore::default()),
+            mirror_session_keys: Arc::default(),
             persist_lan_secret_in_config: true,
             logger: Arc::new(crate::logging::FileLogger::disabled()),
             summary: Arc::new(crate::summary::StreamTracker::in_memory()),
@@ -5253,6 +5761,9 @@ mod tests {
                 &CancellationToken::new(),
                 &mut upstream,
                 &mut state,
+                &MirrorFanout {
+                    outputs: Vec::new(),
+                },
             ),
         )
         .await
@@ -5309,6 +5820,7 @@ mod tests {
             upstream_url: format!("rtmp://[::1]:{port}/live"),
             enabled: true,
             include_in_group: true,
+            mirrors: Vec::new(),
         };
         let _ = timeout(
             Duration::from_secs(3),

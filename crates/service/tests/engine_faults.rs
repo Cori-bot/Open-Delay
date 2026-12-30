@@ -9,6 +9,7 @@ use open_delay_rtmp::{
     ChunkReader, ChunkWriter, Message,
 };
 use open_delay_service::{engine, Service};
+use sha2::Digest;
 use std::{
     net::SocketAddr,
     sync::{
@@ -48,6 +49,16 @@ fn service_with(
     routes: &[&str],
     history: engine::History,
 ) -> Service {
+    service_with_mirrors(dir, upstream, routes, history, Vec::new())
+}
+
+fn service_with_mirrors(
+    dir: &std::path::Path,
+    upstream: SocketAddr,
+    routes: &[&str],
+    history: engine::History,
+    mirrors: Vec<open_delay_core::MirrorTarget>,
+) -> Service {
     let mut config = Config::initial();
     for route in config
         .routes
@@ -56,10 +67,11 @@ fn service_with(
     {
         route.enabled = true;
         route.upstream_url = format!("rtmp://{upstream}/live");
+        route.mirrors = mirrors.clone();
     }
     let (events, _) = broadcast::channel(64);
     let (wake, _) = watch::channel(0);
-    Service {
+    let service = Service {
         controller: Arc::new(Mutex::new(Controller::new(config).unwrap())),
         history: Arc::new(history),
         token: Arc::new("test-token".into()),
@@ -79,10 +91,31 @@ fn service_with(
         metrics: Default::default(),
         desktop: Default::default(),
         secrets: Arc::new(open_delay_core::MemorySecretStore::default()),
+        mirror_session_keys: Arc::default(),
         persist_lan_secret_in_config: true,
         logger: Arc::new(open_delay_service::logging::FileLogger::disabled()),
         summary: Arc::new(open_delay_service::summary::StreamTracker::in_memory()),
+    };
+    for mirror in &mirrors {
+        let account = sha2::Sha256::digest(
+            format!("custom\0{}\0{}", mirror.id, mirror.upstream_url).as_bytes(),
+        );
+        let account = format!(
+            "mirror.{}",
+            account
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        service.mirror_session_keys.lock().unwrap().insert(
+            account,
+            (
+                mirror.upstream_url.clone(),
+                open_delay_core::Zeroizing::new(format!("mirror-key-{}", mirror.id)),
+            ),
+        );
     }
+    service
 }
 
 async fn start_ingest(service: &Service) -> (SocketAddr, JoinHandle<()>) {
@@ -322,6 +355,364 @@ async fn accept_publish_key(listener: &TcpListener) -> (Reader, Writer, String) 
             _ => {}
         }
     }
+}
+
+#[tokio::test]
+async fn one_obs_publish_fans_out_to_primary_and_two_independent_mirrors() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirrors = [
+        ("m1", first.local_addr().unwrap()),
+        ("m2", second.local_addr().unwrap()),
+    ]
+    .into_iter()
+    .map(|(id, address)| open_delay_core::MirrorTarget {
+        id: id.into(),
+        name: format!("Mirror {id}"),
+        platform: "test".into(),
+        upstream_url: format!("rtmp://{address}/live"),
+        enabled: true,
+        key_storage: open_delay_core::MirrorKeyStorage::SessionOnly,
+    })
+    .collect();
+    let service = service_with_mirrors(
+        dir.path(),
+        primary.local_addr().unwrap(),
+        &["custom"],
+        engine::History::new(
+            DiskHistory::new(
+                dir.path().join("mirror.ring"),
+                64 * 1024 * 1024,
+                1024 * 1024,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+        mirrors,
+    );
+    let (ingest, server) = start_ingest(&service).await;
+    let collect = |destination: &'static str, listener: TcpListener| {
+        let service = service.clone();
+        tokio::spawn(async move {
+            let (mut reader, writer, key) = accept_publish_key(&listener).await;
+            let config = timeout(Duration::from_secs(8), reader.read_message())
+                .await
+                .unwrap_or_else(|_| panic!("{destination}: timed out waiting for codec config"))
+                .unwrap_or_else(|error| panic!("{destination}: codec config read failed: {error}"));
+            let mut coded = None;
+            for _ in 0..8 {
+                let message = timeout(Duration::from_secs(8), reader.read_message())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "{destination}: timed out waiting for keyframe; mirrors={:?}",
+                            route_status(&service).mirrors
+                        )
+                    })
+                    .unwrap_or_else(|error| panic!("{destination}: keyframe read failed: {error}"));
+                if is_coded_video(&message) {
+                    coded = Some(message);
+                    break;
+                }
+            }
+            // Keep both socket halves open until every destination has
+            // received its keyframe. Dropping the primary reader here makes
+            // the next engine write fail and resets mirror queues while
+            // their workers may still be connecting.
+            (
+                key,
+                config,
+                coded.expect("keyframe reached destination"),
+                reader,
+                writer,
+            )
+        })
+    };
+    let primary_out = collect("primary", primary);
+    let first_out = collect("mirror m1", first);
+    let second_out = collect("mirror m2", second);
+    let mut publisher = publish(ingest).await;
+    send(&mut publisher, video_config()).await;
+    send(&mut publisher, keyframe(0, 0)).await;
+    send(&mut publisher, keyframe(100, 0)).await;
+    let outputs = timeout(Duration::from_secs(12), async {
+        (
+            primary_out.await.unwrap(),
+            first_out.await.unwrap(),
+            second_out.await.unwrap(),
+        )
+    })
+    .await
+    .expect("fan-out should reach all destinations");
+    assert_eq!(outputs.0 .0, "local-test-key");
+    assert_eq!(outputs.1 .0, "mirror-key-m1");
+    assert_eq!(outputs.2 .0, "mirror-key-m2");
+    for output in [&outputs.0, &outputs.1, &outputs.2] {
+        assert_eq!(output.1.payload, video_config().payload);
+        assert!(is_coded_video(&output.2));
+    }
+    service.shutdown.cancel();
+    drop(publisher);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failed_mirror_does_not_stop_the_primary_or_expose_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unavailable = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirror_address = unavailable.local_addr().unwrap();
+    drop(unavailable);
+    let mirror_key = "mirror-secret-never-logged";
+    let service = service_with_mirrors(
+        dir.path(),
+        primary.local_addr().unwrap(),
+        &["custom"],
+        engine::History::new(
+            DiskHistory::new(
+                dir.path().join("isolated.ring"),
+                64 * 1024 * 1024,
+                1024 * 1024,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+        vec![open_delay_core::MirrorTarget {
+            id: "unavailable".into(),
+            name: "Unavailable".into(),
+            platform: "test".into(),
+            upstream_url: format!("rtmp://{mirror_address}/live"),
+            enabled: true,
+            key_storage: open_delay_core::MirrorKeyStorage::SessionOnly,
+        }],
+    );
+    service
+        .mirror_session_keys
+        .lock()
+        .unwrap()
+        .values_mut()
+        .for_each(|(_, key)| *key = open_delay_core::Zeroizing::new(mirror_key.into()));
+    let (ingest, server) = start_ingest(&service).await;
+    let primary_out = tokio::spawn(async move {
+        let (mut reader, _writer, key) = accept_publish_key(&primary).await;
+        let config = timeout(Duration::from_secs(8), reader.read_message())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut frame = None;
+        for _ in 0..8 {
+            let message = timeout(Duration::from_secs(8), reader.read_message())
+                .await
+                .unwrap()
+                .unwrap();
+            if is_coded_video(&message) {
+                frame = Some(message);
+                break;
+            }
+        }
+        (key, config, frame.expect("primary frame"))
+    });
+    let mut publisher = publish(ingest).await;
+    send(&mut publisher, video_config()).await;
+    send(&mut publisher, keyframe(0, 0)).await;
+    let (primary_key, config, frame) = timeout(Duration::from_secs(12), primary_out)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(primary_key, "local-test-key");
+    assert_eq!(config.payload, video_config().payload);
+    assert!(is_coded_video(&frame));
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut saw_retrying = false;
+    while Instant::now() < deadline && !saw_retrying {
+        saw_retrying = route_status(&service)
+            .mirrors
+            .iter()
+            .any(|mirror| mirror.state == "retrying");
+        if saw_retrying {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(route_status(&service).bytes_sent > 0);
+    assert!(saw_retrying, "failed mirror never entered retrying state");
+    assert!(service
+        .diagnostics
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|entry| !entry.message.contains(mirror_key)));
+    assert!(!service.snapshot().unwrap().to_string().contains(mirror_key));
+    service.shutdown.cancel();
+    drop(publisher);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn obs_bandwidth_test_never_connects_a_configured_mirror() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirror = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = service_with_mirrors(
+        dir.path(),
+        primary.local_addr().unwrap(),
+        &["custom"],
+        engine::History::new(
+            DiskHistory::new(
+                dir.path().join("bandwidth-mirror.ring"),
+                64 * 1024 * 1024,
+                1024 * 1024,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+        vec![open_delay_core::MirrorTarget {
+            id: "test-mirror".into(),
+            name: "Test mirror".into(),
+            platform: "test".into(),
+            upstream_url: format!("rtmp://{}/live", mirror.local_addr().unwrap()),
+            enabled: true,
+            key_storage: open_delay_core::MirrorKeyStorage::SessionOnly,
+        }],
+    );
+    let (ingest, server) = start_ingest(&service).await;
+    let primary_out = tokio::spawn(async move { accept_publish_key(&primary).await });
+    let mut publisher = try_publish_named(
+        TcpStream::connect(ingest).await.unwrap(),
+        "custom",
+        "local-test-key?bandwidthtest=true",
+    )
+    .await
+    .unwrap();
+    send(&mut publisher, video_config()).await;
+    send(&mut publisher, keyframe(0, 0)).await;
+    let (_reader, _writer, key) = timeout(Duration::from_secs(8), primary_out)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(key, "local-test-key?bandwidthtest=true");
+    assert!(route_status(&service).bandwidth_test);
+    assert!(timeout(Duration::from_millis(250), mirror.accept())
+        .await
+        .is_err());
+    service.shutdown.cancel();
+    drop(publisher);
+    timeout(Duration::from_secs(15), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn mirror_follows_dump_and_panic_without_replaying_old_epoch_packets() {
+    const DELAY: u64 = 1200;
+    let (h, mirror) = mirrored_harness().await;
+    let mut obs = h.publish(1).await;
+    obs.feed_for(Duration::from_millis(2200)).await;
+    assert!(
+        h.execute("mirror-delay", Action::SetDelay { delay_ms: DELAY })
+            .success
+    );
+    obs.feed_until(&h.service, Duration::from_secs(8), &mut vec![], |status| {
+        status.effective_delay_ms >= 900
+    })
+    .await;
+    obs.feed_for(Duration::from_millis(700)).await;
+    assert!(
+        h.execute("mirror-dump", Action::Dump { seconds: 1 })
+            .success
+    );
+    obs.feed_for(Duration::from_millis(400)).await;
+    assert!(h.execute("mirror-panic", Action::Panic).success);
+    let panic_at = Instant::now();
+    obs.feed_for(Duration::from_millis(600)).await;
+
+    let frames: Vec<_> = mirror
+        .session(1)
+        .into_iter()
+        .filter(|frame| frame.at >= panic_at)
+        .collect();
+    assert!(
+        frames.len() >= 5,
+        "mirror did not continue after Panic: all={:?}, status={:?}",
+        mirror.session(1),
+        route_status(&h.service).mirrors
+    );
+    for pair in frames.windows(2) {
+        assert!(
+            pair[1].source >= pair[0].source,
+            "obsolete pre-Panic packets replayed: {frames:?}"
+        );
+    }
+    let latest = h.latest.load(Ordering::SeqCst) % SESSION_SPAN;
+    let last = frames.last().unwrap().source;
+    assert!(
+        latest.saturating_sub(last) <= 200,
+        "Panic did not reach mirror live: latest={latest}, last={last}"
+    );
+    h.shutdown().await;
+    mirror.task.abort();
+}
+
+#[tokio::test]
+async fn mirror_delivers_normal_drain_tail_and_cancel_drain_cuts_it_quickly() {
+    const DELAY: u64 = 1200;
+    let (h, mirror) = mirrored_harness().await;
+    let mut obs = h.protected_session(DELAY).await;
+    obs.feed_for(Duration::from_millis(300)).await;
+    let final_source = h.latest.load(Ordering::SeqCst) % SESSION_SPAN;
+    obs.stop_cleanly().await;
+    wait_route_status(&h.service, Duration::from_secs(2), |status| status.draining).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while route_status(&h.service).is_connected {
+        assert!(Instant::now() < deadline, "normal drain did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let drained = mirror.session(1);
+    assert_eq!(
+        drained.last().map(|frame| frame.source),
+        Some(final_source),
+        "frames={drained:?}, status={:?}",
+        route_status(&h.service).mirrors
+    );
+
+    let mut next = h.publish(2).await;
+    next.feed_for(Duration::from_millis(2500)).await;
+    let before_cancel = mirror.session(2).len();
+    next.stop_cleanly().await;
+    wait_route_status(&h.service, Duration::from_secs(2), |status| status.draining).await;
+    let cancelled_at = Instant::now();
+    assert!(
+        h.execute("mirror-cancel-drain", Action::CancelDrain)
+            .success
+    );
+    let stop_deadline = Instant::now() + Duration::from_secs(2);
+    while route_status(&h.service).is_connected {
+        assert!(
+            Instant::now() < stop_deadline,
+            "CancelDrain did not stop output quickly"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let after: Vec<_> = mirror
+        .session(2)
+        .into_iter()
+        .filter(|frame| frame.at >= cancelled_at)
+        .collect();
+    assert!(
+        after.len() < 8,
+        "mirror tail continued after CancelDrain: {after:?}; before={before_cancel}"
+    );
+    h.shutdown().await;
+    mirror.task.abort();
 }
 
 /// An upstream reset during the very first frame must not leave the
@@ -1081,6 +1472,52 @@ impl Harness {
             .unwrap();
         self.platform.task.abort();
     }
+}
+
+async fn mirrored_harness() -> (Harness, Platform) {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirror = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirrors = vec![open_delay_core::MirrorTarget {
+        id: "command-mirror".into(),
+        name: "Command mirror".into(),
+        platform: "test".into(),
+        upstream_url: format!("rtmp://{}/live", mirror.local_addr().unwrap()),
+        enabled: true,
+        key_storage: open_delay_core::MirrorKeyStorage::SessionOnly,
+    }];
+    let service = service_with_mirrors(
+        dir.path(),
+        primary.local_addr().unwrap(),
+        &["custom"],
+        engine::History::new(
+            DiskHistory::new(
+                dir.path().join("command-mirror.ring"),
+                64 * 1024 * 1024,
+                1024 * 1024,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+        mirrors,
+    );
+    let (ingest, server) = start_ingest(&service).await;
+    let latest = Arc::new(AtomicU64::new(0));
+    let (open, gate) = watch::channel(true);
+    let primary = Platform::start(primary, latest.clone(), gate.clone());
+    let mirrored = Platform::start(mirror, latest.clone(), gate);
+    (
+        Harness {
+            service,
+            ingest,
+            server,
+            platform: primary,
+            latest,
+            open,
+            _dir: dir,
+        },
+        mirrored,
+    )
 }
 
 /// While the delay is rebuilt the route says so and never claims protection

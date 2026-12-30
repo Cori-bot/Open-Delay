@@ -4,6 +4,7 @@ pub mod diagnostics;
 pub mod engine;
 pub mod logging;
 pub mod metrics;
+pub mod mirror_keys;
 pub mod overlay;
 pub mod servers;
 pub mod summary;
@@ -31,6 +32,8 @@ pub struct DiagnosticEntry {
 }
 
 type Diagnostics = Mutex<std::collections::VecDeque<DiagnosticEntry>>;
+pub type MirrorSessionKeys =
+    Arc<Mutex<std::collections::BTreeMap<String, (String, open_delay_core::Zeroizing<String>)>>>;
 
 // Appends one bounded, redacted journal entry (`Service::record`) and queues it
 // for persistent file logging; usable where no `Service` exists any more.
@@ -90,6 +93,8 @@ pub struct Service {
     pub desktop: Arc<DesktopLink>,
     /// OS-backed credential store on the default data directory, in-memory otherwise.
     pub secrets: Arc<dyn open_delay_core::SecretStore>,
+    /// Session-only mirror credentials, zeroized on drop.
+    pub mirror_session_keys: MirrorSessionKeys,
     /// Whether `config.json` keeps `preferences.lan_secret` (false when stored in `secrets`).
     pub persist_lan_secret_in_config: bool,
     // Persistent rotated file logger (redacts secrets asynchronously off the hot path).
@@ -705,6 +710,10 @@ impl Service {
             let before = draft.config().clone();
             apply(&mut draft).map_err(EditError::Rejected)?;
             let after = draft.config().clone();
+            if let Err(error) = service.purge_changed_mirror_keys(&before, &after) {
+                service.record("error", &format!("Configuration edit not applied: {error}"));
+                return Err(EditError::NotSaved(error));
+            }
             let secret_changed = after.preferences.lan_secret != before.preferences.lan_secret;
             if let Err(error) = service.save_config_to_disk(&after) {
                 service.record("error", &format!("Configuration edit not saved: {error}"));
@@ -826,6 +835,10 @@ impl Service {
                     .validate()
                     .map_err(|msg| EditError::Rejected(Refusal::new(RefusalKind::Invalid, msg)))?;
             }
+            if let Err(error) = service.purge_all_mirror_keys(&before) {
+                service.record("error", &format!("Backup import not applied: {error}"));
+                return Err(EditError::NotSaved(error));
+            }
             if let Err(error) = service.save_config_to_disk(&after) {
                 service.record("error", &format!("Backup config not saved: {error}"));
                 return Err(EditError::NotSaved(error.to_string()));
@@ -921,6 +934,12 @@ impl Service {
                 service.record("error", &format!("Cannot clear secret store: {error}"));
                 EditError::NotSaved(error.to_string())
             })?;
+            service
+                .mirror_session_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            service.lock_controller().clear_mirror_key_presence();
             let persist_in_config = if service.secrets.is_persistent() {
                 match service.secrets.set_secret(
                     open_delay_core::LAN_SECRET_ACCOUNT,
@@ -1478,10 +1497,33 @@ async fn start_with_config(
         metrics: Default::default(),
         desktop: Default::default(),
         secrets,
+        mirror_session_keys: Arc::default(),
         persist_lan_secret_in_config,
         logger,
         summary: Arc::new(summary_tracker),
     };
+    // Load only key presence into the controller. Secret values are discarded
+    // immediately and are never copied into live status state.
+    {
+        let config = service.lock_controller().config().clone();
+        let presence: Vec<_> = config
+            .routes
+            .iter()
+            .flat_map(|route| {
+                route.mirrors.iter().map(|mirror| {
+                    (
+                        route.id.clone(),
+                        mirror.id.clone(),
+                        service.mirror_key(&route.id, mirror).is_some(),
+                    )
+                })
+            })
+            .collect();
+        let mut controller = service.lock_controller();
+        for (route_id, mirror_id, present) in presence {
+            controller.set_mirror_key_presence(&route_id, &mirror_id, present);
+        }
+    }
     let runtime_path = data_dir.join("runtime.json");
     std::fs::write(
         &runtime_path,
