@@ -7,8 +7,8 @@ from release_metadata import project_version
 
 ROOT_FILES = [
     "Cargo.toml", "Cargo.lock", ".gitignore", "LICENSE", "THIRD-PARTY-NOTICES.md",
-    "README.md", "README.fr.md", "CONTRIBUTING.md", "SECURITY.md", "CLAUDE.md", "AGENTS.md",
-    "docs/API.md", "docs/RELEASING.md",
+    "README.md", "README.fr.md", "CONTRIBUTING.md", "SECURITY.md", "PRIVACY.md", "CHANGELOG.md",
+    "CLAUDE.md", "AGENTS.md", "docs/API.md", "docs/RELEASING.md", ".cargo/audit.toml",
 ]
 FOLDERS = ["docs/guides", "crates", "desktop", "ui", "integrations/streamdeck", "tests", "scripts", ".github", "dist/compliance"]
 EXCLUDED = {"node_modules", "target", "dist", "gen", "__pycache__", ".git", ".local", ".agents", ".codex", ".tmp", "research", "research-artifacts"}

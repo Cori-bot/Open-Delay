@@ -38,6 +38,16 @@ jobs:
         run: npm --prefix ui run test:overlay:live
       - name: Verify all application pages, languages and widths
         run: npm --prefix ui run test:app
+      - name: Verify OBS dock layout and actions
+        run: npm --prefix ui run test:dock
+      - name: Verify pages fit desktop window bounds
+        run: npm --prefix ui run test:fit
+      - name: Verify select field interaction and accessibility
+        run: npm --prefix ui run test:select
+      - name: Verify overlay editor behavior
+        run: npm --prefix ui run test:overlay
+      - name: Verify first-run UX against the real engine
+        run: npm --prefix ui run test:ux:live
       - name: Generate bundled dependency notices before desktop compilation
         run: python scripts/notices.py
       - run: cargo fmt --all -- --check
@@ -48,3 +58,7 @@ jobs:
       - run: npm --prefix integrations/streamdeck test
       - run: npm --prefix integrations/streamdeck run validate
       - run: npm --prefix ui audit --omit=dev
+      - name: Audit Rust dependencies against RustSec
+        run: |
+          cargo install --locked cargo-audit --version 0.23.0
+          cargo audit

@@ -48,7 +48,7 @@ impl UpdaterState {
             _ => (
                 None,
                 Some(
-                    "The updater configuration must use a public key and secure HTTPS endpoints"
+                    "The updater configuration must use a public key, signed versions, and secure HTTPS endpoints"
                         .into(),
                 ),
             ),
@@ -173,6 +173,7 @@ fn secure_config(config: &tauri_plugin_updater::Config) -> bool {
         && !config.dangerous_accept_invalid_certs
         && !config.dangerous_accept_invalid_hostnames
         && !config.allow_downgrades
+        && config.require_signed_version
 }
 fn any_route_connected(service: &open_delay_service::Service) -> Result<bool, String> {
     // A poisoned controller is recovered (and reported) as everywhere else.
@@ -437,7 +438,11 @@ mod tests {
     use open_delay_core::Config;
     #[test]
     fn configuration_requires_secure_endpoints_and_no_bypasses() {
-        let value = serde_json::json!({ "pubkey":"public", "endpoints":["https://github.com/Cori-bot/Open-Delay/releases/latest/download/latest.json"] });
+        let value = serde_json::json!({
+            "pubkey": "public",
+            "endpoints": ["https://github.com/Cori-bot/Open-Delay/releases/latest/download/latest.json"],
+            "requireSignedVersion": true
+        });
         let config: tauri_plugin_updater::Config = serde_json::from_value(value.clone()).unwrap();
         assert!(secure_config(&config));
         for key in [
@@ -450,6 +455,20 @@ mod tests {
             invalid[key] = true.into();
             assert!(!secure_config(&serde_json::from_value(invalid).unwrap()));
         }
+        // Omitting requireSignedVersion or setting it to false must be rejected.
+        let mut missing_signed_version = value.clone();
+        missing_signed_version
+            .as_object_mut()
+            .unwrap()
+            .remove("requireSignedVersion");
+        assert!(!secure_config(
+            &serde_json::from_value(missing_signed_version).unwrap()
+        ));
+        let mut false_signed_version = value.clone();
+        false_signed_version["requireSignedVersion"] = false.into();
+        assert!(!secure_config(
+            &serde_json::from_value(false_signed_version).unwrap()
+        ));
         let mut invalid = value;
         invalid["pubkey"] = "".into();
         assert!(!secure_config(&serde_json::from_value(invalid).unwrap()));

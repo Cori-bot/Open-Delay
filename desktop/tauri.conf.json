@@ -68,6 +68,7 @@
       "endpoints": [
         "https://github.com/Cori-bot/Open-Delay/releases/latest/download/latest.json"
       ],
+      "requireSignedVersion": true,
       "windows": {
         "installMode": "passive"
       }

@@ -1,0 +1,7 @@
+# RustSec cargo-audit configuration for Open-Delay.
+[advisories]
+ignore = []
+
+[yanked]
+enabled = true
+update_index = true

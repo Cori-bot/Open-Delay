@@ -88,15 +88,21 @@ class ReleaseMetadataTests(unittest.TestCase):
     def test_source_archive_ships_public_guides_and_docs(self):
         # The README of the source ZIP links docs/guides and docs/*.md.
         for name in ("docs/guides/obs-studio.md", "docs/API.md", "docs/RELEASING.md", "THIRD-PARTY-NOTICES.md",
-                     "README.fr.md", "CLAUDE.md", "docs/research/private.md"):
+                     "README.fr.md", "PRIVACY.md", "CHANGELOG.md", ".cargo/audit.toml", "CLAUDE.md",
+                     "docs/research/private.md"):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("PRIVATE" if "research" in name else "public", encoding="utf-8")
         selected = source_files(self.root)
         for name in ("docs/guides/obs-studio.md", "docs/API.md", "docs/RELEASING.md", "THIRD-PARTY-NOTICES.md",
-                     "README.fr.md", "CLAUDE.md"):
+                     "README.fr.md", "PRIVACY.md", "CHANGELOG.md", ".cargo/audit.toml", "CLAUDE.md"):
             self.assertIn(name, selected)
         self.assertNotIn("docs/research/private.md", selected)
+
+    def test_desktop_updater_requires_signed_version(self):
+        repository = Path(__file__).resolve().parents[1]
+        config = json.loads((repository / "desktop/tauri.conf.json").read_text(encoding="utf-8"))
+        self.assertIs(config["plugins"]["updater"]["requireSignedVersion"], True)
 
     def test_markdown_links_of_the_real_source_archive_resolve_inside_it(self):
         # Every relative link of a shipped .md file targets a shipped file.

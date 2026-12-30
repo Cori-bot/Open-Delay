@@ -415,3 +415,198 @@ code, pre { font-family: ui-monospace, Consolas, monospace; }
 
 .deck-download { display: grid; gap: 8px; justify-items: start; margin-top: 10px; }
 .deck-download .button { display: inline-flex; align-items: center; gap: 8px; }
+
+/* Windows High Contrast (forced-colors) support: explicit system borders, selection highlights,
+   focus rings, and preserved graphic indicators. Kept isolated from default rendering. */
+@media (forced-colors: active) {
+  body, .app-shell, .app-main, .sidebar { background: Canvas; color: CanvasText; }
+  .sidebar { border-right: 1px solid CanvasText; }
+  .sidebar-bottom, .stage-heading, .cut-controls, .dialog-head, .dialog-footer, .overlay-apply-bar, .overlay-legacy, .faq-item, .diagnostic-list > div, .hotkey-row, .toggle-row + .toggle-row, .panel details { border-color: CanvasText; }
+
+  .panel, .delay-stage, .destination-card, .preparation, .quick-start, .onboarding-signal, .error-banner, .dialog, .notification, .route-card, .copy-field, .copy-feedback, .info-note, .log-view, .overlay-settings-shell, .overlay-preview, .overlay-live-tests, .overlay-feedback, .overlay-source-url code, .deck-preview, .deck-preview-device, .deck-action-detail, .faq-search, .faq-list, .welcome-node, .welcome-tile, .welcome-frame, .welcome-cut-actions span, .setup-progress-marker, .mode-switch, .subtabs, .stepper, .language-switch, .cut-length, .overlay-preview-modes, .overlay-preview-segment, .preview-toolbar [role="group"], .select-popup, .route-warnings-popup, .tip[data-open="true"] {
+    border: 1px solid CanvasText;
+    background: Canvas;
+    color: CanvasText;
+  }
+  .route-add { border: 1px dashed CanvasText; background: Canvas; color: CanvasText; }
+  .tip[data-open="true"] b, .tip[data-open="true"] small { color: CanvasText; }
+
+  .outputs-pill, .signal-indicator, .route-warnings-badge, .update-nav-badge, .overlay-source-state, .overlay-live-tests > div:first-child > span {
+    border: 1px solid CanvasText;
+    background: Canvas;
+    color: CanvasText;
+  }
+  .outputs-pill.warning, .signal-indicator.warning, .route-warnings-badge.warning, .route-warnings-badge.error {
+    border: 2px solid Highlight;
+  }
+  .route-warnings-popup li { border-left: 2px solid CanvasText; }
+  .route-warnings-popup li.warning, .route-warnings-popup li.error { border-left-color: Highlight; }
+
+  .button, .icon-button, .presets button, .cut-length button, .mode-switch button, .language-switch button, .subtabs [role="tab"], .stepper button, .nav-item, .platform-chip, .theme-picker button, .choice-grid button, .overlay-preview-modes button, .overlay-preview-segment button, .preview-toolbar button, .deck-view-toggle, .deck-preview-key, .twitch-ingest, .select-trigger, .faq-themes button, .faq-item h3 button {
+    border: 1px solid ButtonBorder;
+    background: ButtonFace;
+    color: ButtonText;
+  }
+  .button.primary:not(:disabled) {
+    border: 2px solid Highlight;
+    background: Highlight;
+    color: HighlightText;
+  }
+  .text-button {
+    color: LinkText;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  :where(input:not([type="checkbox"]):not([type="range"]), textarea, select) {
+    border: 1px solid ButtonBorder;
+    background: Field;
+    color: FieldText;
+  }
+  .stepper input, .faq-search input { border: 0; background: transparent; color: FieldText; }
+  .cut-length input { border: 0; border-left: 1px solid CanvasText; background: transparent; color: FieldText; }
+  input[type="range"] { accent-color: Highlight; }
+
+  .chosen,
+  [aria-pressed="true"],
+  [aria-selected="true"],
+  [aria-current="page"],
+  .nav-item.selected,
+  .theme-picker button.selected,
+  .choice-grid button.selected,
+  .setup-progress li[data-state="current"] .setup-progress-marker {
+    border: 2px solid Highlight;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+    background: Highlight;
+    color: HighlightText;
+  }
+  :is(.chosen, [aria-pressed="true"], [aria-selected="true"], [aria-current="page"], .nav-item.selected, .theme-picker button.selected, .choice-grid button.selected) :is(strong, small, span, svg):not(.segment-indicator):not(.status-dot) {
+    color: HighlightText;
+  }
+  .segment-indicator {
+    border: 2px solid Highlight;
+    background: Highlight;
+    box-shadow: none;
+  }
+  .nav-item .segment-indicator::before { background: HighlightText; }
+  .color-picker-sample button.selected { outline: 2px solid Highlight; outline-offset: 2px; }
+  .welcome-navigation li button[aria-current="step"] span { background: Highlight; border: 1px solid Highlight; }
+  .select-item[data-highlighted], .select-item[data-selected] {
+    background: Highlight;
+    color: HighlightText;
+    outline: 1px solid Highlight;
+  }
+  .select-item[data-highlighted] .select-indicator, .select-item[data-selected] .select-indicator { color: HighlightText; }
+
+  :is(.button, .destination-card, .presets button, .platform-chip, .theme-picker button, .choice-grid button, .twitch-ingest, .select-trigger, .route-warnings-badge):hover:not(:disabled):not([aria-disabled="true"]) {
+    border-color: Highlight;
+  }
+
+  :is(.button, .text-button, .icon-button, .presets button, .stepper button, .mode-switch button, .platform-chip, .cut-button, .panic-button, .select-trigger, input, textarea):is(:disabled, [aria-disabled="true"]) {
+    border-color: GrayText;
+    background: Canvas;
+    color: GrayText;
+    opacity: 1;
+  }
+  .presets button:disabled :is(strong, small, span) { color: GrayText; }
+
+  :is(button, a, input, select, textarea, summary, .tab-panel, .select-trigger, .route-warnings-badge, .info-tip, .setup-progress button):focus-visible,
+  .toggle-row input:focus-visible + .toggle-track {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+  .subtabs [role="tab"]:focus-visible { outline-offset: -2px; }
+
+  :is(.cut-button, .panic-button, .mode-switch button).armed {
+    border: 2px solid Highlight;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  :is(.cut-button, .panic-button, .mode-switch button).armed::before { box-shadow: 0 0 0 1px Highlight; }
+  :is(.cut-button, .panic-button).armed::after {
+    forced-color-adjust: none;
+    background: Highlight;
+    border: 1px solid Highlight;
+    opacity: 1;
+  }
+
+  .status-dot, .state-pill i {
+    forced-color-adjust: none;
+    background: CanvasText;
+    border: 1px solid CanvasText;
+  }
+  .signal-indicator.online .status-dot,
+  .outputs-pill.online .status-dot,
+  .engine-state.online .status-dot,
+  .state-pill.connected i,
+  .overlay-source-state.is-active .status-dot {
+    background: Highlight;
+    border-color: Highlight;
+  }
+  .signal-indicator.warning .status-dot,
+  .outputs-pill.warning .status-dot,
+  .engine-state.warning .status-dot,
+  .state-pill.warning i {
+    background: Canvas;
+    border: 2px solid Highlight;
+  }
+  .signal-indicator.online .status-dot::after, .dock-state.online .status-dot::after { display: none; }
+
+  .meter {
+    forced-color-adjust: none;
+    border: 1px solid CanvasText;
+    border-radius: 6px;
+    background: Canvas;
+  }
+  .meter progress, .meter progress::-webkit-progress-bar {
+    forced-color-adjust: none;
+    background: Canvas;
+  }
+  .meter progress::-webkit-progress-value, .meter progress::-moz-progress-bar { background: transparent; }
+  .meter-fill {
+    forced-color-adjust: none;
+    background: Highlight;
+    border: 1px solid Highlight;
+  }
+
+  .buffer-track {
+    forced-color-adjust: none;
+    border: 1px solid CanvasText;
+    background: Canvas;
+  }
+  .buffer-fill {
+    forced-color-adjust: none;
+    background: Highlight;
+    border: 1px solid Highlight;
+  }
+  .buffer-marker {
+    forced-color-adjust: none;
+    background: Canvas;
+    border: 3px solid CanvasText;
+  }
+
+  .toggle-track {
+    forced-color-adjust: none;
+    border: 1px solid CanvasText;
+    background: Canvas;
+  }
+  .toggle-track::before {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+  .toggle-row input:checked + .toggle-track {
+    background: Highlight;
+    border-color: Highlight;
+  }
+  .toggle-row input:checked + .toggle-track::before { background: HighlightText; }
+
+  .onboarding-progress span {
+    forced-color-adjust: none;
+    border: 1px solid CanvasText;
+    background: Canvas;
+  }
+  .onboarding-progress span.done {
+    background: Highlight;
+    border-color: Highlight;
+  }
+}

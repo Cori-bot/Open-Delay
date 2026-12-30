@@ -105,3 +105,78 @@ html:has(.dock-shell) { overflow-x: hidden; }
 }
 .dock-blocked { margin: 0; font-size: 12px; }
 .dock-blocked a { display: inline-flex; align-items: center; gap: 4px; color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
+
+/* Windows High Contrast (forced-colors) support for the OBS dock. */
+@media (forced-colors: active) {
+  .dock-shell, .dock { background: Canvas; color: CanvasText; }
+  .dock-presets button,
+  .dock-actions .button,
+  .dock-error .icon-button {
+    border: 1px solid ButtonBorder;
+    background: ButtonFace;
+    color: ButtonText;
+  }
+  .dock-presets button.chosen,
+  .dock-presets button[aria-pressed="true"],
+  .dock-actions .button.dock-live.chosen,
+  .dock-actions .button.dock-live[aria-pressed="true"] {
+    border: 2px solid Highlight;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+    background: Highlight;
+    color: HighlightText;
+  }
+  .dock-presets button.chosen small,
+  .dock-presets button[aria-pressed="true"] small,
+  .dock-actions .button.dock-live.chosen span,
+  .dock-actions .button.dock-live.chosen svg { color: HighlightText; }
+  .dock-presets button:hover:not(:disabled),
+  .dock-actions .button:hover:not(:disabled):not([aria-disabled="true"]) { border-color: Highlight; }
+  .dock-presets button:disabled,
+  .dock-actions .button:disabled,
+  .dock-actions .button[aria-disabled="true"] {
+    border-color: GrayText;
+    background: Canvas;
+    color: GrayText;
+    opacity: 1;
+  }
+  .dock-outputs li,
+  .dock-error {
+    border: 1px solid CanvasText;
+    background: Canvas;
+    color: CanvasText;
+  }
+  .dock-state .status-dot,
+  .dock-output-state .status-dot {
+    forced-color-adjust: none;
+    background: CanvasText;
+    border: 1px solid CanvasText;
+  }
+  .dock-state.online .status-dot,
+  .dock-output-state.online .status-dot {
+    background: Highlight;
+    border-color: Highlight;
+  }
+  .dock-state.warning .status-dot,
+  .dock-output-state.warning .status-dot {
+    background: Canvas;
+    border: 2px solid Highlight;
+  }
+  .dock-state.online .status-dot::after { display: none; }
+  .dock-progress.meter {
+    forced-color-adjust: none;
+    border: 1px solid CanvasText;
+    border-radius: 6px;
+    background: Canvas;
+  }
+  .dock-progress.meter .meter-fill {
+    forced-color-adjust: none;
+    background: Highlight;
+    border: 1px solid Highlight;
+  }
+  .dock-blocked a { color: LinkText; }
+  :is(.dock-presets button, .dock-actions .button, .dock-open, .dock-blocked a):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}
